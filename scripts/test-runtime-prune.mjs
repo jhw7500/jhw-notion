@@ -31,6 +31,46 @@ function journal(f,sequence,{age=60,status='complete',phase='complete',operation
 }
 function names(runtime) {return fs.readdirSync(runtime).sort();}
 
+test('v1 upgrade reads the current receipt alongside completed journals older than env drop reporting', t => {
+  const f = fixture(t);
+  const variables = Object.fromEntries(prune.DEPLOY_VARIABLE_KEYS.map(key => [key, '']));
+  delete variables.ENV_DROPPED_REPORTED;
+  const older = journal(f, 1, {extra:{variables}});
+  const historicalRefresh = journal(f, 2, {operation:'refresh-bootstrap', extra:{variables}});
+  const {destination, current, ...refreshState} = historicalRefresh.state;
+  write(path.join(historicalRefresh.directory, 'state.json'), {
+    ...refreshState, bootstrap:{prior:null, from:null, to:current.releaseId, previousDirectory:null},
+  });
+  for (const record of [older, historicalRefresh]) fs.unlinkSync(path.join(record.directory, 'retention.json'));
+  const states = [older, historicalRefresh].map(record => fs.readFileSync(path.join(record.directory, 'state.json')));
+
+  const recent = journal(f, 3);
+  const options = {repositoryRoot:f.root, now:NOW};
+  const receipt = prune.findLegacyActivationReceipt({...options, current:recent.state.current});
+  assert.equal(receipt.journal, recent.name);
+  assert.deepEqual(prune.planRuntimePrune(options).candidates.journals, []);
+  assert.throws(() => prune.findLegacyActivationReceipt({...options, current:older.state.current}),
+    {code:'DEPLOY_PRUNE_BLOCKED', reason:'unverified_journal'});
+  [older, historicalRefresh].forEach((record, index) => {
+    assert.deepEqual(fs.readFileSync(path.join(record.directory, 'state.json')), states[index]);
+    assert.equal(fs.existsSync(path.join(record.directory, 'retention.json')), false);
+  });
+});
+
+test('the legacy reporting exception requires the exact old state and no retention receipt', t => {
+  for (const keepsReceipt of [true, false]) {
+    const f = fixture(t);
+    const variables = Object.fromEntries(prune.DEPLOY_VARIABLE_KEYS.map(key => [key, '']));
+    delete variables.ENV_DROPPED_REPORTED;
+    if (!keepsReceipt) delete variables.ENV_DROPPED;
+    const older = journal(f, 1, {extra:{variables}});
+    if (!keepsReceipt) fs.unlinkSync(path.join(older.directory, 'retention.json'));
+    const newer = journal(f, 2);
+    assert.throws(() => prune.findLegacyActivationReceipt({repositoryRoot:f.root, current:newer.state.current}),
+      {code:'DEPLOY_PRUNE_BLOCKED', reason:'unverified_journal'});
+  }
+});
+
 test('a prepared empty prune requires its original plan and exclusive leases for this runtime', t => {
   const f=fixture(t);
   const options={repositoryRoot:f.root,now:NOW};
