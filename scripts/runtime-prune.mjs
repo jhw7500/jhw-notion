@@ -614,7 +614,12 @@ function inspectJournal(runtime,name,budget) {
  if(state.status==='pending')return {kind:'pending',name};
  const evidence=children.includes('before.json')||children.includes('listings.json')||state.phase!=='complete'||state.recovery!==undefined||state.supersedes!==undefined||state.reacquisition!==undefined||state.workerDetached===true||state.stateIncomplete===true;
  if(evidence)return {kind:'evidence',name};
- if(!(compatible?successfulCompatibleState(state):successfulState(state)))fail('unverified_journal');
+ if(!(compatible?successfulCompatibleState(state):successfulState(state))){
+  // The oldest completed v1 journals predate retention and env-drop reporting.
+  const legacy=!compatible&&!records['retention.json']&&!Object.hasOwn(state.variables,'ENV_DROPPED_REPORTED')&&
+    successfulState({...state,variables:{...state.variables,ENV_DROPPED_REPORTED:''}});
+  if(!legacy)fail('unverified_journal');
+ }
  if(!records['retention.json'])return {kind:'legacy',name};
  const receipt=parseJson(records['retention.json'].bytes);if(!validReceipt(receipt,name,records['state.json'].bytes))fail('unverified_journal');
  if(state.operation==='refresh-bootstrap'?(receipt.previous?.name??null)!==state.bootstrap.previousDirectory:receipt.previous!==null)fail('unverified_journal');

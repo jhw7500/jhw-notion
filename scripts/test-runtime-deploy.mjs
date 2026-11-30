@@ -203,6 +203,26 @@ async function migrationFixture(t){
  await f.run(['--migrate-codex-config']);
  return {...f,a,b,current:readActivation({repositoryRoot:f.root}),bootstrap:contentSnapshot(path.join(f.root,'.jhw-runtime/bootstrap'))};
 }
+
+test('bootstrap migration keeps a completed pre-retention v1 journal', async t => {
+ const f=await migrationFixture(t);
+ const runtime=path.join(f.root,'.jhw-runtime');
+ const latest=fs.readdirSync(runtime).filter(name=>/^\.deploy\.[a-f0-9]{32}$/.test(name))
+   .map(name=>JSON.parse(fs.readFileSync(path.join(runtime,name,'state.json'),'utf8')))
+   .find(state=>state.current?.activationId===f.current.activationId);
+ assert.ok(latest);
+ const {ENV_DROPPED_REPORTED, ...variables}=latest.variables;
+ assert.equal(typeof ENV_DROPPED_REPORTED,'string');
+ const oldest=path.join(runtime,'.deploy.'+'0'.repeat(32));
+ fs.mkdirSync(oldest,{mode:0o700});
+ const state=write(oldest,'state.json',JSON.stringify({...latest,variables})+'\n',0o600);
+ const original=fs.readFileSync(state);
+ const result=await f.run(['--refresh-bootstrap']);
+ assert.equal(result.code,'DEPLOY_BOOTSTRAP_REFRESHED');
+ assert.equal(readActivation({repositoryRoot:f.root}).version,2);
+ assert.deepEqual(fs.readFileSync(state),original);
+ assert.deepEqual(fs.readdirSync(oldest),['state.json']);
+});
 for(const phase of ['prepared','router_intent','original_moved','router_renamed','router_published','current_intent','before_atomic_pointer','after_atomic_pointer','pair_published','validation'])test(`bootstrap upgrade recovers actual process exit at ${phase}`,async t=>{
  const f=await migrationFixture(t);const interrupted=interruptTransition(f,['--refresh-bootstrap'],`migration_${phase}`);assert.equal(interrupted.status,73,interrupted.stderr);
  const result=await f.run(['--refresh-bootstrap']);
