@@ -120,6 +120,24 @@ describe("jhw_note", () => {
     });
   });
 
+  it.each([
+    { label: "짧은 본문의 503", content: "본문", status: 503 },
+    { label: "101개 블록 본문의 503", content: "- 항목\n".repeat(101), status: 503 },
+    { label: "HTTP 응답이 없는 오류", content: "본문", status: undefined },
+  ])("$label 뒤에는 페이지를 다시 생성하지 않는다", async ({ content, status }) => {
+    mockClient.pages.create
+      .mockRejectedValueOnce(Object.assign(new Error("connection interrupted"), { status }))
+      .mockResolvedValue({ id: "duplicate-page", url: "u" });
+
+    await expect(handler({ title: "생성 결과 확인", content })).rejects.toMatchObject({
+      message: expect.stringContaining("페이지 생성 여부를 확인하기 전에 같은 저장 요청을 다시 보내지 마세요"),
+      retryable: false,
+      status,
+    });
+    expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
+    expect(mockClient.blocks.children.append).not.toHaveBeenCalled();
+  });
+
   it("category/tags/summary/report를 properties로 설정한다", async () => {
     mockClient.pages.create.mockResolvedValue({ id: "n", url: "u" });
 

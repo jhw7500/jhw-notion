@@ -4,7 +4,7 @@ import { getNotionClient } from "../notion-client.js";
 import { NOTION_CONFIG, REPORT_VALUES } from "../config.js";
 import { resolveProjectRelationId } from "./record.js";
 import { createPageWithChildren } from "../notion/api.js";
-import { paragraphBlocks } from "../notion/blocks.js";
+import { markdownBlocks } from "../notion/blocks.js";
 import { buildKbScaffold } from "../notion/templates.js";
 import { applyMultiSelectGuard } from "../notion/multi-select-guard.js";
 import { clampRichText } from "../notion/rich-text.js";
@@ -111,7 +111,7 @@ export function registerNote(server: McpServer, authority: NotionAuthorityGuard 
 
       // content가 있으면 본문을 변환하고, 없으면 category 맞춤 스캐폴드를 쓴다.
       const children = content?.trim()
-        ? paragraphBlocks(content)
+        ? markdownBlocks(content)
         : buildKbScaffold({ summary, category });
 
       const page = await createPageWithChildren(

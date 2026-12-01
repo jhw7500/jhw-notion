@@ -2,7 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
 import { appendPageChildren } from "../notion/api.js";
-import { h3, paragraphBlocks } from "../notion/blocks.js";
+import { h3, markdownBlocks } from "../notion/blocks.js";
 import { normalizePageId } from "../notion/page-id.js";
 import { defaultPageCache } from "../cache/page-cache.js";
 import {
@@ -52,7 +52,7 @@ export function registerAppend(server: McpServer, authority: NotionAuthorityGuar
       const normalizedHeading = heading?.trim();
       const children = [
         ...(normalizedHeading ? [h3(normalizedHeading)] : []),
-        ...paragraphBlocks(content),
+        ...markdownBlocks(content),
       ];
 
       // 첫 배치부터 원격 상태가 바뀔 수 있으므로 부분 실패 시에도 stale 캐시를 남기지 않는다.

@@ -10,6 +10,7 @@ import type {
   AppendBlockChildrenParameters,
   Client,
   CreatePageParameters,
+  CreatePageResponse,
   PageObjectResponse,
   PartialPageObjectResponse,
   DataSourceObjectResponse,
@@ -242,13 +243,25 @@ export async function createPageWithChildren(
   operation: string,
 ) {
   const children = params.children ?? [];
-  if (children.length <= MAX_BLOCKS_PER_REQUEST) {
-    return callNotion(() => notion.pages.create(params), { operation });
+  const needsAppend = children.length > MAX_BLOCKS_PER_REQUEST;
+  const createParams = needsAppend
+    ? { ...params, children: children.slice(0, MAX_BLOCKS_PER_REQUEST) }
+    : params;
+  let page: CreatePageResponse;
+  try {
+    page = await callNotion(() => notion.pages.create(createParams), { operation, attempts: 1 });
+  } catch (error) {
+    if (!(error instanceof NotionError)) throw error;
+    const { status, requestId } = error;
+    if (status !== undefined && status !== 408 && status < 500) throw error;
+    throw new NotionError(
+      "Notion 페이지 생성 결과를 확인하지 못했습니다. " +
+        "페이지 생성 여부를 확인하기 전에 같은 저장 요청을 다시 보내지 마세요. " +
+        `원인: ${error.message}`,
+      { operation, status, requestId, retryable: false, cause: error },
+    );
   }
-  const page = await callNotion(
-    () => notion.pages.create({ ...params, children: children.slice(0, MAX_BLOCKS_PER_REQUEST) }),
-    { operation },
-  );
+  if (!needsAppend) return page;
   try {
     await appendPageChildren(notion, page.id, children.slice(MAX_BLOCKS_PER_REQUEST), operation + ".append");
   } catch (error) {

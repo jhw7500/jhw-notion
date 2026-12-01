@@ -37,19 +37,30 @@ function splitLongParagraph(text: string, maxLen = SAFE_PARAGRAPH_CHARS): string
   return result;
 }
 
-/** Markdown 본문의 2·3단계 제목과 목록을 Notion 블록으로 변환한다. */
+function textToParagraphBlocks(text: string): any[] {
+  const paragraph = text.trim();
+  if (!paragraph) return [];
+  const chunks = paragraph.length > MAX_RICH_TEXT_CHARS
+    ? splitLongParagraph(paragraph)
+    : [paragraph];
+  return chunks.map(para);
+}
+
+/** 프로젝트 템플릿의 본문을 빈 줄 기준으로 나누어 일반 문단에 저장한다. */
 export function paragraphBlocks(content: string | undefined | null): any[] {
+  return content?.split(/\n{2,}/).flatMap(textToParagraphBlocks) ?? [];
+}
+
+/** 저장 도구 본문의 2·3단계 제목과 목록을 Notion 블록으로 변환한다. */
+export function markdownBlocks(content: string | undefined | null): any[] {
   if (!content || !content.trim()) return [];
 
   const children: any[] = [];
   let lines: string[] = [];
   let fence: string | undefined;
   function flushParagraph() {
-    const text = lines.join("\n").trim();
+    for (const paragraph of textToParagraphBlocks(lines.join("\n"))) children.push(paragraph);
     lines = [];
-    if (!text) return;
-    const chunks = text.length > MAX_RICH_TEXT_CHARS ? splitLongParagraph(text) : [text];
-    for (const chunk of chunks) children.push(para(chunk));
   }
 
   for (const line of content.split(/\r?\n/)) {

@@ -7,7 +7,7 @@ import { resolveProjectId } from "../notion/resolve-project.js";
 import { createPageWithChildren } from "../notion/api.js";
 import { buildPropertiesFromSchema } from "../notion/property-builder.js";
 import { FieldValidationError } from "../notion/field-vocab.js";
-import { paragraphBlocks } from "../notion/blocks.js";
+import { markdownBlocks } from "../notion/blocks.js";
 import { buildScaffold } from "../notion/templates.js";
 import { cachePage } from "../cache/page-cache.js";
 import {
@@ -163,7 +163,7 @@ export function registerRecord(server: McpServer, authority: NotionAuthorityGuar
       }
 
       const children = content?.trim()
-        ? paragraphBlocks(content)
+        ? markdownBlocks(content)
         : (scaffold ? buildScaffold(db as DatabaseName, properties ?? {}) : []);
       const page = await createPageWithChildren(
         notion,
