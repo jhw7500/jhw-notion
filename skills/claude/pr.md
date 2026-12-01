@@ -1,6 +1,6 @@
 ---
-description: "--review 리뷰요청 · --no-review 리뷰생략 · --merge 자동머지 · --target[=cmd] 타겟테스트 게이트 · --auto-fix 자동수정·재리뷰 · --base PR base · --reviewers 대기리뷰어 · --timeout 라운드대기 · --max-rounds 라운드상한 · --block-on 블로킹임계(기본 must-fix) · App 누적 리뷰 승인/override"
-argument-hint: "[--review|--no-review] [--merge] [--target[=<cmd>]] [--auto-fix] [--base <branch>] [--reviewers a,b] [--timeout <min>] [--max-rounds <n>] [--block-on must-fix|should-fix] [--approve-app-review <reviewer>:<token>] [--override-app-review <reviewer>:<token> --override-reason <reason>]"
+description: "--review 리뷰요청 · --no-review 리뷰생략 · --merge 자동머지 · --target[=cmd] 타겟테스트 게이트 · --auto-fix 자동수정·재리뷰 · --base PR base · --reviewers 대기리뷰어 · --app-reviewers 발송할 App · --timeout 라운드대기 · --max-rounds 라운드상한 · --block-on 블로킹임계(기본 must-fix) · App 누적 리뷰 승인/override"
+argument-hint: "[--review|--no-review] [--merge] [--target[=<cmd>]] [--auto-fix] [--base <branch>] [--reviewers a,b] [--app-reviewers <list|none>] [--timeout <min>] [--max-rounds <n>] [--block-on must-fix|should-fix] [--approve-app-review <reviewer>:<token>] [--override-app-review <reviewer>:<token> --override-reason <reason>]"
 ---
 
 # /jhw:pr — PR 생성 + 리뷰 라운드 모니터링 + 조건부 머지
@@ -117,6 +117,7 @@ Enterprise 재활성화를 위해 보존하지만 아래 명시적 정책이 기
 | `--auto-fix` | actionable 지적을 고쳐 재푸시 → 재리뷰 라운드 반복 | off (보고만) |
 | `--base <branch>` | PR 대상(base) 브랜치 | `main` |
 | `--reviewers <list>` | 대기할 리뷰어 부분집합 (예: `codex,gemini-code-assist`) | 감지된 전체 채널 |
+| `--app-reviewers <list\|none>` | 리뷰를 요청할 App 목록. `none`은 App 요청 생략 | 요청 자격을 충족한 모든 App |
 | `--timeout <min>` | **한 라운드**의 폴링 최대 대기 (간격 ~60s) | 20분 |
 | `--max-rounds <n>` | `--auto-fix` 재리뷰 라운드 상한 | 5 |
 | `--approve-app-review <reviewer>:<token>` | 정상 App 리뷰 3회 뒤 현재 snapshot의 다음 1회를 승인 | off |
@@ -137,6 +138,7 @@ Enterprise 재활성화를 위해 보존하지만 아래 명시적 정책이 기
 - `--auto-fix` — actionable 지적을 고쳐 재푸시 → **재리뷰 라운드 반복**(기본 **최대 5라운드**, `--max-rounds`로 조정). 기본 off(모니터+보고만). N라운드 후에도 FEEDBACK이면 보고하고 머지 안 함.
 - `--base <branch>` — PR base. 기본 `main`(리포 기본 브랜치).
 - `--reviewers <list>` — 대기할 리뷰어 부분집합(예: `codex,gemini-code-assist`). 기본 전체. 정책상 비활성 reviewer는 지정해도 요청·대기하지 않고 `UNAVAILABLE(policy_disabled)`로 보고한다.
+- `--app-reviewers <list|none>` — `codex`, `gemini-code-assist`(별칭 `gemini-assist`) 중 발송 대상을 쉼표로 지정한다. 생략하면 새 PR과 기존 PR의 추가 커밋 모두에서 Codex를 포함한 eligible App에 요청한다. Codex를 빼고 다른 App만 요청할 때는 `--app-reviewers gemini-code-assist`, 관리형 리뷰어만 요청할 때는 `--app-reviewers none`을 사용한다. `--no-review`가 우선한다.
 - `--timeout <min>` — **한 라운드**의 폴링 최대 대기. 기본 20분, 폴링 간격 ~60s.
 - `--max-rounds <n>` — 현재 `jhw-pr` 실행의 `--auto-fix` 재리뷰 라운드 상한(기본 5). 세션·명령을 바꾸면 다시 시작하는 invocation-local 값이며, 아래 PR-global App 누적 예산을 대체하거나 초기화하지 않는다.
 - `--approve-app-review <reviewer>:<token>` — App reviewer별 정상 terminal 리뷰가 3회 끝난 뒤, gate가 제시한 현재 `head/base/diff` snapshot token으로 다음 요청 1회만 승인한다. 일반적인 `다음`/`진행`/`승인`은 이 옵션을 대신하지 않는다.
@@ -152,7 +154,7 @@ Enterprise 재활성화를 위해 보존하지만 아래 명시적 정책이 기
 | auto=true | ordinary event runs | explicit head-scoped request | planned reviewers |
 | auto=false | no provider runs | none | none |
 
-`--reviewers`는 대기할 reviewer 부분집합만 바꾼다. 공유 라벨 정책이 선택한 활성 저장소 워크플로우를 끄거나 요청·대기 계획에서 제외하지 않는다.
+`--reviewers`는 대기할 이름을 선택한다. `--app-reviewers`는 App 요청과 대기에 사용할 후보를 지정한다. 관리형 워크플로우는 저장소 설정과 리뷰 라벨 정책에 따라 실행한다.
 
 ## 리뷰 mode·라벨·event ordering 실행 계약
 
@@ -752,11 +754,19 @@ jhw_pr_max_rounds_from_args() {
 
 jhw_pr_app_review_authorization_from_args() {
   local value='' override_reason='' saw_approval=0 saw_override=0 saw_reason=0
+  local app_reviewers='' saw_app_reviewers=0
+  unset JHW_PR_APP_REVIEWERS
   JHW_PR_APP_REVIEW_APPROVAL=''
   JHW_PR_APP_REVIEW_OVERRIDE=''
   JHW_PR_APP_REVIEW_OVERRIDE_REASON=''
   while (( $# > 0 )); do
     case "${1}" in
+      --app-reviewers)
+        (( saw_app_reviewers == 0 && $# >= 2 )) || { echo "invalid --app-reviewers" >&2; return 2; }
+        saw_app_reviewers=1; app_reviewers="${2}"; shift 2; continue ;;
+      --app-reviewers=*)
+        (( saw_app_reviewers == 0 )) || { echo "duplicate --app-reviewers" >&2; return 2; }
+        saw_app_reviewers=1; app_reviewers="${1#--app-reviewers=}" ;;
       --approve-app-review)
         (( saw_approval == 0 && $# >= 2 )) || { echo "invalid --approve-app-review" >&2; return 2; }
         saw_approval=1; value="${2}"; shift 2; continue ;;
@@ -800,6 +810,17 @@ jhw_pr_app_review_authorization_from_args() {
     }
     [[ -n "$override_reason" ]] || { echo "--override-reason is required" >&2; return 2; }
     JHW_PR_APP_REVIEW_OVERRIDE_REASON="$override_reason"
+  fi
+  if (( saw_app_reviewers == 1 )); then
+    case "$app_reviewers" in
+      none) JHW_PR_APP_REVIEWERS='' ;;
+      codex) JHW_PR_APP_REVIEWERS=codex ;;
+      gemini-code-assist|gemini-assist) JHW_PR_APP_REVIEWERS=gemini-code-assist ;;
+      codex,gemini-code-assist|codex,gemini-assist|gemini-code-assist,codex|gemini-assist,codex)
+        JHW_PR_APP_REVIEWERS=codex,gemini-code-assist ;;
+      *) echo "invalid --app-reviewers value" >&2; return 2 ;;
+    esac
+    export JHW_PR_APP_REVIEWERS
   fi
   export JHW_PR_APP_REVIEW_APPROVAL JHW_PR_APP_REVIEW_OVERRIDE JHW_PR_APP_REVIEW_OVERRIDE_REASON
 }
@@ -1339,7 +1360,7 @@ jhw_pr_preflight_workflow() {
 
 jhw_pr_prepare_review_plan() {
   local mode="${1}" transport="${2-}" auto_enabled=false preflight_mode workflow row status name reason app_actor
-  local gemini_code_assist_enabled=false
+  local app_reviewers="${JHW_PR_APP_REVIEWERS-codex,gemini-code-assist}"
   JHW_PR_AVAILABLE_WORKFLOWS=''
   JHW_PR_UNAVAILABLE_WORKFLOWS=''
   JHW_PR_ELIGIBLE_APPS=''
@@ -1377,27 +1398,21 @@ jhw_pr_prepare_review_plan() {
       *) return 1 ;;
     esac
   done
-  if app_actor="$(jhw_pr_repo_has_app_canary codex)"; then
-    JHW_PR_ELIGIBLE_APPS='codex'
-    JHW_PR_CODEX_APP_ACTOR="$app_actor"
-  fi
-  if jhw_pr_gemini_code_assist_enabled; then
-    gemini_code_assist_enabled=true
-  fi
-  if [[ "$gemini_code_assist_enabled" == true ]] &&
-    app_actor="$(jhw_pr_repo_has_app_canary gemini-code-assist)"; then
-    [[ -z "$JHW_PR_ELIGIBLE_APPS" ]] || JHW_PR_ELIGIBLE_APPS+=$'\n'
-    JHW_PR_ELIGIBLE_APPS+='gemini-code-assist'
-  fi
   for name in codex gemini-code-assist; do
-    if ! grep -Fqx -- "$name" <<<"$JHW_PR_ELIGIBLE_APPS"; then
-      reason=canary_unavailable
-      if [[ "$name" == gemini-code-assist && "$gemini_code_assist_enabled" != true ]]; then
-        reason=policy_disabled
+    [[ ",$app_reviewers," == *",$name,"* ]] || continue
+    reason=canary_unavailable
+    if [[ "$name" == gemini-code-assist ]] && ! jhw_pr_gemini_code_assist_enabled; then
+      reason=policy_disabled
+    elif app_actor="$(jhw_pr_repo_has_app_canary "$name")"; then
+      [[ -z "$JHW_PR_ELIGIBLE_APPS" ]] || JHW_PR_ELIGIBLE_APPS+=$'\n'
+      JHW_PR_ELIGIBLE_APPS+="$name"
+      if [[ "$name" == codex ]]; then
+        JHW_PR_CODEX_APP_ACTOR="$app_actor"
       fi
-      [[ -z "$JHW_PR_UNAVAILABLE_APPS" ]] || JHW_PR_UNAVAILABLE_APPS+=$'\n'
-      JHW_PR_UNAVAILABLE_APPS+="$name"$'\t'"$reason"
+      continue
     fi
+    [[ -z "$JHW_PR_UNAVAILABLE_APPS" ]] || JHW_PR_UNAVAILABLE_APPS+=$'\n'
+    JHW_PR_UNAVAILABLE_APPS+="$name"$'\t'"$reason"
   done
   export JHW_PR_AVAILABLE_WORKFLOWS JHW_PR_UNAVAILABLE_WORKFLOWS
   export JHW_PR_ELIGIBLE_APPS JHW_PR_UNAVAILABLE_APPS JHW_PR_CODEX_APP_ACTOR
@@ -1988,7 +2003,8 @@ jhw_pr_apply_existing_pr_policy() {
 ## 동작 순서
 
 1. **사전 점검**
-   - 첫 mutation 전에 `jhw_pr_review_mode_from_args "$@"`로 `request|skip|auto`를 확정하고 `jhw_pr_app_review_authorization_from_args "$@"`로 App 승인/override를 파싱한다. `--review --no-review`, 승인과 override 동시 지정, 사유 없는 override는 즉시 실패한다.
+   - 첫 mutation 전에 `jhw_pr_review_mode_from_args "$@"`로 `request|skip|auto`를 확정하고 `jhw_pr_app_review_authorization_from_args "$@"`로 App 발송 범위와 승인/override를 파싱한다. `--review --no-review`, 잘못되거나 중복된 `--app-reviewers`, 승인과 override 동시 지정, 사유 없는 override는 즉시 실패한다.
+   - 사용자가 Codex를 빼거나 특정 리뷰어만 요청하면 허용하는 App을 `--app-reviewers`로 전달한다. 허용하는 App이 없으면 `--app-reviewers none`을 전달한다.
    - 새 PR은 실제 관측한 내용으로 `JHW_PR_TITLE`과 mode `0600`의 일반 파일 `JHW_PR_BODY_FILE`을 준비한다. 본문은 `### Contract version` → `### Summary` → `### Changes` → `### Validation` → `### Impact and risks` → `### Related issue` 순서의 Change Evidence Contract `v1`이어야 한다. 검증 명령·결과나 Issue 관계를 추측하지 않는다. 스킬은 원본을 no-follow로 열어 type/owner/mode/identity를 확인하고 private snapshot을 만든 뒤, automation commit `0d97a63891ba4473a3a189eae643f8059b76eb56`의 canonical validator로 push 전에 검증한다. 검증한 같은 snapshot만 `gh pr create --body-file`에 전달하고 종료 경로에서 삭제한다. validator fetch 실패도 fail-closed한다.
    - 기존 PR도 첫 policy mutation 전에 현재 본문을 같은 규칙으로 검증한다. legacy/invalid 본문이면 실제 근거로 private body file을 작성해 `gh pr edit <PR> --body-file <file>`로 갱신한 뒤 다시 실행한다.
    - write permission과 고정 라벨 정의를 확인한다. 누락 라벨 생성 외에는 아직 변경하지 않는다.
@@ -3741,6 +3757,7 @@ ship_auto_fix_push_ready() {
 
 실행 시 `ROUND`, `ROUND_STARTED_AT`, `ROUND_PUSHED_AT`, `ROUND_HEAD`, `ROUND_BASE_OID`, `SHIP_ROUND_STATE_FILE`을 라운드별로 새로 잡고, `--block-on` 값을 `SHIP_BLOCK_ON`에 전달한다. 최초 라운드는 `jhw_pr_apply_new_pr_policy` 또는 `jhw_pr_apply_existing_pr_policy`가 review-triggering mutation 전에 floor·예상 event·`ROUND_STARTED_AT`을 캡처하고 마지막 trigger mutation 뒤에 `ROUND_PUSHED_AT`을 export하므로, 호출자는 최초 라운드의 두 시각을 다시 잡지 않는다. auto-fix 라운드는 push 전에 `jhw_pr_capture_workflow_run_floors "$ROUND_HEAD" "${JHW_PR_AVAILABLE_WORKFLOWS:-}"`를 실행하고 `JHW_PR_WORKFLOW_TRIGGER_EVENT=pull_request`로 설정한다. 아래 호출은 문자열 입력을 명령으로 바꾸지 않는 닫힌 reviewer/workflow 집합이다. 라운드 event는 `pull_request`뿐이며 그 외 값은 거부한다. 변경 없는 ready `request`는 labeled run, 새 PR·기존 draft ready 또는 새 head push를 발생시킨 `request|auto=true`는 ready/synchronize run으로 모두 floor 이후 `pull_request` run만 기다리되 App은 현재 head/base OID에 명시적으로 요청한다. 이전 round의 같은-head run은 timestamp가 같아도 floor가 제외한다. `skip`과 `auto=false`는 AI 요청·대기를 하지 않는다.
 
+<!-- pr-round-contract: execute:begin -->
 ```bash
 ROUND_UNAVAILABLE_REVIEWERS=''
 export ROUND_UNAVAILABLE_REVIEWERS
@@ -3768,7 +3785,7 @@ ROUND_PLANNED_REVIEWERS="$ROUND_EXPECTED_REVIEWERS"
 export ROUND_PLANNED_REVIEWERS
 
 if [[ "$EFFECTIVE_REVIEW_POLICY" == request || "$EFFECTIVE_REVIEW_POLICY" == auto=true ]]; then
-  # 실행 시 발견한 eligible App만 호출한다. --reviewers는 이 요청 집합이 아니라 대기 부분집합만 바꾼다.
+  # 요청 범위와 자격 검사를 통과한 App에 현재 snapshot의 리뷰를 요청한다.
   jhw_pr_request_eligible_apps "$ROUND_HEAD" "${JHW_PR_ELIGIBLE_APPS:-}" || return
 fi
 
@@ -3780,13 +3797,15 @@ case "$?" in
   *) echo "required checks failed" >&2; return 1 ;;
 esac
 ```
+<!-- pr-round-contract: execute:end -->
 
 `jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 한 번만 append한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. blocker가 0이면 `STOP_RECOMMENDED`로 추가 리뷰보다 PR 진행을 권고한다.
 
 Codex 행은 다음 App을 요청하기 전에 request comment ID·요청 시각·head·base OID를 Codex 폴링 및 라운드 상태에 즉시 복사하므로 Gemini 결과가 generic 변수를 덮어써도 좌표가 유지된다. 같은 head라도 base OID가 바뀌면 기존 요청과 결과를 재사용하지 않으며 poll과 merge가 모두 scope drift로 실패한다. `eyes`는 요청 시작 확인일 뿐이라 PENDING이며, current-head review/inline comment 또는 요청 이후 `+1`만 terminal 신호다. PR 루트 reaction은 요청 좌표가 없으므로 요청 시각보다 엄격히 나중인 초만 인정하고, 정확한 요청 댓글 endpoint의 reaction은 같은 초도 그 요청에 귀속한다. inline comment는 `commit_id`와 `original_commit_id`가 모두 현재 HEAD여야 하므로 과거 diff에서 재매핑된 코멘트는 무시한다. 중앙 workflow가 `UNAVAILABLE`이면 보고하고 다른 planned reviewer를 계속하되, 유예 안에 run이 없거나 모호한 같은-head run은 `TRIGGER_FAILED`다. 시작된 run이 `SHIP_TIMEOUT_MIN`을 넘기면 `TIMEOUT`이다.
 
 인자 파서는 `--reviewers`의 쉼표 목록을 `JHW_PR_REVIEWERS_FILTER`에 그대로 한 번만 저장하며,
-옵션이 없으면 그 변수 자체를 unset 상태로 둔다. `jhw_pr_select_expected_reviewers`가
+옵션이 없으면 그 변수 자체를 unset 상태로 둔다. `jhw_pr_prepare_review_plan`은 `--app-reviewers` 범위 안의 App만 자격 검사하고
+그중 eligible App을 `JHW_PR_ELIGIBLE_APPS`에 넣는다. `jhw_pr_select_expected_reviewers`가
 `JHW_PR_ELIGIBLE_APPS`와 preflight된 workflow 목록만으로 현재 라운드의 canonical expected reviewer 집합을 만든다.
 정책상 비활성인 `gemini-code-assist[bot]` 신호는 수집 결과에 보이더라도 unsolicited 정보로만 보고
 terminal/merge status에 넣지 않는다. managed `gemini`와 `gemini-code-assist`는 서로 다른 행이며,
@@ -3937,6 +3956,7 @@ if [ -z "$(printf '%s' "${TARGET_CMD:-}" | tr -d '[:space:]')" ]; then echo "TAR
 - `/jhw:pr --merge --target='ssh dev01 "cd ~/fw && make test"'` — 타겟 명령 명시
 - `/jhw:pr --merge --auto-fix --timeout 20` — 지적은 고쳐 재푸시·재리뷰까지, 20분 한도
 - `/jhw:pr --reviewers codex,gemini-code-assist` — App이 명시적으로 enable된 저장소에서 앱 2개만 대기. 기본 disabled 저장소에서는 Code Assist를 요청·대기하지 않음
+- `/jhw:pr --review --app-reviewers codex --reviewers codex` — 새 PR이나 기존 PR의 현재 커밋에서 Codex에 App 리뷰를 요청하고 Codex 리뷰를 대기
 
 ## 사용 시점
 
