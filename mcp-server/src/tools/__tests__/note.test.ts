@@ -95,6 +95,31 @@ describe("jhw_note", () => {
     });
   });
 
+  it("본문의 목록 101개를 페이지 생성과 이어쓰기 요청으로 나눠 저장한다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-list", url: "u" });
+    mockClient.blocks.children.append.mockResolvedValue({});
+    const content = Array.from({ length: 101 }, (_, index) => "- 항목 " + (index + 1)).join("\n");
+
+    const result = await handler({ title: "긴 목록", content });
+
+    expect(JSON.parse(result.content[0].text).id).toBe("note-list");
+    expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
+    const initial = mockClient.pages.create.mock.calls[0][0].children;
+    expect(initial).toHaveLength(100);
+    expect(initial[99]).toMatchObject({
+      type: "bulleted_list_item",
+      bulleted_list_item: { rich_text: [{ text: { content: "항목 100" } }] },
+    });
+    expect(mockClient.blocks.children.append).toHaveBeenCalledExactlyOnceWith({
+      block_id: "note-list",
+      children: [{
+        object: "block",
+        type: "bulleted_list_item",
+        bulleted_list_item: { rich_text: [{ type: "text", text: { content: "항목 101" } }] },
+      }],
+    });
+  });
+
   it("category/tags/summary/report를 properties로 설정한다", async () => {
     mockClient.pages.create.mockResolvedValue({ id: "n", url: "u" });
 

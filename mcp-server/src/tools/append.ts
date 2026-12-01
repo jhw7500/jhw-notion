@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
-import { callNotion } from "../notion/api.js";
+import { appendPageChildren } from "../notion/api.js";
 import { h3, paragraphBlocks } from "../notion/blocks.js";
 import { normalizePageId } from "../notion/page-id.js";
 import { defaultPageCache } from "../cache/page-cache.js";
@@ -14,15 +14,13 @@ import {
   type NotionWriteTarget,
 } from "../notion/authority-guard.js";
 
-const MAX_BLOCKS_PER_REQUEST = 100;
-
 const AppendInput = z.object({
   pageId: z
     .string()
     .describe("보강할 Notion 페이지 URL 또는 UUID"),
   content: z
     .string()
-    .describe("페이지 끝에 추가할 본문 markdown (빈 줄로 paragraph 분리)"),
+    .describe("페이지 끝에 추가할 본문 Markdown. ##·### 제목과 -·1. 목록을 지원합니다."),
   heading: z
     .string()
     .max(200, "heading은 200자 이내여야 합니다.")
@@ -60,32 +58,9 @@ export function registerAppend(server: McpServer, authority: NotionAuthorityGuar
       // 첫 배치부터 원격 상태가 바뀔 수 있으므로 부분 실패 시에도 stale 캐시를 남기지 않는다.
       defaultPageCache.delete(normalizedPageId);
 
-      let batches = 0;
-      let appendedBlocks = 0;
-      try {
-        for (let offset = 0; offset < children.length; offset += MAX_BLOCKS_PER_REQUEST) {
-          const batch = children.slice(offset, offset + MAX_BLOCKS_PER_REQUEST);
-          await callNotion(
-            () =>
-              notion.blocks.children.append({
-                block_id: normalizedPageId,
-                children: batch,
-              }),
-            // append는 응답 유실 시 성공 여부를 판별할 수 없는 비멱등 호출이다.
-            // 자동 재시도하면 같은 블록이 중복될 수 있으므로 한 번만 시도한다.
-            { operation: "append.blocks.append", attempts: 1 }
-          );
-          batches++;
-          appendedBlocks += batch.length;
-        }
-      } catch (error) {
-        if (appendedBlocks === 0) throw error;
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(
-          `Notion append가 ${appendedBlocks}개 블록 후 부분 실패했습니다. ` +
-            `이미 추가된 블록이 있으므로 동일 요청을 자동 재시도하지 마세요. 원인: ${reason}`
-        );
-      }
+      const { appendedBlocks, batches } = await appendPageChildren(
+        notion, normalizedPageId, children, "append.blocks.append",
+      );
 
       return {
         content: [

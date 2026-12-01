@@ -49,11 +49,50 @@ describe("paragraphBlocks", () => {
     }
   });
 
-  it("preserves markdown formatting characters", () => {
-    const blocks = paragraphBlocks("# Heading\n\n- item 1\n- item 2");
-    expect(blocks).toHaveLength(2);
-    expect(blocks[0].paragraph.rich_text[0].text.content).toBe("# Heading");
-    expect(blocks[1].paragraph.rich_text[0].text.content).toBe("- item 1\n- item 2");
+  it("converts second- and third-level headings in body order", () => {
+    expect(paragraphBlocks("Intro\n## Background\nDetails\n### Scope")).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: "Intro" } }] } },
+      { type: "heading_2", heading_2: { rich_text: [{ text: { content: "Background" } }] } },
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: "Details" } }] } },
+      { type: "heading_3", heading_3: { rich_text: [{ text: { content: "Scope" } }] } },
+    ]);
+  });
+
+  it("turns adjacent bullet and numbered lines into individual list items", () => {
+    expect(paragraphBlocks("- apple\n- pear\n1. first\n2. second")).toMatchObject([
+      { type: "bulleted_list_item", bulleted_list_item: { rich_text: [{ text: { content: "apple" } }] } },
+      { type: "bulleted_list_item", bulleted_list_item: { rich_text: [{ text: { content: "pear" } }] } },
+      { type: "numbered_list_item", numbered_list_item: { rich_text: [{ text: { content: "first" } }] } },
+      { type: "numbered_list_item", numbered_list_item: { rich_text: [{ text: { content: "second" } }] } },
+    ]);
+  });
+
+  it.each([
+    ["````", "```"],
+    ["~~~~", "~~~"],
+  ])("leaves the contents of a %s fence as literal text", (fence, shorterFence) => {
+    const fenced = [fence + "markdown", "## literal", shorterFence, "- literal", "", "1. literal", fence].join("\n");
+    expect(paragraphBlocks(fenced + "\n### Heading")).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: fenced } }] } },
+      { type: "heading_3", heading_3: { rich_text: [{ text: { content: "Heading" } }] } },
+    ]);
+  });
+
+  it("preserves unsupported Markdown as paragraph text", () => {
+    const text = "# Heading\n#### Detail\n  - indented\n**bold**\n| table |";
+    expect(paragraphBlocks(text)).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: text } }] } },
+    ]);
+  });
+
+  it("preserves long list item text across bounded rich text runs", () => {
+    const prefix = "x".repeat(1999);
+    expect(paragraphBlocks("- " + prefix + "🙂 end")).toMatchObject([
+      {
+        type: "bulleted_list_item",
+        bulleted_list_item: { rich_text: [{ text: { content: prefix } }, { text: { content: "🙂 end" } }] },
+      },
+    ]);
   });
 });
 
