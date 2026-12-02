@@ -36,6 +36,7 @@ jobs:
         run: npm ci
 
       - name: Build the MCP server
+        id: build
         working-directory: mcp-server
         run: npm run build
 
@@ -45,9 +46,12 @@ jobs:
 
       - name: Run MCP server tests
         working-directory: mcp-server
-        run: npm test
+        # The 4 MiB ObserveJournal fixture reached the 15s default on hosted runners.
+        run: npm test -- --testTimeout=30000
 
+      # Collect each suite's result after a successful build, even after a test failure.
       - name: Run Linux runtime tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           runtime_tests=()
           for test_file in scripts/test-runtime-*.mjs; do
@@ -64,7 +68,9 @@ jobs:
 
       # Hook preflight rebuilds dist after the runtime tests have read it.
       - name: Test hook preflight
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/test-hook-preflight.sh
 
       - name: Test installer safety and skill contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/test-install-safety.sh
