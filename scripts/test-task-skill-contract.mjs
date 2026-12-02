@@ -819,9 +819,11 @@ const hostOnlyLifecycleCounts = new Map([
 ]);
 
 const recoveryInterpretationRules = [
-  "`inactive`: 반환된 canonical `task_id`를 기존 Task 재개 block의 `--task`에 사용하고 registration field는 보내지 않는다.",
+  "`inactive`와 `released.status: handoff`: 닫힌 formal Issue의 최신 Handoff다.",
+  "그 밖의 `inactive`: 반환된 canonical `task_id`를 기존 Task 재개 block의 `--task`에 사용하고 registration field는 보내지 않는다.",
   "`active`: `task_id`, `claim_id`, `host`, `branch`, `worktree_ref`, `started_at` 여섯 Claim 좌표와 recovery observations만 보여주고, 별도 승인 전에는 멈춘다.",
-  "`handoff.available: false`: exact latest generation에는 Handoff가 없다는 뜻이다.",
+  "`handoff.available: false`: 재개에 사용할 Handoff가 제공되지 않았다.",
+  "`WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_issue_open`",
   "`process_exists: false`: recovery observation일 뿐 stale 판정이 아니다.",
   "takeover 성공 후에는 반환된 새 `claim_id`만 사용해 `task status`를 확인한다.",
   "`TASK_CONTRACT_MISMATCH`: checkout recovery discovery로 canonical Task를 찾고 formal registration을 반복하지 않는다.",
@@ -866,6 +868,18 @@ async function assertRecoveryDiscoveryConsumerContract(label, markdown) {
     `${label}: released discovery preserves the frozen cleanup coordinates`);
   assert.equal(released.calls.some((call) => call.includes("cleanup") || call.includes("takeover")), false,
     `${label}: discovery does not authorize cleanup or a successor Claim`);
+
+  const closedHandoffEnvelope = {
+    ...releasedDiscoveryEnvelope,
+    result: {
+      ...releasedDiscoveryEnvelope.result,
+      released: { ...releasedDiscoveryEnvelope.result.released, status: "handoff" },
+    },
+  };
+  const closedHandoff = await runRecoveryDiscovery(markdown, closedHandoffEnvelope);
+  assert.equal(closedHandoff.exitCode, 0);
+  assert.deepEqual(JSON.parse(closedHandoff.stdout), closedHandoffEnvelope);
+  assert.deepEqual(closedHandoff.calls, [["preflight"], expectedRecoveryDiscoveryArgs(closedHandoff.checkoutRoot)]);
 
   const resumed = await runWorkflow(markdown, { name: "resume" });
   assert.equal(resumed.exitCode, 0);

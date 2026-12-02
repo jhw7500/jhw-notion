@@ -312,7 +312,7 @@ class GateSourceRunner implements GitHubSourceRunner {
     number: 1,
     html_url: "https://github.com/jhw7500/control/issues/1",
     updated_at: "2026-08-13T00:00:00Z",
-    state: "open" as const,
+    state: "open" as "open" | "closed",
   };
 
   constructor(private readonly delegate = new ProcessRunner()) {}
@@ -1895,6 +1895,169 @@ describe("Phase 1A deterministic adversarial gate", () => {
     });
     expect(await exists(join(fixture.cloneA, "handoffs", formal.id, `${firstClaimId}.md`))).toBe(true);
   }, 30_000);
+
+  it.each(["direct", "reopened during cleanup"] as const)(
+    "cleans an integrated closed formal Handoff while keeping its evidence and branch (%s)",
+    async (scenario) => {
+      const fixture = await makeGateFixture();
+      const runner = new GateSourceRunner();
+      let reopenOnPending = false;
+      const graph = graphFor(fixture, fixture.cloneA, {
+        worktreeHooks: {
+          afterSave: () => {
+            if (reopenOnPending) {
+              runner.issue.state = "open";
+              reopenOnPending = false;
+            }
+          },
+        },
+      });
+      await graph.catalog.registerRepository(repositoryInput);
+      const formal = (await graph.catalog.registerFormalTask({ ...issueInput, ...emptyTaskContractIntent() })).task;
+      const source = new GitHubSourceService({
+        runner,
+        catalog: graph.catalog,
+        projects: {
+          requireProjectRepository: async () => undefined,
+          resolveUniqueProjectForRepository: async () => ({
+            project_id: "prj-control", source_revision: "2026-08-29T00:00:00Z",
+          }),
+        },
+      });
+      const taskService = new TaskService(graph.config, graph.claims, graph.worktrees, graph.registry, undefined, undefined, {
+        readFormalIssueState: (task, repository) => source.readFormalIssueState(task, repository),
+      });
+      const dependencies = cliDependencies(graph, { source, taskService });
+      const startArgs = [
+        "task", "start", "--task", formal.id, "--repo-path", fixture.sourceRepo,
+        "--session", "codex-closed-handoff", "--origin-adapter", "codex",
+      ];
+      const started = await runCli(startArgs, dependencies);
+      expect(started.exitCode).toBe(0);
+      const claim = JSON.parse(started.stdout).result.claim;
+      const worktree = join(fixture.worktreeRoot, claim.worktree_ref);
+      const local = join(worktree, ".ai", "handoff.md");
+      await writeFile(join(worktree, "integrated.txt"), "completed change\n", "utf8");
+      await git(worktree, "add", "integrated.txt");
+      await git(worktree, "commit", "-m", "Complete formal Issue");
+      const tip = (await git(worktree, "rev-parse", "HEAD")).trim();
+      const finished = await runCli([
+        "task", "finish", "--task", formal.id, "--claim", claim.claim_id, "--status", "handoff",
+        "--validation", "cleanup regression fixture: pass", "--progress", "preserve released evidence",
+      ], dependencies);
+      expect(finished.exitCode).toBe(0);
+      const history = await graph.claims.getClaimHistory(formal.id, claim.claim_id);
+      const pointer = history.handoff_path!;
+      const handoffBytes = await readFile(join(fixture.cloneA, pointer));
+      const registryHead = await git(fixture.cloneA, "rev-parse", "HEAD");
+      const cleanupArgs = ["task", "recover", "--task", formal.id, "--expect", claim.claim_id, "--action", "cleanup"];
+      const discoveryArgs = [
+        "task", "recover", "--action", "status", "--resolve-from-checkout", "true",
+        "--repo-path", fixture.sourceRepo, "--issue-url", issueInput.issue_url,
+      ];
+
+      const open = await runCli(cleanupArgs, dependencies);
+      expect(open.exitCode).toBe(1);
+      expect(JSON.parse(open.stderr)).toEqual({
+        error: { code: "WORKTREE_CLEANUP_NOT_ALLOWED", reason: "handoff_issue_open" },
+      });
+      expect(await readFile(local)).toEqual(handoffBytes);
+
+      runner.issue.state = "closed";
+      const closedStart = await runCli(startArgs, dependencies);
+      expect(JSON.parse(closedStart.stderr)).toEqual({ error: { code: "TASK_COMPLETED" } });
+      const unintegrated = await runCli(cleanupArgs, dependencies);
+      expect(unintegrated.exitCode).toBe(1);
+      expect(JSON.parse(unintegrated.stderr)).toEqual({
+        error: { code: "WORKTREE_UNPUSHED", reason: "integration_untrusted" },
+      });
+      await git(fixture.sourceRepo, "merge", "--ff-only", claim.branch);
+      const statePath = join(fixture.stateDir, "worktrees.json");
+      const stateBefore = await readFile(statePath);
+      const discovery = await runCli(discoveryArgs, dependencies);
+      expect(discovery.exitCode).toBe(0);
+      expect(JSON.parse(discovery.stdout).result).toMatchObject({
+        state: "inactive", handoff: { available: false },
+        released: { available: true, unique_latest: true, claim_id: claim.claim_id, status: "handoff",
+          cleanup: { target: "matched", worktree_head: tip } },
+      });
+      expect(await readFile(statePath)).toEqual(stateBefore);
+      expect(discovery.stdout).not.toContain(fixture.root);
+
+      await writeFile(join(worktree, "untracked.txt"), "operator data\n", "utf8");
+      const dirty = await runCli(cleanupArgs, dependencies);
+      expect(dirty.exitCode).toBe(1);
+      expect(JSON.parse(dirty.stderr)).toEqual({ error: { code: "WORKTREE_DIRTY" } });
+      expect(await readFile(join(worktree, "untracked.txt"), "utf8")).toBe("operator data\n");
+      await unlink(join(worktree, "untracked.txt"));
+      await writeFile(local, "operator changed the local copy", "utf8");
+      const changed = await runCli(cleanupArgs, dependencies);
+      expect(changed.exitCode).toBe(1);
+      expect(JSON.parse(changed.stderr)).toEqual({ error: { code: "WORKTREE_DIRTY", reason: "handoff_copy_mismatch" } });
+      expect(await readFile(local, "utf8")).toBe("operator changed the local copy");
+      await writeFile(local, handoffBytes);
+
+      if (scenario === "reopened during cleanup") {
+        reopenOnPending = true;
+        const reopened = await runCli(cleanupArgs, dependencies);
+        expect(reopened.exitCode).toBe(1);
+        expect(JSON.parse(reopened.stderr)).toEqual({
+          error: { code: "WORKTREE_CLEANUP_NOT_ALLOWED", reason: "handoff_issue_open" },
+        });
+        expect(await readFile(local)).toEqual(handoffBytes);
+        expect(JSON.parse(await readFile(statePath, "utf8")).worktrees[claim.worktree_ref].lifecycle).toBe("active");
+        const resumed = await runCli(startArgs, dependencies);
+        expect(resumed.exitCode).toBe(0);
+        const result = JSON.parse(resumed.stdout).result;
+        expect(result.claim.claim_id).not.toBe(claim.claim_id);
+        expect(result.latest_handoff.claim_id).toBe(claim.claim_id);
+        expect(await readFile(local)).toEqual(handoffBytes);
+        return;
+      }
+
+      const cleanup = await runCli(cleanupArgs, dependencies);
+      expect(cleanup.exitCode).toBe(0);
+      expect(JSON.parse(cleanup.stdout).result).toMatchObject({
+        kind: "cleanup", task_id: formal.id, claim_id: claim.claim_id,
+        worktree_ref: claim.worktree_ref, removed: true, recovered: false,
+        lifecycle: "removed", cleanup_policy: "ancestor", branch_preserved: true,
+      });
+      expect(await exists(worktree)).toBe(false);
+      expect((await git(fixture.sourceRepo, "rev-parse", claim.branch)).trim()).toBe(tip);
+      expect(await git(fixture.cloneA, "rev-parse", "HEAD")).toBe(registryHead);
+      expect(await graph.claims.getClaimHistory(formal.id, claim.claim_id)).toEqual(history);
+      expect(await graph.claims.getActive(formal.id)).toBeUndefined();
+      expect(await readFile(join(fixture.cloneA, pointer))).toEqual(handoffBytes);
+      const handoff = await runCli(["task", "handoff", "--task", formal.id, "--claim", claim.claim_id], dependencies);
+      expect(handoff.exitCode).toBe(0);
+      expect(JSON.parse(handoff.stdout).result.handoff_pointer).toBe(pointer);
+      const retry = await runCli(cleanupArgs, dependencies);
+      expect(retry.exitCode).toBe(0);
+      expect(JSON.parse(retry.stdout).result).toMatchObject({ recovered: true, lifecycle: "removed" });
+
+      if (scenario === "direct") {
+        runner.issue.state = "open";
+        const resumed = await runCli(startArgs, dependencies);
+        expect(resumed.exitCode).toBe(0);
+        const successorId = JSON.parse(resumed.stdout).result.claim.claim_id;
+        expect(successorId).not.toBe(claim.claim_id);
+        runner.issue.state = "closed";
+        const activeSuccessor = await runCli(cleanupArgs, dependencies);
+        expect(JSON.parse(activeSuccessor.stderr)).toEqual({ error: { code: "WORKTREE_ACTIVE_SUCCESSOR" } });
+        const releasedSuccessor = await runCli([
+          "task", "finish", "--task", formal.id, "--claim", successorId, "--status", "handoff",
+          "--validation", "successor fixture: pass", "--progress", "latest generation",
+        ], dependencies);
+        expect(releasedSuccessor.exitCode).toBe(0);
+        const stale = await runCli(cleanupArgs, dependencies);
+        expect(JSON.parse(stale.stderr)).toEqual({
+          error: { code: "WORKTREE_CLEANUP_NOT_ALLOWED", reason: "handoff_not_latest" },
+        });
+        expect(await exists(worktree)).toBe(true);
+      }
+    },
+    30_000,
+  );
 
   it("17. completed formal Claim history does not replace an open Issue as lifecycle authority", async () => {
     const fixture = await makeGateFixture();

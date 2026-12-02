@@ -312,6 +312,12 @@ export const ERROR_REASONS = [
   "duplicate_dirty_files",
   // WORKTREE_DIRTY
   "handoff_copy_not_plain_file",
+  "handoff_copy_mismatch",
+  // WORKTREE_CLEANUP_NOT_ALLOWED
+  "released_status",
+  "handoff_issue_open",
+  "handoff_issue_unverified",
+  "handoff_not_latest",
   // WORKTREE_MAPPING_AMBIGUOUS — three operator-facing recovery classes.
   "removed_checkout_present",
   "mapping_target_invalid",

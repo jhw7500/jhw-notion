@@ -566,7 +566,9 @@ export function createCliDependencies(env: NodeJS.ProcessEnv = process.env): Cli
   return {
     stateDir: config.stateDir,
     env,
-    taskService: new TaskService(config, claims, worktrees, registry, () => new Date(), sensitiveData),
+    taskService: new TaskService(config, claims, worktrees, registry, () => new Date(), sensitiveData, {
+      readFormalIssueState: (task, repository) => source.readFormalIssueState(task, repository),
+    }),
     claimService: claims,
     catalog,
     source,
@@ -3518,9 +3520,11 @@ async function execute(
       const discovered = await dependencies.source.withResolvedExistingFormalTaskReadOnly({
         repository_path,
         issue_url: required(flags, "--issue-url"),
-      }, async ({ task }) => ({
+      }, async ({ task, issue_state }) => ({
         task_id: task.id,
-        snapshot: await dependencies.taskService.recoveryDiscovery(task.id),
+        snapshot: issue_state === "closed"
+          ? await dependencies.taskService.recoveryDiscovery(task.id, "closed")
+          : await dependencies.taskService.recoveryDiscovery(task.id),
       }));
       if (discovered.snapshot.state === "active") {
         return {

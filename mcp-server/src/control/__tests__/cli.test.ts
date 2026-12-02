@@ -311,8 +311,8 @@ function makeCliDependencies(overrides: Overrides = {}): CliDependencies {
     ) => use({ task: formalTask(), alias: "example/control#1" })),
     withResolvedExistingFormalTaskReadOnly: vi.fn(async (
       _input: { repository_path: string; issue_url: string },
-      use: (resolved: { task: ReturnType<typeof formalTask>; alias: string }) => Promise<unknown>,
-    ) => use({ task: formalTask(), alias: "example/control#1" })),
+      use: (resolved: { task: ReturnType<typeof formalTask>; alias: string; issue_state: "open" }) => Promise<unknown>,
+    ) => use({ task: formalTask(), alias: "example/control#1", issue_state: "open" })),
     withResolvedTaskStatusContext: vi.fn(async <T>(
       _input: { repository_path: string },
       use: (context: { project_id: string; repo_id: string; repository_slug: string }) => Promise<T>,
