@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { ActiveClaimSchema, ClaimHistorySchema, type ActiveClaim, type ClaimHistory } from "./schemas.js";
@@ -37,6 +37,7 @@ const stateCreateFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EX
 // decides whether to delete a file. Only one of them can lose an operator's
 // work, so only one insists the file be untracked. Do not harmonize them.
 const EXPECTED_LOCAL_HANDOFF_ENTRY = `?? ${LOCAL_HANDOFF_RELATIVE_PATH}`;
+const IGNORED_LOCAL_HANDOFF_ENTRY = `!! ${LOCAL_HANDOFF_RELATIVE_PATH}`;
 
 function removalBlockingEntries(statusEntries: readonly string[]): string[] {
   const index = statusEntries.indexOf(EXPECTED_LOCAL_HANDOFF_ENTRY);
@@ -868,14 +869,14 @@ export class WorktreeManager {
     if (handoffContent !== undefined) {
       try {
         source = await this.assertHandoffIntegration(inspection.inspection, history.head_sha ?? "");
-        if (inspection.status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
-          await this.checkHandoffCopy(inspection.inspection.path, handoffContent);
-        }
+        await this.checkHandoffResidue(inspection.inspection, handoffContent);
       } catch (cause) {
         if (cause instanceof ControlError &&
-          ["WORKTREE_UNPUSHED", "WORKTREE_CLEANUP_NOT_ALLOWED", "WORKTREE_DIRTY"].includes(cause.code) &&
-          typeof cause.details?.reason === "string") {
-          return { target: "blocked", reason: cause.details.reason, snapshot_sha256: snapshotSha256 };
+          ["WORKTREE_UNPUSHED", "WORKTREE_CLEANUP_NOT_ALLOWED", "WORKTREE_DIRTY"].includes(cause.code)) {
+          const reason = cause.details?.reason ?? (cause.code === "WORKTREE_DIRTY" ? "snapshot_changed" : undefined);
+          if (typeof reason === "string") {
+            return { target: "blocked", reason, snapshot_sha256: snapshotSha256 };
+          }
         }
         throw cause;
       }
@@ -1185,9 +1186,7 @@ export class WorktreeManager {
         throw this.handoffCleanupSnapshotChanged();
       }
       await this.assertUniqueCleanupMapping(state, mapping, root, claim.worktree_ref);
-      if (status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
-        await this.checkHandoffCopy(inspection.path, handoff.content);
-      }
+      await this.checkHandoffResidue(inspection, handoff.content);
     }
     mapping.repository_path = repository.root;
     mapping.lifecycle = "pending-remove";
@@ -1350,36 +1349,69 @@ export class WorktreeManager {
       });
     }
 
-    // Drop the tool's own handoff copy so plain `git worktree remove` can
-    // proceed — but only when the tolerance actually applied: the copy must
-    // be the untracked entry the inspection saw, a plain directory, and a
-    // regular file. lstat cannot fully close the swap race (there is no
-    // unlinkat), yet a late symlink swap can remove at most one link name,
-    // and any other new file keeps `git worktree remove` refusing below.
-    //
-    // Only the regular-file half is reachable from a file layout: a symlinked
-    // copy still reports as `?? .ai/handoff.md`. The directory half cannot be,
-    // because Git never produces that entry when `.ai` is a symlink — it
-    // reports `?? .ai` when the link is untracked and says nothing at all when
-    // the link is committed, since it does not descend through one. The same
-    // holds for the directory being absent or not a directory at all: none of
-    // those coexist with the entry. That half exists for the swap race alone,
-    // which is why no fixture reaches it — the symlinked-directory test is
-    // stopped by the dirty check above, before this tolerance is consulted.
-    if (status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
-      if (handoff) {
-        await this.checkHandoffCopy(current.path, handoff.content, true);
-      } else {
-        await this.dropLocalHandoffCopy(current);
-      }
+    if (handoff) {
+      // Non-force Git removal can discard ignored files. Check the entire
+      // residue after the final Issue, mapping, and source checks.
+      await this.checkHandoffResidue(current, handoff.content, true);
+    } else if (status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
+      await this.dropLocalHandoffCopy(current);
       await this.removeLocalHandoffDirectory(current);
     }
     await this.git(["-C", mapping.repository_path, "worktree", "remove", current.path]);
     mapping.lifecycle = "removed";
-    // If this persistence fails, the original pending-remove state remains a
-    // recoverable tombstone and a successor cannot be mistaken for it.
+    // A failed final save leaves the recoverable pending-remove tombstone.
     await this.saveState(state);
     return { removed: true, recovered, lifecycle: "removed" };
+  }
+
+  private async checkHandoffResidue(current: WorktreeInspection, content: string, removeCopy = false): Promise<void> {
+    const reject = (entries: string[]) => new ControlError("WORKTREE_DIRTY", "Refusing to remove a Handoff worktree with additional files", {
+      worktree_ref: current.worktree_ref,
+      dirty_files: entries.map((line) => line.slice(3)),
+    });
+    const entries = await this.worktreeStatusEntries(current.path, true);
+    const onlyToolCopy = entries.length === 1 &&
+      (entries[0] === EXPECTED_LOCAL_HANDOFF_ENTRY || entries[0] === IGNORED_LOCAL_HANDOFF_ENTRY);
+    if (entries.length > 0 && !onlyToolCopy) throw reject(entries);
+    await this.assertHandoffFileTypes(current);
+    if (onlyToolCopy) await this.checkHandoffCopy(current.path, content, removeCopy);
+    if (!removeCopy) return;
+
+    if (onlyToolCopy) {
+      await this.removeLocalHandoffDirectory(current);
+      await this.assertHandoffFileTypes(current);
+    }
+    // Recheck residue after the verified copy is gone, immediately before Git removal.
+    const remaining = await this.worktreeStatusEntries(current.path, true);
+    if (remaining.length > 0) throw reject(remaining);
+  }
+
+  private async assertHandoffFileTypes(current: WorktreeInspection): Promise<void> {
+    const unsafe = () => new ControlError("WORKTREE_DIRTY", "Cannot prove the Handoff worktree contains only supported file types", {
+      worktree_ref: current.worktree_ref,
+    });
+    const scan = async (path: string): Promise<void> => {
+      const dir = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+      try {
+        const anchor = `/proc/self/fd/${dir.fd}`;
+        for (const entry of await readdir(anchor, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            await scan(join(anchor, entry.name));
+          } else if (!entry.isFile() && !entry.isSymbolicLink()) {
+            // Git status omits entries such as FIFOs and sockets, even with --ignored.
+            throw unsafe();
+          }
+        }
+      } finally {
+        await dir.close();
+      }
+    };
+    try {
+      await scan(current.path);
+    } catch (cause) {
+      if (cause instanceof ControlError) throw cause;
+      throw unsafe();
+    }
   }
 
   private async reconcileReopenedHandoff(
@@ -1557,6 +1589,14 @@ export class WorktreeManager {
     return output === `refs/heads/${branch}`;
   }
 
+  private async worktreeStatusEntries(path: string, includeIgnored = false): Promise<string[]> {
+    const status = await this.git([
+      "-C", path, "status", "--porcelain", "--untracked-files=all",
+      ...(includeIgnored ? ["--ignored=traditional"] : []),
+    ]);
+    return status.stdout.split("\n").filter(Boolean);
+  }
+
   private async inspectMappedFull(
     mapping: WorktreeMapping,
     claim: WorktreeClaim,
@@ -1566,8 +1606,7 @@ export class WorktreeManager {
     await this.verifyWorktree(mapping.path, claim.branch, mapping.repository_identity, root);
     // Enumerate untracked files rather than collapsing a new `.ai/` directory;
     // retry evidence permits exactly `.ai/handoff.md`, never an opaque folder.
-    const status = await this.git(["-C", mapping.path, "status", "--porcelain", "--untracked-files=all"]);
-    const statusEntries = status.stdout.split("\n").filter(Boolean);
+    const statusEntries = await this.worktreeStatusEntries(mapping.path);
     const dirtyFiles = statusEntries.map((line) => line.slice(3));
     const head = (await this.git(["-C", mapping.path, "rev-parse", "HEAD"])).stdout.trim();
     const configuredUpstream = (await this.git([
