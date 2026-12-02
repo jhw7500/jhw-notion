@@ -67,7 +67,7 @@ AI TUI에서 `/jhw:*` 접두사로 호출되는 스킬. 각 스킬은 사용자 
 | `import.md` | Notion 검색 결과를 현재 프로젝트 `~/.claude/projects/<slug>/memory/` 폴더로 불러와 로컬 참조 파일로 저장. 다중 키워드 병렬 검색 + 승인 + 연속 실행 지원. |
 | `cclog.md` | Claude Code 세션 JSONL을 시간순으로 조회 (도구 호출 포함 옵션). 대상이 Notion이 아니므로 recall에 흡수하지 않고 별도 유지. |
 | `load.md` | 세션·노션·깃 작업내역을 cwd 공통 축으로 시간순 타임라인 머지 (조회 전용). `--source`/`--last`/`--since`/`--tools`/`--author` 옵션. 세션 백엔드는 cclog와 동일 slug, 노션은 `jhw_history`. |
-| `pr.md` | canonical PR lifecycle. `--review|--no-review` 정책, head-scoped App/워크플로우 리뷰, required CI·타겟·현재-head·mergeability 게이트와 `--merge`/`--target`/`--auto-fix`/`--base`/`--reviewers`/`--timeout`/`--max-rounds`/`--block-on` 옵션. |
+| `pr.md` | canonical PR lifecycle. `--review|--no-review` 정책, head-scoped App/워크플로우 리뷰, required CI·타겟·현재-head·mergeability 게이트와 `--merge`/`--target`/`--auto-fix`/`--base`/`--reviewers`/`--app-reviewers`/`--timeout`/`--max-rounds`/`--block-on` 옵션. |
 | `issue.md` | 좁은 GitHub Issue 생성. `--review|--no-review` 정책, 지원 증명 reviewer mention, bounded wait·요약과 `--timeout` 옵션. feedback으로 Issue를 수정·닫기·구현하지 않음. |
 | `commit.md` | Change Evidence Contract v1 커밋 작성. 직접 커밋과 PR용 커밋에 같은 필드·실제 검증·확인된 Issue/PR 참조 적용. |
 

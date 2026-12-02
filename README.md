@@ -685,6 +685,9 @@ PR 리뷰 정책 예시:
 
 `--review`/`--no-review`를 생략하면 저장소 설정을 따르며, 현재 설정처럼 `review.auto`와
 `workflows.<name>.auto`가 모두 없으면 호환 기본값은 review-off다.
+리뷰가 켜져 있으면 새 PR과 기존 PR의 추가 커밋 모두에서 자격을 충족한 Codex App에 기본으로 요청한다.
+`--app-reviewers`로 발송할 App을 지정하고, 모든 App 요청을 생략하려면 `--app-reviewers none`을 쓴다.
+`--reviewers`는 대기할 리뷰어를 지정한다.
 Codex와 Gemini Code Assist App 요청은 `(repo, PR, reviewer)` 누적 원장을 PR 숨은 코멘트로 공유한다.
 정상 terminal 리뷰 3회 뒤에는 현재 `head/base/diff`에 결합된 token이 필요하고, 5회부터는 token과 사유가
 모두 필요하다. 일반적인 `다음`/`진행`은 승인으로 취급하지 않으며, P0/P1이 없고 P2/P3만 남으면 추가 리뷰보다

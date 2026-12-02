@@ -207,6 +207,14 @@ function policyContractBlock(markdown) {
   return match[1];
 }
 
+function reviewRoundBlock(markdown) {
+  const match = markdown.match(
+    /<!-- pr-round-contract: execute:begin -->\n```bash\n([\s\S]*?)```\n<!-- pr-round-contract: execute:end -->/,
+  );
+  assert.ok(match, "pr skill must expose the shared review round");
+  return match[1];
+}
+
 function collectorContractBlock(markdown) {
   const match = markdown.match(/\n(collect\(\) \{[\s\S]*?\n\})\ncollect\n/);
   assert.ok(match, "pr skill must expose one executable signal collector");
@@ -1248,7 +1256,12 @@ async function main() {
   assert.ok(lstatSync(codexPrReference).isSymbolicLink(),
     "generated Codex jhw-pr reference must be a relative symlink");
   assert.match(await readFile(codexShipSkill, "utf8"), /deprecated/i);
-  const contract = `${contractBlock(prText)}\n${policyContractBlock(prText)}\n${collectorContractBlock(prText)}`;
+  const contract = [
+    contractBlock(prText),
+    policyContractBlock(prText),
+    collectorContractBlock(prText),
+    `run_review_round() {\n${reviewRoundBlock(prText)}\n}`,
+  ].join("\n");
   const tempRoot = await mkdtemp(join(tmpdir(), "jhw-pr-contract-"));
   const fakeGh = join(tempRoot, "gh");
   const fakeGit = join(tempRoot, "git");
@@ -2025,6 +2038,71 @@ async function main() {
     );
     assert.equal(enabledLegacySelection.stdout, "gemini-code-assist\n",
       "the executable wait-set selector must normalize the legacy App alias");
+
+    const appCommands = new Map([
+      ["codex", "@codex review"],
+      ["gemini-code-assist", "/gemini review"],
+    ]);
+    const bothApps = [...appCommands.keys()];
+    const managedReviewers = ["claude", "gemini"];
+    const previousReviewComments = bothApps.flatMap((reviewer, index) => {
+      const attempt = appBudgetAttempt(index + 1, { reviewer, head: oldHead });
+      return [attempt, appBudgetResult(attempt, index + 1)];
+    });
+    const appRequestCases = [
+      ["default", "--review", undefined, bothApps, [...managedReviewers, ...bothApps]],
+      ["wait only", "--review", "claude", bothApps, ["claude"]],
+      ["Codex only", "--review --app-reviewers codex", undefined, ["codex"], [...managedReviewers, "codex"]],
+      ["exclude Codex", "--review --app-reviewers=gemini-assist", undefined, ["gemini-code-assist"],
+        [...managedReviewers, "gemini-code-assist"]],
+      ["named workflow only", "--review --app-reviewers none", "claude", [], ["claude"]],
+      ["skip", "--no-review --app-reviewers codex", undefined, [], []],
+    ];
+    for (const isNewPr of [true, false]) {
+      const issueComments = isNewPr ? [] : previousReviewComments;
+      for (const [name, args, waitFilter, apps, expectedReviewers] of appRequestCases) {
+        const scenario = `${isNewPr ? "new PR" : "existing PR with a new commit"} / ${name}`;
+        const result = await run(
+          baseState({ prExists: !isNewPr, issueComments }),
+          [
+            'unset JHW_PR_REVIEWERS_FILTER',
+            ...(waitFilter ? [`JHW_PR_REVIEWERS_FILTER=${waitFilter}`] : []),
+            `mode="$(jhw_pr_review_mode_from_args ${args})" || exit $?`,
+            `jhw_pr_app_review_authorization_from_args ${args} || exit $?`,
+            'EFFECTIVE_REVIEW_POLICY="$mode"',
+            isNewPr ? 'jhw_pr_apply_new_pr_policy "$mode" || exit $?'
+              : 'jhw_pr_apply_existing_pr_policy "$mode" "$ROUND_HEAD" || exit $?',
+            'ROUND_BASE_OID="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)" || exit $?',
+            'run_review_round || exit $?',
+            "printf '%s' \"$ROUND_EXPECTED_REVIEWERS\"",
+          ].join("\n"),
+        );
+        assert.equal(result.state.prHead, currentHead, scenario);
+        const posted = result.state.issueComments.slice(issueComments.length);
+        assert.deepEqual(posted.map(({ body }) => body.split("\n")[0]), apps.map((reviewer) => appCommands.get(reviewer)),
+          `${scenario} must post only the selected App requests`);
+        for (const [index, reviewer] of apps.entries()) {
+          assert.ok(posted[index].body.includes(`<!-- jhw-pr:review-request reviewer=${reviewer} head=${currentHead} base=${currentBaseOid} -->`),
+            `${scenario} must request ${reviewer} for the current GitHub snapshot`);
+          assert.match(posted[index].body, /jhw-pr:app-review-attempt:v1/);
+        }
+        assert.equal(result.stdout, expectedReviewers.join("\n"), `${scenario} planned reviewers`);
+        const ledgerReads = result.log.filter((args) =>
+          isGh(args, "api", "repos/example/repo/issues/42/comments?per_page=100") &&
+          hasOption(args, "--jq", '.[] | [.id, .user.login, .created_at, ((.body // "") | @base64)] | @tsv'));
+        assert.equal(ledgerReads.length, apps.length, `${scenario} must check the budget only for selected Apps`);
+      }
+    }
+
+    for (const args of [
+      "--app-reviewers", "--app-reviewers=", "--app-reviewers codex,", "--app-reviewers claude",
+      "--app-reviewers none,codex", "--app-reviewers gemini-assist,gemini-code-assist",
+      "--app-reviewers codex --app-reviewers=none",
+    ]) {
+      const invalid = await runResult(baseState(), `jhw_pr_app_review_authorization_from_args ${args}`);
+      assert.equal(invalid.code, 2, `App scope must reject ${args}`);
+      assert.match(invalid.stderr, /--app-reviewers/);
+    }
 
     const reviewSurfaceCanaries = await run(
       baseState({
