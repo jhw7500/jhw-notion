@@ -193,9 +193,10 @@ child 등록은 Claim/start보다 먼저 commit된다. 등록 뒤 admission 또�
 
 결과는 다음 경계로 해석한다.
 
-- `inactive`: 반환된 canonical `task_id`를 기존 Task 재개 block의 `--task`에 사용하고 registration field는 보내지 않는다.
+- `inactive`와 `released.status: handoff`: 닫힌 formal Issue의 최신 Handoff다. `released.claim_id`와 `released.cleanup.target`을 확인해 아래 exact cleanup 절차를 따른다.
+- 그 밖의 `inactive`: 반환된 canonical `task_id`를 기존 Task 재개 block의 `--task`에 사용하고 registration field는 보내지 않는다.
 - `active`: `task_id`, `claim_id`, `host`, `branch`, `worktree_ref`, `started_at` 여섯 Claim 좌표와 recovery observations만 보여주고, 별도 승인 전에는 멈춘다.
-- `handoff.available: false`: exact latest generation에는 Handoff가 없다는 뜻이다.
+- `handoff.available: false`: 재개에 사용할 Handoff가 제공되지 않았다. `released.status: handoff`이면 `task handoff --task <tsk-id> --claim <released-claim-id>`로 기록을 읽을 수 있다.
 - `process_exists: false`: recovery observation일 뿐 stale 판정이 아니다.
 - `session_end.status: recorded`: exact Task/Claim 후보가 하나이고 현재 adapter/worktree/branch/HEAD/dirty/ahead/behind와 모두 일치한 정상 종료 증거다. 출력된 `origin_adapter`와 `occurred_at`만 함께 보여주되 lifecycle 변경 근거로 자동 사용하지 않는다.
 - `session_end.status: absent | ambiguous | unverified`: 종료 증거가 없거나 하나로 확정할 수 없거나 안전성/현재 좌표 일치를 검증하지 못했다는 뜻이다. crash·kill·timeout과 구분하지 못하므로 stale로 판정하지 않는다.
@@ -204,6 +205,8 @@ child 등록은 Claim/start보다 먼저 commit된다. 등록 뒤 admission 또�
 - `TASK_ALREADY_CLAIMED`: 반환된 exact Claim 좌표를 recovery status로 확인하고 자동 takeover하지 않는다.
 
 `active`에서 session ID, absolute path, Project/Repository 내부 좌표, Work Contract, token, raw message와 다른 result field를 표시하지 않는다. `inactive`에서 `handoff.available: true`인 경우에만 반환된 bounded latest Handoff를 재개 context로 사용한다. discovery가 nonzero이면 stable `error.code`만 보고 멈추며 registration fallback이나 자동 retry를 하지 않는다.
+
+formal Task 재개 중 `TASK_COMPLETED`는 live GitHub Issue가 닫혔음을 뜻한다. checkout 기반 discovery로 최신 released Claim과 cleanup 상태를 확인한다.
 
 성공 결과에 `latest_handoff`가 있을 때만 그것을 재개 context로 보여준다. `latest_handoff`가 없고(강제종료 등) 사용자가 컨텍스트 복구를 요청하면 repo root의 `HANDOFF.<세션>.md`를 보조 context로 읽을 수 있다 — Task 좌표·상태·증거는 command 결과만 정본이다. `TASK_COMPLETED`, `WORKTREE_CLEANUP_REQUIRED`, source/Project/repository mismatch이면 멈춘다. cleanup이 필요하면 아래 exact released-generation 절차를 먼저 승인받는다.
 
@@ -433,13 +436,17 @@ Claim은 release됐지만 exact host mapping만 남고 checkout은 사라졌다�
 
 이 action은 host-global mutation lock에서 committed Task/Claim history와 mapping snapshot을 대조하고 exact checkout 부재를 증명한 뒤 CAS로 mapping을 durable `removed` tombstone으로 바꾼다. Claim lifecycle은 수정하지 않는다. 세 좌표를 path, session, Handoff, transcript에서 추측하지 않으며 Registry/worktree state를 직접 삭제·편집하지 않는다. `WORKTREE_MAPPING_REPAIR_UNSAFE`이면 reason을 보고 멈춘다. 성공의 `mapping_changed: false`는 이미 같은 tombstone이어서 재시도가 idempotent였다는 뜻이다.
 
-이미 release된 Claim generation의 pending cleanup은 exact history ID로만 실행한다.
+이미 release된 Claim generation의 cleanup은 exact history ID로만 실행한다. 대상 Task와 released Claim 및 작업본을 보여준 뒤 실행 직전에 별도 사용자 승인을 받는다.
 
 ```bash
 "$HOME/.local/bin/jhw-control-host" task recover --task <tsk-id> --expect <released-claim-id> --action cleanup
 ```
 
 exact `pending-remove`는 cleanup이 재개하는 상태다. active successor/cross-host/coordinate mismatch, dirty worktree, source checkout에 통합되지 않은 commit, `pending-create`, 또는 다른 generation의 ambiguous pending state에서만 멈춘다. 파일 삭제나 새 Claim으로 우회하지 않는다. cleanup은 worktree HEAD가 Task branch의 upstream 추적 ref(없으면 시작 기준 commit)보다 앞선 commit이 없거나 source checkout의 현재 attached branch에서 도달 가능하면 병합된 것으로 보고, commit 수와 무관하게 제거한다. remote에서만 병합되고 추적 ref가 사라졌다면 source checkout branch를 먼저 갱신해야 하며(별도 승인), local Task branch는 cleanup 뒤에도 남는다. `WORKTREE_UNPUSHED`는 이 cleanup 경로에서만 보인다 — 아직 병합되지 않았거나 source checkout이 detached인 것이므로, 병합과 checkout 상태를 확인하고 다시 실행한다. `task finish`는 이 코드를 표면화하지 않고 `worktree_removed: false`와 `cleanup_error`만 반환하므로, 사유를 알려면 위 cleanup을 실행한다.
+
+닫힌 formal Issue의 최신 `handoff`에 `cleanup.target: matched`가 표시되면 위 `--action cleanup`으로 정리한다. 이 경로는 active Claim 부재, 현재 GitHub Issue의 closed 상태, exact released Claim과 mapping, released HEAD의 source attached branch 통합, clean 작업본을 요구한다. 조회와 이동 직전에는 Git 무시 대상과 FIFO·소켓 같은 특수 파일을 확인한다. Registry에 커밋된 사본과 바이트가 같은 미추적 `.ai/handoff.md`는 허용한다.
+
+Handoff 정리는 같은 파일시스템에서 작업본 전체를 작업본 루트의 `.handoff-archive/<archive_ref>`로 원자적으로 옮긴다. 검사 직후 생성된 파일도 디렉터리와 함께 보존된다. 성공 결과의 `cleanup_policy: handoff-archive`와 `archive_ref`는 보관된 released Claim을 나타내며, `removed: true`는 기존 작업 경로가 비워졌음을 뜻한다. 보관본은 detached HEAD로 남고 Task branch와 Registry Handoff·Claim history는 보존된다. 같은 Claim으로 재시도하면 이동 완료와 Git 등록을 확인한다. 보관본 폐기는 별도 운영 단계다.
 
 inactive discovery의 `released.available: true`는 timestamp 동률이 없는 exact latest released generation을 다시 exact history로 결속한 결과다. `registry_head`, `history_sha256`, `cleanup.snapshot_sha256`, `cleanup.source_ref`, `cleanup.source_head`, `cleanup.worktree_head`는 private cleanup manifest를 만드는 frozen 좌표이며 삭제 허가 자체가 아니다. `cleanup.target`이 `matched`가 아니면 proof cleanup을 만들지 않는다.
 
@@ -524,7 +531,15 @@ jhw-control guard preflight
 - `HANDOFF_RETRY_CONFLICT` + `legacy_dirty_evidence_ambiguous`: 구 포맷 증거이므로 기존 것을 overwrite하지 않고 새 Handoff를 생성한다.
 - `HANDOFF_RETRY_CONFLICT` + `handoff_metadata_mismatch`·`retry_fields_changed`: 요청이 커밋본과 다르므로 커밋된 필드·좌표 그대로 사용자가 승인한 새 요청에서 재시도한다.
 - `HANDOFF_RETRY_CONFLICT` + git-state 파스 계열 `invalid_git_state_line`·`duplicate_git_state_key`·`unexpected_git_state_key`·`missing_git_state_key`·`invalid_git_state_count`·`missing_git_identity`·`invalid_dirty_digest`: 커밋된 Handoff Git-state 증거 자체 손상이므로 멈추고 손상된 정본을 별도로 복구·수정한다.
-- `WORKTREE_DIRTY` + `handoff_copy_not_plain_file`: worktree 변경 문제가 아니라 local `.ai/handoff.md` 사본이 regular file이 아닌 malformed 상태다. 멈추고 local copy 형태를 복구한다.
+- `WORKTREE_DIRTY` + `handoff_copy_not_plain_file`: 로컬 `.ai/handoff.md`가 regular file인지 확인할 수 없다. 작업본을 보존하고 사본 상태를 확인한다.
+- `WORKTREE_DIRTY` + `handoff_copy_mismatch`: 로컬 사본이 Registry Handoff와 다르다. 사본을 보존하고 달라진 내용을 확인한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `released_status`: released Claim 상태가 요청한 정리 방식을 허용하지 않는다. 닫힌 formal Issue의 최신 Handoff는 위 ancestor cleanup 절차를 따른다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_issue_open`: GitHub Issue가 열려 있다. 이동 전 재개라면 같은 live checkout을 증명해 대기 상태를 해제한다. 이동 후라면 정확한 보관본과 Git 등록을 확인해 남은 상태 기록을 완료한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_issue_unverified`: live Issue의 상태 검증 경로가 없다. 설치된 control 연결을 확인한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_archive_registration`: 보관 이동의 Git 등록을 확인할 수 없다. 두 경로와 Git 등록을 읽기 전용으로 조사하고 보관본을 유지한다. `git worktree repair`가 같은 저장소의 다른 작업본에도 영향을 줄 수 있으므로 등록 복구는 별도 승인으로 진행한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_git_operation`: 작업본에서 rebase, bisect 등 Git 작업이 진행 중이다. 해당 작업의 상태를 확인한 뒤 정리를 다시 승인받는다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_not_latest`·`snapshot_changed`: released Claim이 최신이 아니거나 검증 중 Registry·mapping·Git 상태가 바뀌었다. 읽기 전용 discovery로 현재 상태를 확인한다.
+- `WORKTREE_UNPUSHED` + `integration_untrusted`: released Handoff의 HEAD가 source checkout의 attached branch에 통합됐는지 확인한다.
 - `INVALID_WORKTREE_INSPECTION` + `duplicate_dirty_files`: inspection이 중복 dirty entry를 반환한 상태다. 멈추고 읽기 전용 status를 재실행하며, 반복되면 Git status 자체를 조사한다.
 - reason은 journal에도 `error_reason`으로 남아 사후 감사에서 같은 축을 쓴다.
 - `COMMAND_FAILED`의 optional `error.detail`은 실패한 자식 process의 redacted `command`, nullable `exit_code`, optional 최대 512 UTF-8 bytes의 `stderr_head`만 담는다. 같은 값은 journal의 `error_detail`에 남는다. 이 필드로 실패 경계를 식별하되 `stderr_head`를 전체 stderr로 간주하지 않고, detail이 없으면 자식 명령을 추측하지 않는다.

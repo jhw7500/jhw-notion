@@ -1694,6 +1694,358 @@ describe("WorktreeManager", () => {
       .rejects.toMatchObject({ code: "HOST_MISMATCH" });
   });
 
+  it("requires source ancestry for released Handoff cleanup even when upstream reports zero ahead", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    const active = claim();
+    const created = await manager.createOrReuse(active, repoDir);
+    const copy = join(created.path, ".ai", "handoff.md");
+    await mkdir(join(created.path, ".ai"));
+    await writeFile(copy, "verified fixture handoff");
+    await git(created.path, "commit", "--allow-empty", "-m", "Only on Task branch");
+    const tip = (await git(created.path, "rev-parse", "HEAD")).trim();
+    await git(repoDir, "update-ref", `refs/remotes/origin/${active.branch}`, tip);
+    await git(created.path, "branch", "--set-upstream-to", `origin/${active.branch}`, active.branch);
+    const history: ClaimHistory = {
+      ...active,
+      status: "handoff",
+      released_at: "2026-08-13T12:35:56.789Z",
+      handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+      head_sha: tip,
+    };
+    const options = { closedHandoff: { content: "verified fixture handoff", revalidate: async () => undefined } };
+    expect((await manager.inspect(active)).ahead).toBe(0);
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({
+      code: "WORKTREE_UNPUSHED", details: { reason: "integration_untrusted" },
+    });
+    await git(repoDir, "checkout", "--detach", tip);
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({
+      code: "WORKTREE_UNPUSHED", details: { reason: "integration_untrusted" },
+    });
+    await git(repoDir, "checkout", "main");
+    await git(repoDir, "merge", "--ff-only", active.branch);
+    await expect(manager.cleanupReleased({ ...history, head_sha: "a".repeat(40) }, options)).rejects.toMatchObject({
+      code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "snapshot_changed" },
+    });
+    expect(await readFile(copy, "utf8")).toBe("verified fixture handoff");
+  });
+
+  it.each(["dirty", "source moved", "modified copy"] as const)(
+    "rechecks released Handoff files and source after persisting pending removal (%s)",
+    async (change) => {
+      const { repoDir, manager } = await worktreeFixture();
+      const active = claim();
+      const created = await manager.createOrReuse(active, repoDir);
+      const copy = join(created.path, ".ai", "handoff.md");
+      await mkdir(join(created.path, ".ai"));
+      await writeFile(copy, "verified fixture handoff");
+      const history: ClaimHistory = {
+        ...active,
+        status: "handoff",
+        released_at: "2026-08-13T12:35:56.789Z",
+        handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+        head_sha: (await git(created.path, "rev-parse", "HEAD")).trim(),
+      };
+      let validations = 0;
+      const revalidate = async () => {
+        if (++validations !== 2) return;
+        if (change === "dirty") await writeFile(join(created.path, "operator.txt"), "operator data");
+        if (change === "source moved") await git(repoDir, "commit", "--allow-empty", "-m", "Concurrent source commit");
+        if (change === "modified copy") await writeFile(copy, "modified by operator");
+      };
+      await expect(manager.cleanupReleased(history, {
+        closedHandoff: { content: "verified fixture handoff", revalidate },
+      })).rejects.toMatchObject(change === "source moved"
+        ? { code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "snapshot_changed" } }
+        : { code: "WORKTREE_DIRTY" });
+      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({
+        lifecycle: "pending-remove", path_exists: true,
+      });
+      const expectedCopy = change === "modified copy" ? "modified by operator" : "verified fixture handoff";
+      expect(await readFile(copy, "utf8")).toBe(expectedCopy);
+
+      await expect(manager.cleanupReleased(history, {
+        closedHandoff: { content: "verified fixture handoff", revalidate: async () => {
+          throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Issue reopened", { reason: "handoff_issue_open" });
+        } },
+      })).rejects.toMatchObject({ code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "handoff_issue_open" } });
+      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+      expect(await readFile(copy, "utf8")).toBe(expectedCopy);
+    },
+  );
+
+  it.each([".gitignore", "info/exclude", "core.excludesFile"] as const)(
+    "blocks released Handoff cleanup for operator data from %s",
+    async (ignoreSource) => {
+      const { fixture, repoDir, manager } = await worktreeFixture();
+      const rules = ".ai/\n.operator/\n";
+      if (ignoreSource === ".gitignore") {
+        await writeFile(join(repoDir, ".gitignore"), rules);
+        await git(repoDir, "add", ".gitignore");
+        await git(repoDir, "commit", "-m", "Ignore local artifacts");
+      } else if (ignoreSource === "info/exclude") {
+        await writeFile(join(repoDir, ".git", "info", "exclude"), rules);
+      } else {
+        const excludes = join(fixture.root, "global-ignore");
+        await writeFile(excludes, rules);
+        await git(repoDir, "config", "core.excludesFile", excludes);
+      }
+
+      const active = claim();
+      const { path } = await manager.createOrReuse(active, repoDir);
+      await mkdir(join(path, ".ai"));
+      const copy = join(path, ".ai", "handoff.md");
+      const content = "committed handoff";
+      const changed = "operator's later handoff notes";
+      await writeFile(copy, changed);
+      const history: ClaimHistory = {
+        ...active,
+        status: "handoff",
+        released_at: "2026-08-13T12:35:56.789Z",
+        handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+        head_sha: (await git(path, "rev-parse", "HEAD")).trim(),
+      };
+      const cleanup = (revalidate: () => Promise<void> = async () => undefined) =>
+        manager.cleanupReleased(history, { closedHandoff: { content, revalidate } });
+      expect(await git(path, "status", "--porcelain", "--untracked-files=all")).toBe("");
+      await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
+        target: "blocked", reason: "handoff_copy_mismatch",
+      });
+      await expect(cleanup()).rejects.toMatchObject({
+        code: "WORKTREE_DIRTY", details: { reason: "handoff_copy_mismatch" },
+      });
+      expect(await readFile(copy, "utf8")).toBe(changed);
+
+      await writeFile(copy, content);
+      await mkdir(join(path, ".operator"));
+      const other = join(path, ".operator", "notes.txt");
+      const operatorData = "uncommitted operator notes";
+      await writeFile(other, operatorData);
+      expect(await git(path, "status", "--porcelain", "--untracked-files=all")).toBe("");
+      await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
+        target: "blocked", reason: "snapshot_changed",
+      });
+      await expect(cleanup()).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+      expect(await readFile(copy, "utf8")).toBe(content);
+      expect(await readFile(other, "utf8")).toBe(operatorData);
+      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+
+      await unlink(other);
+      await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({ target: "matched" });
+      let verifications = 0;
+      await expect(cleanup(async () => {
+        if (++verifications === 2) await writeFile(other, operatorData);
+      })).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+      expect(await readFile(copy, "utf8")).toBe(content);
+      expect(await readFile(other, "utf8")).toBe(operatorData);
+      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "pending-remove", path_exists: true });
+
+      await unlink(other);
+      await expect(cleanup()).resolves.toMatchObject({ removed: true, recovered: true, lifecycle: "removed" });
+      await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
+  it("refuses released Handoff cleanup when Git omits an ignored special file", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    await writeFile(join(repoDir, ".git", "info", "exclude"), ".operator/\n");
+    const active = claim();
+    const { path } = await manager.createOrReuse(active, repoDir);
+    const directory = join(path, ".operator");
+    const pipe = join(directory, "notification.fifo");
+    await mkdir(directory);
+    await execFile("mkfifo", [pipe]);
+    const history: ClaimHistory = {
+      ...active,
+      status: "handoff",
+      released_at: "2026-08-13T12:35:56.789Z",
+      handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+      head_sha: (await git(path, "rev-parse", "HEAD")).trim(),
+    };
+    const content = "committed handoff";
+    expect(await git(path, "status", "--porcelain", "--untracked-files=all", "--ignored=traditional")).toBe("");
+    await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
+      target: "blocked", reason: "snapshot_changed",
+    });
+    await expect(manager.cleanupReleased(history, {
+      closedHandoff: { content, revalidate: async () => undefined },
+    })).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+    expect((await stat(pipe)).isFIFO()).toBe(true);
+    await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+  });
+
+  it.each(["ignored file", "FIFO"] as const)(
+    "archives a released Handoff without deleting a late %s",
+    async (kind) => {
+      const { fixture, repoDir } = await worktreeFixture();
+      const config = configFor(fixture.registryDir);
+      const delegate = new ProcessRunner();
+      await writeFile(join(repoDir, ".git", "info", "exclude"), ".operator/\n");
+      const active = claim();
+      let injected = false;
+      const manager = new WorktreeManager(config, {
+        async run(command, args, options) {
+          const verb = args[args.indexOf("worktree") + 1];
+          if (!injected && command === "git" && args.includes("worktree") && ["move", "remove"].includes(verb)) {
+            injected = true;
+            await mkdir(join(config.worktreeRoot, active.worktree_ref, ".operator"));
+            const late = join(config.worktreeRoot, active.worktree_ref, ".operator", "late");
+            if (kind === "FIFO") await execFile("mkfifo", [late]);
+            else await writeFile(late, "late operator bytes");
+          }
+          return delegate.run(command, args, options);
+        },
+      });
+      const { path } = await manager.createOrReuse(active, repoDir);
+      const sourceIdentity = await stat(path, { bigint: true });
+      const head = (await git(path, "rev-parse", "HEAD")).trim();
+      const content = "committed handoff";
+      await mkdir(join(path, ".ai"));
+      await writeFile(join(path, ".ai", "handoff.md"), content);
+      const history: ClaimHistory = {
+        ...active,
+        status: "handoff",
+        released_at: "2026-08-13T12:35:56.789Z",
+        handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+        head_sha: head,
+      };
+      const result = await manager.cleanupReleased(history, {
+        closedHandoff: { content, revalidate: async () => undefined },
+      });
+      const archive = join(config.worktreeRoot, ".handoff-archive", active.claim_id);
+      expect(injected).toBe(true);
+      await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+      const archivedIdentity = await stat(archive, { bigint: true });
+      expect([archivedIdentity.dev, archivedIdentity.ino]).toEqual([sourceIdentity.dev, sourceIdentity.ino]);
+      expect((await stat(join(config.worktreeRoot, ".handoff-archive"))).mode & 0o777).toBe(0o700);
+      expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+      const late = join(archive, ".operator", "late");
+      if (kind === "FIFO") expect((await stat(late)).isFIFO()).toBe(true);
+      else expect(await readFile(late, "utf8")).toBe("late operator bytes");
+      expect(result).toMatchObject({ removed: true, cleanup_policy: "handoff-archive", branch_preserved: true });
+      expect(await git(archive, "branch", "--show-current")).toBe("");
+      expect((await git(repoDir, "rev-parse", active.branch)).trim()).toBe(head);
+
+      const successor = { ...active, claim_id: "clm-0198aabb-ccdd-7eef-8abc-0123456789ac" };
+      expect(await manager.createOrReuse(successor, repoDir)).toMatchObject({ path, reused: false });
+      expect((await stat(late)).isFIFO()).toBe(kind === "FIFO");
+    },
+  );
+
+  it("keeps an interrupted Handoff move intact when its Git registration never moved", async () => {
+    const { fixture, repoDir } = await worktreeFixture();
+    const config = configFor(fixture.registryDir);
+    const delegate = new ProcessRunner();
+    let moveCalls = 0;
+    const manager = new WorktreeManager(config, {
+      async run(command, args, options) {
+        const worktree = command === "git" ? args.indexOf("worktree") : -1;
+        if (worktree >= 0 && args[worktree + 1] === "move") {
+          moveCalls += 1;
+          // Model the interruption between Git's rename and back-link write.
+          await rename(args[worktree + 2], args[worktree + 3]);
+          throw new ControlError("COMMAND_FAILED", "injected interruption after directory rename");
+        }
+        if (worktree >= 0) expect(["repair", "remove"]).not.toContain(args[worktree + 1]);
+        return delegate.run(command, args, options);
+      },
+    });
+    const active = claim();
+    const { path } = await manager.createOrReuse(active, repoDir);
+    await mkdir(join(path, ".ai"));
+    const content = "preserved local evidence";
+    await writeFile(join(path, ".ai", "handoff.md"), content);
+    const history: ClaimHistory = {
+      ...active,
+      status: "handoff",
+      released_at: "2026-08-13T12:35:56.789Z",
+      handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+      head_sha: (await git(path, "rev-parse", "HEAD")).trim(),
+    };
+    const options = { closedHandoff: { content, revalidate: async () => undefined } };
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({ code: "COMMAND_FAILED" });
+    await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    const archive = join(config.worktreeRoot, ".handoff-archive", active.claim_id);
+    expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+    await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
+      target: "blocked", reason: "handoff_archive_registration",
+    });
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({
+      code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "handoff_archive_registration" },
+    });
+    await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "pending-remove", path_exists: false });
+    expect(moveCalls).toBe(1);
+    expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+  });
+
+  it("refuses to archive a clean Handoff worktree while bisect still holds its branch", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    const active = claim();
+    const { path } = await manager.createOrReuse(active, repoDir);
+    await git(path, "bisect", "start");
+    const history: ClaimHistory = {
+      ...active,
+      status: "handoff",
+      released_at: "2026-08-13T12:35:56.789Z",
+      handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+      head_sha: (await git(path, "rev-parse", "HEAD")).trim(),
+    };
+    expect(await git(path, "status", "--porcelain", "--untracked-files=all")).toBe("");
+    const content = "committed handoff";
+    await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
+      target: "blocked", reason: "handoff_git_operation",
+    });
+    await expect(manager.cleanupReleased(history, { closedHandoff: { content, revalidate: async () => undefined } }))
+      .rejects.toMatchObject({
+        code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "handoff_git_operation" },
+      });
+    await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+    expect((await git(path, "branch", "--show-current")).trim()).toBe(active.branch);
+  });
+
+  it.each([false, true])("finishes a pending Handoff archive after its move (reopened=%s)", async (reopened) => {
+    let saves = 0;
+    const { fixture, repoDir, manager } = await worktreeFixtureWithHooks({
+      beforeSave: () => {
+        if (++saves === 4) throw new Error("injected tombstone write failure");
+      },
+    });
+    const active = claim();
+    const created = await manager.createOrReuse(active, repoDir);
+    const history: ClaimHistory = {
+      ...active,
+      status: "handoff",
+      released_at: "2026-08-13T12:35:56.789Z",
+      handoff_path: `handoffs/${active.task_id}/${active.claim_id}.md`,
+      head_sha: (await git(created.path, "rev-parse", "HEAD")).trim(),
+    };
+    let verifications = 0;
+    const content = "verified fixture handoff";
+    const local = join(created.path, ".ai", "handoff.md");
+    await mkdir(join(created.path, ".ai"));
+    await writeFile(local, content);
+    const archive = join(configFor(fixture.registryDir).worktreeRoot, ".handoff-archive", active.claim_id);
+    const options = { closedHandoff: { content, revalidate: async () => { verifications += 1; } } };
+    await expect(manager.cleanupReleased(history, options)).rejects.toThrow("injected tombstone write failure");
+    await expect(stat(created.path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+    await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({ target: "matched" });
+    if (reopened) {
+      await expect(manager.cleanupReleased(history, {
+        closedHandoff: { content, revalidate: async () => {
+          verifications += 1;
+          throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Issue reopened", { reason: "handoff_issue_open" });
+        } },
+      })).rejects.toMatchObject({ code: "WORKTREE_CLEANUP_NOT_ALLOWED", details: { reason: "handoff_issue_open" } });
+    } else {
+      await expect(manager.cleanupReleased(history, options)).resolves.toMatchObject({
+        recovered: true, lifecycle: "removed", cleanup_policy: "handoff-archive", archive_ref: active.claim_id,
+      });
+    }
+    await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({ target: "removed" });
+    expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+    expect(verifications).toBe(3);
+  });
+
   it("discovers a released cleanup target without changing mapping, refs, index, or directory modes", async () => {
     const { fixture, repoDir, manager } = await worktreeFixture();
     const active = claim();

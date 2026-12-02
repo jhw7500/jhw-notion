@@ -394,7 +394,7 @@ export class GitHubSourceService {
 
   async withResolvedExistingFormalTaskReadOnly<T>(
     input: { repository_path: string; issue_url: string },
-    use: (resolved: ExistingFormalTaskResolution) => Promise<T>,
+    use: (resolved: ExistingFormalTaskResolution & { issue_state: VerifiedIssue["state"] }) => Promise<T>,
   ): Promise<T> {
     issueCoordinates(input.issue_url);
     this.assertCheckoutSafe({ issue_url: input.issue_url }, input.repository_path);
@@ -413,11 +413,25 @@ export class GitHubSourceService {
           task.issue_node_id !== issue.issue_node_id || task.issue_url !== issue.issue_url ||
           !task.aliases.includes(issue.alias)
         ) throw new ControlError("FORMAL_TASK_SOURCE_MISMATCH", "Verified Issue and canonical Task source disagree");
-        const resolved = { task, alias: issue.alias };
+        const resolved = { task, alias: issue.alias, issue_state: issue.state };
         this.assertCheckoutSafe(resolved, input.repository_path);
         return use(resolved);
       });
     });
+  }
+
+  /** Read the live Issue of a canonical formal Task. */
+  async readFormalIssueState(task: FormalTask, repository: RepositoryRecord): Promise<VerifiedIssue["state"]> {
+    const live = await this.readLiveRepository(repository.slug);
+    this.assertRepositoryPolicy(live, repository);
+    if (live.node_id !== repository.github_node_id) {
+      throw new ControlError("REPOSITORY_IDENTITY_MISMATCH", "Repository Record and GitHub node disagree");
+    }
+    const issue = await this.resolveIssue(repository, task.issue_url);
+    if (task.repo_id !== repository.id || issue.issue_node_id !== task.issue_node_id || !task.aliases.includes(issue.alias)) {
+      throw new ControlError("FORMAL_TASK_SOURCE_MISMATCH", "Verified Issue and canonical Task source disagree");
+    }
+    return issue.state;
   }
 
   async withResolvedTaskStatusContext<T>(
