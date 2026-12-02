@@ -180,13 +180,22 @@ const CleanupRecoveryProjectionSchema = z.object({
   removed: z.boolean(),
   recovered: z.boolean(),
   lifecycle: z.literal("removed"),
-  cleanup_policy: z.enum(["ancestor", "historical-exact-patch-v1"]).optional(),
+  cleanup_policy: z.enum(["ancestor", "historical-exact-patch-v1", "handoff-archive"]).optional(),
   branch_preserved: z.literal(true).optional(),
+  archive_ref: z.string().regex(CLAIM_ID).optional(),
   proof_sha256: Sha256Schema.optional(),
-}).strict().refine((result) => result.cleanup_policy === "historical-exact-patch-v1"
-  ? result.branch_preserved === true && result.proof_sha256 !== undefined
-  : result.proof_sha256 === undefined && (result.cleanup_policy === "ancestor"
-    ? result.branch_preserved === true : result.branch_preserved === undefined));
+}).strict().refine((result) => {
+  if (result.cleanup_policy === "handoff-archive") {
+    return result.removed && result.branch_preserved === true &&
+      result.archive_ref === result.claim_id && result.proof_sha256 === undefined;
+  }
+  if (result.archive_ref !== undefined) return false;
+  if (result.cleanup_policy === "historical-exact-patch-v1") {
+    return result.branch_preserved === true && result.proof_sha256 !== undefined;
+  }
+  return result.proof_sha256 === undefined &&
+    (result.cleanup_policy === "ancestor" ? result.branch_preserved === true : result.branch_preserved === undefined);
+});
 
 const GuardRequestInspectionSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("not_initialized"), requests: z.array(GuardRequestSchema).length(0) }).strict(),
@@ -3628,6 +3637,7 @@ async function execute(
         lifecycle: recovered.worktree.lifecycle,
         ...(recovered.worktree.cleanup_policy === undefined ? {} : { cleanup_policy: recovered.worktree.cleanup_policy }),
         ...(recovered.worktree.branch_preserved === undefined ? {} : { branch_preserved: recovered.worktree.branch_preserved }),
+        ...(recovered.worktree.archive_ref === undefined ? {} : { archive_ref: recovered.worktree.archive_ref }),
         ...(recovered.worktree.proof_sha256 === undefined ? {} : { proof_sha256: recovered.worktree.proof_sha256 }),
       }, "INVALID_RECOVERY_RESULT");
     }

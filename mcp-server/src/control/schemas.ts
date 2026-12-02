@@ -318,6 +318,8 @@ export const ERROR_REASONS = [
   "handoff_issue_open",
   "handoff_issue_unverified",
   "handoff_not_latest",
+  "handoff_archive_registration",
+  "handoff_git_operation",
   // WORKTREE_MAPPING_AMBIGUOUS — three operator-facing recovery classes.
   "removed_checkout_present",
   "mapping_target_invalid",

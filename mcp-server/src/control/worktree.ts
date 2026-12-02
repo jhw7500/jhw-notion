@@ -23,6 +23,7 @@ import {
 
 const STATE_VERSION = 2;
 const WORKTREE_STATE_FILE = "worktrees.json";
+const HANDOFF_ARCHIVE_DIRECTORY = ".handoff-archive";
 const stateReadFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const stateCreateFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 // Removal tolerates exactly the tool's own local handoff copy: its durable
@@ -92,8 +93,9 @@ export interface WorktreeRemovalResult {
   /** True when this invocation completed a prior durable pending-remove intent. */
   recovered: boolean;
   lifecycle: "removed";
-  cleanup_policy?: "ancestor" | "historical-exact-patch-v1";
+  cleanup_policy?: "ancestor" | "historical-exact-patch-v1" | "handoff-archive";
   branch_preserved?: true;
+  archive_ref?: string;
   proof_sha256?: string;
 }
 
@@ -102,8 +104,17 @@ interface ClosedHandoffEvidence {
   revalidate: () => Promise<void>;
 }
 
-interface HandoffRemoval extends ClosedHandoffEvidence {
+interface HandoffArchiveRequest extends ClosedHandoffEvidence {
   head: string;
+}
+
+interface HandoffDirectoryIdentity {
+  device: string;
+  inode: string;
+}
+
+interface HandoffArchiveIntent extends HandoffDirectoryIdentity {
+  git_dir: string;
 }
 
 interface HandoffIntegrationPoint {
@@ -200,6 +211,7 @@ interface WorktreeMapping {
   path: string;
   base_sha: string;
   lifecycle: WorktreeLifecycle;
+  handoff_archive?: HandoffArchiveIntent;
   cleanup_intent?: {
     version: 1;
     policy: "historical-exact-patch-v1";
@@ -304,6 +316,12 @@ function asMapping(value: unknown, ref: string): WorktreeMapping {
     "lifecycle",
   ];
   const intent = record.cleanup_intent;
+  const archive = record.handoff_archive as Partial<HandoffArchiveIntent> | undefined;
+  const validArchive = archive !== null && typeof archive === "object" && !Array.isArray(archive) &&
+    Object.keys(archive).length === 3 &&
+    typeof archive.device === "string" && /^[0-9]+$/.test(archive.device) &&
+    typeof archive.inode === "string" && /^[0-9]+$/.test(archive.inode) &&
+    typeof archive.git_dir === "string" && isAbsolute(archive.git_dir);
   const intentKeys = ["version", "policy", "proof_sha256", "proof_path", "registry_head", "history_sha256", "repository_slug", "mapping_sha256", "source_head", "worktree_head", "inventory_sha256"];
   const validIntent = record.lifecycle === "pending-remove-equivalent" && intent !== null && typeof intent === "object" && !Array.isArray(intent) &&
     Object.keys(intent).length === intentKeys.length && intentKeys.every((key) => key in intent) &&
@@ -314,7 +332,8 @@ function asMapping(value: unknown, ref: string): WorktreeMapping {
     ["proof_sha256", "history_sha256", "mapping_sha256", "inventory_sha256"].every((key) => /^[0-9a-f]{64}$/.test((intent as Record<string, string>)[key] ?? "")) &&
     ["registry_head", "source_head", "worktree_head"].every((key) => canonicalGitObjectId.test((intent as Record<string, string>)[key] ?? ""));
   if (
-    Object.keys(record).length !== required.length + (intent === undefined ? 0 : 1) ||
+    Object.keys(record).length !== required.length + Number(intent !== undefined) + Number(archive !== undefined) ||
+    (archive !== undefined && (record.lifecycle !== "pending-remove" || !validArchive)) ||
     required.some((key) => !(key in record)) ||
     required.slice(0, -1).some((key) => typeof record[key] !== "string") ||
     !isLifecycle(record.lifecycle) ||
@@ -544,8 +563,10 @@ export class WorktreeManager {
       });
     }
     this.assertCoordinates(mapping, history, mapping.repository_identity, root);
+    if (closedHandoff) {
+      return this.archiveClosedHandoff(history, root, mapping, { ...closedHandoff, head: history.head_sha! });
+    }
     if (mapping.lifecycle === "removed") {
-      if (closedHandoff) await closedHandoff.revalidate();
       if (await this.mappedWorktreeExists(mapping.path, root)) {
         throw new ControlError("WORKTREE_LIFECYCLE_MISMATCH", "Removed worktree tombstone still has a checkout", {
           worktree_ref: history.worktree_ref,
@@ -578,8 +599,240 @@ export class WorktreeManager {
     if (mapping.lifecycle === "pending-remove-equivalent") {
       throw new ControlError("WORKTREE_EQUIVALENCE_REQUIRED", "Equivalent cleanup can resume only with the same explicit proof");
     }
-    const removed = await this.removeIfSafe(history, closedHandoff && { ...closedHandoff, head: history.head_sha! });
+    const removed = await this.removeIfSafe(history);
     return { ...removed, cleanup_policy: "ancestor", branch_preserved: true };
+  }
+
+  private async archiveClosedHandoff(
+    claim: WorktreeClaim,
+    root: string,
+    previous: WorktreeMapping,
+    request: HandoffArchiveRequest,
+    initialSource?: HandoffIntegrationPoint,
+    recovered = previous.lifecycle !== "active",
+  ): Promise<WorktreeRemovalResult> {
+    if (previous.lifecycle !== "active" && previous.lifecycle !== "pending-remove" && previous.lifecycle !== "removed") {
+      throw this.handoffCleanupSnapshotChanged();
+    }
+    let reopened: ControlError | undefined;
+    try {
+      await request.revalidate();
+    } catch (cause) {
+      if (previous.lifecycle !== "pending-remove" || !(cause instanceof ControlError) ||
+        cause.code !== "WORKTREE_CLEANUP_NOT_ALLOWED" || cause.details?.reason !== "handoff_issue_open") throw cause;
+      reopened = cause;
+    }
+
+    const state = await this.loadState();
+    const mapping = state.worktrees[claim.worktree_ref];
+    if (!mapping || JSON.stringify(mapping) !== JSON.stringify(previous)) throw this.handoffCleanupSnapshotChanged();
+    this.assertCoordinates(mapping, claim, mapping.repository_identity, root);
+    await this.assertUniqueCleanupMapping(state, mapping, root, claim.worktree_ref);
+    const frozen = JSON.stringify(state);
+    const publish = (verify: () => Promise<void>) => this.saveState(state, async (directory) => {
+      await verify();
+      if (JSON.stringify(await this.readState(directory)) !== frozen) throw this.handoffCleanupSnapshotChanged();
+    });
+
+    const parent = join(root, HANDOFF_ARCHIVE_DIRECTORY);
+    const archive = join(parent, mapping.claim_id);
+    const archiveParent = await this.handoffDirectory(parent, true);
+    const archived = archiveParent && await this.handoffDirectory(archive);
+    const live = await this.handoffDirectory(mapping.path);
+    if (live && archived) throw this.handoffCleanupSnapshotChanged();
+
+    const result: WorktreeRemovalResult = {
+      removed: true, recovered, lifecycle: "removed", cleanup_policy: "handoff-archive",
+      branch_preserved: true, archive_ref: mapping.claim_id,
+    };
+    if (mapping.lifecycle === "removed") {
+      if (live || !archived) throw this.handoffCleanupSnapshotChanged();
+      const checkout = await this.verifyHandoffRegistration(mapping, archive, request.head);
+      if (checkout.attached) throw this.handoffCleanupSnapshotChanged();
+      return result;
+    }
+
+    const intent = mapping.handoff_archive;
+    if (live) {
+      const repository = await this.repositoryForMappedWorktree(mapping);
+      this.assertExactGeneration(mapping, claim, repository.identity, root, mapping.lifecycle);
+      // Keep the actual source checkout path when the original input was moved.
+      const selected = { ...mapping, repository_path: repository.root };
+      const registered = await this.verifyHandoffRegistration(selected, mapping.path, request.head);
+      if (!registered.attached || (intent && !this.sameHandoffDirectory(live, intent)) ||
+        (intent && registered.gitDir !== intent.git_dir)) throw this.handoffCleanupSnapshotChanged();
+
+      if (reopened) {
+        mapping.lifecycle = "active";
+        delete mapping.handoff_archive;
+        await publish(async () => {
+          const checked = await this.handoffDirectory(mapping.path);
+          if (!checked || !this.sameHandoffDirectory(checked, live) || await this.handoffDirectory(archive)) {
+            throw this.handoffCleanupSnapshotChanged();
+          }
+          const current = await this.verifyHandoffRegistration(selected, mapping.path, request.head);
+          if (!current.attached || current.gitDir !== registered.gitDir) throw this.handoffCleanupSnapshotChanged();
+        });
+        throw reopened;
+      }
+      const { inspection } = await this.inspectMappedFull(mapping, claim, root, repository.root);
+      const point = await this.assertHandoffIntegration(inspection, request.head);
+      if (initialSource && (point.source_ref !== initialSource.source_ref || point.source_head !== initialSource.source_head)) {
+        throw this.handoffCleanupSnapshotChanged();
+      }
+      await this.checkHandoffResidue(inspection, request.content);
+      await this.assertHandoffGitIdle(registered.gitDir);
+
+      if (!intent) {
+        // Keep archive coordinates private and stable across interrupted retries.
+        if (!archiveParent) {
+          await mkdir(parent, { mode: 0o700 }).catch((cause: NodeJS.ErrnoException) => {
+            if (cause.code !== "EEXIST") throw cause;
+          });
+        }
+        const directory = await this.handoffDirectory(parent, true);
+        if (directory?.device !== live.device || await this.handoffDirectory(archive)) throw this.handoffCleanupSnapshotChanged();
+        mapping.repository_path = repository.root;
+        mapping.lifecycle = "pending-remove";
+        mapping.handoff_archive = { ...live, git_dir: registered.gitDir };
+        await publish(async () => {
+          // Make creation of the private parent durable before persisting the intent.
+          await this.syncHandoffPath(root, true);
+        });
+        return this.archiveClosedHandoff(claim, root, mapping, request, point, recovered);
+      }
+
+      const current = await this.handoffDirectory(mapping.path);
+      const targetParent = await this.handoffDirectory(parent, true);
+      if (!current || !this.sameHandoffDirectory(current, intent) || targetParent?.device !== intent.device ||
+        await this.handoffDirectory(archive)) throw this.handoffCleanupSnapshotChanged();
+      // Git renames the entire directory on this filesystem. No worktree file
+      // is unlinked, even if a writer leaves additional files after inspection.
+      await this.git(["-C", mapping.repository_path, "worktree", "move", mapping.path, archive]);
+    } else if (!archived || !intent) {
+      throw this.handoffCleanupSnapshotChanged();
+    }
+
+    if (!intent) throw this.handoffCleanupSnapshotChanged();
+    const verifyMoved = async (): Promise<{ gitDir: string; attached: boolean }> => {
+      const physical = await this.handoffDirectory(archive);
+      const privateParent = await this.handoffDirectory(parent, true);
+      if (!physical || privateParent?.device !== intent.device || !this.sameHandoffDirectory(physical, intent) ||
+        await this.handoffDirectory(mapping.path)) {
+        throw this.handoffCleanupSnapshotChanged();
+      }
+      const checkout = await this.verifyHandoffRegistration(mapping, archive, request.head);
+      if (checkout.gitDir !== intent.git_dir) throw this.handoffCleanupSnapshotChanged();
+      await this.assertHandoffGitIdle(checkout.gitDir);
+      return checkout;
+    };
+    const moved = await verifyMoved();
+    if (moved.attached) {
+      // Change the per-worktree HEAD only. Checkout/switch could change files.
+      await this.git(["--git-dir", moved.gitDir, "update-ref", "--no-deref", "HEAD", request.head, request.head]);
+    }
+    // Persist the rename and both Git registration changes before publishing a
+    // tombstone that lets a successor reuse the original path and branch.
+    await this.syncHandoffPath(root, true);
+    await this.syncHandoffPath(parent, true);
+    await this.syncHandoffPath(join(archive, ".git"), false);
+    await this.syncHandoffPath(archive, true);
+    for (const leaf of ["gitdir", "HEAD"]) await this.syncHandoffPath(join(moved.gitDir, leaf), false);
+    await this.syncHandoffPath(moved.gitDir, true);
+    mapping.lifecycle = "removed";
+    delete mapping.handoff_archive;
+    await publish(async () => {
+      if ((await verifyMoved()).attached) throw this.handoffCleanupSnapshotChanged();
+    });
+    if (reopened) throw reopened;
+    return result;
+  }
+
+  private async handoffDirectory(path: string, privateParent = false): Promise<HandoffDirectoryIdentity | undefined> {
+    const info = await lstat(path, { bigint: true }).catch((cause) => {
+      if (isNotFound(cause)) return undefined;
+      throw cause;
+    });
+    if (!info) return undefined;
+    const uid = process.geteuid?.();
+    if (uid === undefined || !info.isDirectory() || info.uid !== BigInt(uid) || await realpath(path) !== path ||
+      (privateParent && (info.mode & 0o777n) !== 0o700n)) throw this.handoffCleanupSnapshotChanged();
+    return { device: String(info.dev), inode: String(info.ino) };
+  }
+
+  private sameHandoffDirectory(left: HandoffDirectoryIdentity, right: HandoffDirectoryIdentity): boolean {
+    return left.device === right.device && left.inode === right.inode;
+  }
+
+  private async verifyHandoffRegistration(
+    mapping: WorktreeMapping,
+    path: string,
+    head: string,
+  ): Promise<{ gitDir: string; attached: boolean }> {
+    const unsafe = () => new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Cannot verify the exact Handoff Git registration", {
+      reason: "handoff_archive_registration",
+    });
+    try {
+      const checkout = await this.repositoryInfo(path);
+      const gitDir = (await this.git(["-C", path, "rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const adminRoot = join(mapping.repository_identity, "worktrees");
+      const liveOrArchive = await this.git(["-C", mapping.repository_path, "worktree", "list", "--porcelain", "-z"]);
+      const registrations = liveOrArchive.stdout.split("\0\0").map((record) => record.split("\0"));
+      const selected = registrations.filter((record) => record[0] === "worktree " + path);
+      const attached = selected[0]?.includes("branch refs/heads/" + mapping.branch) ?? false;
+      if (checkout.head !== head) throw this.handoffCleanupSnapshotChanged();
+      if (checkout.root !== path || checkout.identity !== mapping.repository_identity ||
+        !isAbsolute(gitDir) || gitDir !== join(adminRoot, basename(gitDir)) || gitDir === adminRoot ||
+        !await this.handoffDirectory(gitDir) || selected.length !== 1 ||
+        !selected[0].includes("HEAD " + head) || attached === selected[0].includes("detached") ||
+        (path !== mapping.path && registrations.some((record) => record[0] === "worktree " + mapping.path))) throw unsafe();
+      // The checkout must point to the same admin record whose back-link
+      // registers this exact path. A second worktree at the same HEAD is
+      // insufficient authority to change its private HEAD.
+      const backLink = await open(join(gitDir, "gitdir"), stateReadFlags);
+      try {
+        const info = await backLink.stat();
+        if (!info.isFile() || info.size > 16 * 1024) throw unsafe();
+        const destination = (await backLink.readFile("utf8")).replace(/\n$/, "");
+        if (resolve(gitDir, destination) !== join(path, ".git")) throw unsafe();
+      } finally {
+        await backLink.close();
+      }
+      return { gitDir, attached };
+    } catch (cause) {
+      if (cause instanceof ControlError && cause.code === "WORKTREE_CLEANUP_NOT_ALLOWED") throw cause;
+      // Worktree move renames before recording the Git back-link. Keep the
+      // archive when that publication was interrupted. Git repair may affect
+      // other linked worktrees and is deliberately outside this action.
+      throw unsafe();
+    }
+  }
+
+  private async assertHandoffGitIdle(gitDir: string): Promise<void> {
+    // Git considers detached worktrees with rebase/bisect state to still hold
+    // a branch. Other in-progress operations can also have uncommitted state.
+    for (const leaf of ["rebase-merge", "rebase-apply", "BISECT_START", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"]) {
+      try {
+        await lstat(join(gitDir, leaf));
+      } catch (cause) {
+        if (isNotFound(cause)) continue;
+        throw cause;
+      }
+      throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "A Git operation is in progress in the Handoff worktree", {
+        reason: "handoff_git_operation",
+      });
+    }
+  }
+
+  private async syncHandoffPath(path: string, directory: boolean): Promise<void> {
+    const handle = await open(path, stateReadFlags | (directory ? constants.O_DIRECTORY : 0));
+    try {
+      const info = await handle.stat();
+      if (directory ? !info.isDirectory() : !info.isFile()) throw this.handoffCleanupSnapshotChanged();
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
   }
 
   private mappingSnapshotSha256(mapping: WorktreeMapping): string {
@@ -593,6 +846,7 @@ export class WorktreeManager {
       branch: mapping.branch,
       base_sha: mapping.base_sha,
       lifecycle: mapping.lifecycle,
+      handoff_archive: mapping.handoff_archive && digest(JSON.stringify(mapping.handoff_archive)),
       repository_identity: digest(mapping.repository_identity),
       path: digest(mapping.path),
     }), "utf8").digest("hex");
@@ -837,24 +1091,44 @@ export class WorktreeManager {
     if (mapping.lifecycle === "pending-create") {
       return { target: "blocked", reason: "scope_unsupported", snapshot_sha256: snapshotSha256 };
     }
-    if (mapping.lifecycle === "removed") {
+    if (mapping.lifecycle === "removed" && handoffContent === undefined) {
       return { target: "removed", snapshot_sha256: snapshotSha256 };
     }
     // Root validation is deliberately deferred until a mapping exists; an
     // uninitialized host remains a read-only, unmapped result.
     const root = await this.readOnlyWorktreeRoot();
     await this.assertUniqueCleanupMapping(state, mapping, root, history.worktree_ref);
-    if (handoffContent !== undefined && mapping.lifecycle === "pending-remove" &&
-      !await this.mappedWorktreeExists(mapping.path, root)) {
+    if (handoffContent !== undefined) {
       try {
-        await this.assertAbsentRemovalMetadata(mapping, root, history.head_sha ?? "", () => this.handoffCleanupSnapshotChanged());
+        const parent = join(root, HANDOFF_ARCHIVE_DIRECTORY);
+        const archive = join(parent, history.claim_id);
+        const physical = await this.handoffDirectory(parent, true) && await this.handoffDirectory(archive);
+        const live = await this.handoffDirectory(mapping.path);
+        if (live && mapping.handoff_archive && !this.sameHandoffDirectory(live, mapping.handoff_archive)) {
+          throw this.handoffCleanupSnapshotChanged();
+        }
+        if (physical || !live || mapping.lifecycle === "removed") {
+          const intent = mapping.handoff_archive;
+          if (live || !physical || (mapping.lifecycle !== "removed" &&
+            (mapping.lifecycle !== "pending-remove" || !intent || !this.sameHandoffDirectory(physical, intent)))) {
+            throw this.handoffCleanupSnapshotChanged();
+          }
+          const archived = await this.verifyHandoffRegistration(mapping, archive, history.head_sha ?? "");
+          if ((intent && archived.gitDir !== intent.git_dir) || (mapping.lifecycle === "removed" && archived.attached)) {
+            throw this.handoffCleanupSnapshotChanged();
+          }
+          await this.assertHandoffGitIdle(archived.gitDir);
+          const current = (await this.loadReadOnlyState()).worktrees[history.worktree_ref];
+          if (JSON.stringify(current) !== JSON.stringify(mapping)) throw this.handoffCleanupSnapshotChanged();
+          return { target: mapping.lifecycle === "removed" ? "removed" : "matched", snapshot_sha256: snapshotSha256 };
+        }
       } catch (cause) {
-        if (cause instanceof ControlError && cause.code === "WORKTREE_CLEANUP_NOT_ALLOWED") {
-          return { target: "blocked", reason: "snapshot_changed", snapshot_sha256: snapshotSha256 };
+        if (cause instanceof ControlError && cause.code === "WORKTREE_CLEANUP_NOT_ALLOWED" &&
+          typeof cause.details?.reason === "string") {
+          return { target: "blocked", reason: cause.details.reason, snapshot_sha256: snapshotSha256 };
         }
         throw cause;
       }
-      return { target: "matched", snapshot_sha256: snapshotSha256 };
     }
     const repository = await this.repositoryForMappedWorktree(mapping);
     this.assertExactGeneration(mapping, history, repository.identity, root, mapping.lifecycle);
@@ -870,6 +1144,13 @@ export class WorktreeManager {
       try {
         source = await this.assertHandoffIntegration(inspection.inspection, history.head_sha ?? "");
         await this.checkHandoffResidue(inspection.inspection, handoffContent);
+        const registered = await this.verifyHandoffRegistration(
+          { ...mapping, repository_path: repository.root }, mapping.path, history.head_sha ?? "",
+        );
+        if (!registered.attached || (mapping.handoff_archive && mapping.handoff_archive.git_dir !== registered.gitDir)) {
+          throw this.handoffCleanupSnapshotChanged();
+        }
+        await this.assertHandoffGitIdle(registered.gitDir);
       } catch (cause) {
         if (cause instanceof ControlError &&
           ["WORKTREE_UNPUSHED", "WORKTREE_CLEANUP_NOT_ALLOWED", "WORKTREE_DIRTY"].includes(cause.code)) {
@@ -1150,16 +1431,14 @@ export class WorktreeManager {
     };
   }
 
-  async removeIfSafe(claim: WorktreeClaim, handoff?: HandoffRemoval): Promise<WorktreeRemovalResult> {
+  async removeIfSafe(claim: WorktreeClaim): Promise<WorktreeRemovalResult> {
     validateClaim(claim);
     this.assertLocalHost(claim);
     const firstState = await this.loadState();
     const root = await this.worktreeRoot();
-    const first = firstState.worktrees[claim.worktree_ref];
-    if (first?.lifecycle === "pending-remove") {
-      return this.resumePendingRemove(claim, root, true, handoff);
+    if (firstState.worktrees[claim.worktree_ref]?.lifecycle === "pending-remove") {
+      return this.resumePendingRemove(claim, root, true);
     }
-    if (handoff) await handoff.revalidate();
 
     const { inspection, status_entries } = await this.inspectClaimFull(claim);
     if (removalBlockingEntries(status_entries).length > 0) {
@@ -1168,8 +1447,7 @@ export class WorktreeManager {
         dirty_files: inspection.dirty_files,
       });
     }
-    const source = handoff ? await this.assertHandoffIntegration(inspection, handoff.head) : undefined;
-    if (!handoff && inspection.ahead > 0 && !await this.isIntegrated(inspection.repository_path, inspection.head_sha)) {
+    if (inspection.ahead > 0 && !await this.isIntegrated(inspection.repository_path, inspection.head_sha)) {
       throw new ControlError("WORKTREE_UNPUSHED", "Refusing to remove a worktree with unintegrated commits", {
         worktree_ref: inspection.worktree_ref,
         ahead: inspection.ahead,
@@ -1181,19 +1459,12 @@ export class WorktreeManager {
     if (!mapping) throw new ControlError("WORKTREE_NOT_MAPPED", "Claim has no host-local worktree mapping", { worktree_ref: claim.worktree_ref });
     const repository = await this.repositoryForMappedWorktree(mapping);
     this.assertExactGeneration(mapping, claim, repository.identity, root, "active");
-    if (handoff) {
-      if (JSON.stringify(mapping) !== JSON.stringify(first)) {
-        throw this.handoffCleanupSnapshotChanged();
-      }
-      await this.assertUniqueCleanupMapping(state, mapping, root, claim.worktree_ref);
-      await this.checkHandoffResidue(inspection, handoff.content);
-    }
     mapping.repository_path = repository.root;
     mapping.lifecycle = "pending-remove";
     // Persist the destructive intent before invoking Git.
     await this.saveState(state);
 
-    return this.resumePendingRemove(claim, root, false, handoff, source);
+    return this.resumePendingRemove(claim, root, false);
   }
 
   /**
@@ -1270,11 +1541,9 @@ export class WorktreeManager {
     claim: WorktreeClaim,
     root: string,
     recovered: boolean,
-    handoff?: HandoffRemoval,
-    source?: HandoffIntegrationPoint,
   ): Promise<WorktreeRemovalResult> {
-    let state = await this.loadState();
-    let mapping = state.worktrees[claim.worktree_ref];
+    const state = await this.loadState();
+    const mapping = state.worktrees[claim.worktree_ref];
     if (!mapping) {
       throw new ControlError("WORKTREE_NOT_MAPPED", "Pending removal state disappeared", { worktree_ref: claim.worktree_ref });
     }
@@ -1295,29 +1564,8 @@ export class WorktreeManager {
       });
     }
 
-    if (handoff) {
-      const frozen = JSON.stringify(mapping);
-      let reopened: ControlError | undefined;
-      try {
-        await handoff.revalidate();
-      } catch (cause) {
-        if (!(cause instanceof ControlError) || cause.code !== "WORKTREE_CLEANUP_NOT_ALLOWED" ||
-          cause.details?.reason !== "handoff_issue_open") throw cause;
-        reopened = cause;
-      }
-      state = await this.loadState();
-      mapping = state.worktrees[claim.worktree_ref];
-      if (!mapping || JSON.stringify(mapping) !== frozen) throw this.handoffCleanupSnapshotChanged();
-      await this.assertUniqueCleanupMapping(state, mapping, root, claim.worktree_ref);
-      if (reopened) {
-        await this.reconcileReopenedHandoff(state, mapping, claim, root, handoff.head);
-        throw reopened;
-      }
-    }
+    if (mapping.handoff_archive) throw this.handoffCleanupSnapshotChanged();
     if (!await this.mappedWorktreeExists(mapping.path, root)) {
-      if (handoff) {
-        await this.assertAbsentRemovalMetadata(mapping, root, handoff.head, () => this.handoffCleanupSnapshotChanged());
-      }
       mapping.lifecycle = "removed";
       // A failed final save deliberately retains the pending-remove tombstone.
       await this.saveState(state);
@@ -1337,23 +1585,14 @@ export class WorktreeManager {
         dirty_files: current.dirty_files,
       });
     }
-    if (handoff) {
-      const checked = await this.assertHandoffIntegration(current, handoff.head);
-      if (source && (source.source_ref !== checked.source_ref || source.source_head !== checked.source_head)) {
-        throw this.handoffCleanupSnapshotChanged();
-      }
-    } else if (current.ahead > 0 && !await this.isIntegrated(current.repository_path, current.head_sha)) {
+    if (current.ahead > 0 && !await this.isIntegrated(current.repository_path, current.head_sha)) {
       throw new ControlError("WORKTREE_UNPUSHED", "Refusing to remove a worktree with newly unintegrated commits", {
         worktree_ref: current.worktree_ref,
         ahead: current.ahead,
       });
     }
 
-    if (handoff) {
-      // Non-force Git removal can discard ignored files. Check the entire
-      // residue after the final Issue, mapping, and source checks.
-      await this.checkHandoffResidue(current, handoff.content, true);
-    } else if (status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
+    if (status_entries.includes(EXPECTED_LOCAL_HANDOFF_ENTRY)) {
       await this.dropLocalHandoffCopy(current);
       await this.removeLocalHandoffDirectory(current);
     }
@@ -1364,7 +1603,7 @@ export class WorktreeManager {
     return { removed: true, recovered, lifecycle: "removed" };
   }
 
-  private async checkHandoffResidue(current: WorktreeInspection, content: string, removeCopy = false): Promise<void> {
+  private async checkHandoffResidue(current: WorktreeInspection, content: string): Promise<void> {
     const reject = (entries: string[]) => new ControlError("WORKTREE_DIRTY", "Refusing to remove a Handoff worktree with additional files", {
       worktree_ref: current.worktree_ref,
       dirty_files: entries.map((line) => line.slice(3)),
@@ -1374,16 +1613,7 @@ export class WorktreeManager {
       (entries[0] === EXPECTED_LOCAL_HANDOFF_ENTRY || entries[0] === IGNORED_LOCAL_HANDOFF_ENTRY);
     if (entries.length > 0 && !onlyToolCopy) throw reject(entries);
     await this.assertHandoffFileTypes(current);
-    if (onlyToolCopy) await this.checkHandoffCopy(current.path, content, removeCopy);
-    if (!removeCopy) return;
-
-    if (onlyToolCopy) {
-      await this.removeLocalHandoffDirectory(current);
-      await this.assertHandoffFileTypes(current);
-    }
-    // Recheck residue after the verified copy is gone, immediately before Git removal.
-    const remaining = await this.worktreeStatusEntries(current.path, true);
-    if (remaining.length > 0) throw reject(remaining);
+    if (onlyToolCopy) await this.checkHandoffCopy(current.path, content);
   }
 
   private async assertHandoffFileTypes(current: WorktreeInspection): Promise<void> {
@@ -1412,32 +1642,6 @@ export class WorktreeManager {
       if (cause instanceof ControlError) throw cause;
       throw unsafe();
     }
-  }
-
-  private async reconcileReopenedHandoff(
-    state: WorktreeState,
-    mapping: WorktreeMapping,
-    claim: WorktreeClaim,
-    root: string,
-    head: string,
-  ): Promise<void> {
-    const frozen = JSON.stringify(state);
-    const exists = await this.mappedWorktreeExists(mapping.path, root);
-    mapping.lifecycle = exists ? "active" : "removed";
-    // An open Issue may resume once the exact, still-present checkout is active
-    // again. If Git already removed it, finish only its proven tombstone.
-    await this.saveState(state, async (directory) => {
-      if (exists) {
-        await this.verifyWorktree(mapping.path, claim.branch, mapping.repository_identity, root);
-        const currentHead = (await this.git(["-C", mapping.path, "rev-parse", "HEAD"])).stdout.trim();
-        if (currentHead !== head) throw this.handoffCleanupSnapshotChanged();
-      } else {
-        await this.assertAbsentRemovalMetadata(mapping, root, head, () => this.handoffCleanupSnapshotChanged());
-      }
-      if (JSON.stringify(await this.readState(directory)) !== frozen) {
-        throw this.handoffCleanupSnapshotChanged();
-      }
-    });
   }
 
   private async dropLocalHandoffCopy(current: WorktreeInspection): Promise<void> {
@@ -1512,7 +1716,7 @@ export class WorktreeManager {
     return point;
   }
 
-  private async checkHandoffCopy(worktreePath: string, content: string, remove = false): Promise<void> {
+  private async checkHandoffCopy(worktreePath: string, content: string): Promise<void> {
     const directoryPath = join(worktreePath, LOCAL_HANDOFF_DIRECTORY);
     const unsafeCopy = () => new ControlError("WORKTREE_DIRTY", "Refusing a Handoff copy that is not a plain file", {
       reason: "handoff_copy_not_plain_file",
@@ -1540,13 +1744,6 @@ export class WorktreeManager {
           current.size !== before.size || current.ctimeMs !== before.ctimeMs ||
           !currentDirectory.isDirectory() || currentDirectory.dev !== directoryInfo.dev ||
           currentDirectory.ino !== directoryInfo.ino) throw changedCopy();
-        if (remove) {
-          await unlink(anchoredPath).catch((cause: NodeJS.ErrnoException) => {
-            throw new ControlError("WORKTREE_CLEANUP_FAILED", "Failed to drop the verified local Handoff copy", {
-              errno: cause.code ?? "unknown",
-            });
-          });
-        }
       } finally {
         await file.close();
       }

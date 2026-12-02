@@ -2016,12 +2016,16 @@ describe("Phase 1A deterministic adversarial gate", () => {
       }
 
       const cleanup = await runCli(cleanupArgs, dependencies);
-      expect(cleanup.exitCode).toBe(0);
+      expect(cleanup.exitCode, cleanup.stderr).toBe(0);
       expect(JSON.parse(cleanup.stdout).result).toMatchObject({
         kind: "cleanup", task_id: formal.id, claim_id: claim.claim_id,
         worktree_ref: claim.worktree_ref, removed: true, recovered: false,
-        lifecycle: "removed", cleanup_policy: "ancestor", branch_preserved: true,
+        lifecycle: "removed", cleanup_policy: "handoff-archive", branch_preserved: true,
+        archive_ref: claim.claim_id,
       });
+      const archived = join(fixture.worktreeRoot, ".handoff-archive", claim.claim_id);
+      expect(cleanup.stdout).not.toContain(fixture.root);
+      expect(await readFile(join(archived, ".ai", "handoff.md"))).toEqual(handoffBytes);
       expect(await exists(worktree)).toBe(false);
       expect((await git(fixture.sourceRepo, "rev-parse", claim.branch)).trim()).toBe(tip);
       expect(await git(fixture.cloneA, "rev-parse", "HEAD")).toBe(registryHead);
@@ -2054,6 +2058,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
           error: { code: "WORKTREE_CLEANUP_NOT_ALLOWED", reason: "handoff_not_latest" },
         });
         expect(await exists(worktree)).toBe(true);
+        expect(await readFile(join(archived, ".ai", "handoff.md"))).toEqual(handoffBytes);
       }
     },
     30_000,
