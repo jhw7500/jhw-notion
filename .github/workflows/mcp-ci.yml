@@ -24,12 +24,22 @@ jobs:
       - name: Check out code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # ratchet:actions/checkout@v4
         with:
+          # Runtime migration fixtures verify and archive historical commits.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # ratchet:actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Provide the Task skill fixture Node.js path
+        # The fixture uses a /usr/bin/node shebang and a restricted PATH.
+        run: |
+          if [[ ! -x /usr/bin/node ]]; then
+            sudo ln -s -- "$(command -v node)" /usr/bin/node
+          fi
+          /usr/bin/node --version
 
       - name: Install dependencies
         working-directory: mcp-server
