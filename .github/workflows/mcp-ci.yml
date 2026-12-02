@@ -1,0 +1,86 @@
+name: MCP CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: MCP server and runtime tests
+    # SessionEnd tests require GNU timeout to kill the entire process group.
+    # ubuntu-latest moved to Ubuntu 26.04, which uses uutils timeout by default.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # ratchet:actions/checkout@v4
+        with:
+          # Runtime migration fixtures verify and archive historical commits.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # ratchet:actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Provide the Task skill fixture Node.js path
+        # The fixture uses a /usr/bin/node shebang and a restricted PATH.
+        run: |
+          if [[ ! -x /usr/bin/node ]]; then
+            sudo ln -s -- "$(command -v node)" /usr/bin/node
+          fi
+          /usr/bin/node --version
+
+      - name: Install dependencies
+        working-directory: mcp-server
+        run: npm ci
+
+      - name: Build the MCP server
+        id: build
+        working-directory: mcp-server
+        run: npm run build
+
+      - name: Type-check source and tests
+        working-directory: mcp-server
+        run: npm run typecheck
+
+      - name: Run MCP server tests
+        working-directory: mcp-server
+        # The 4 MiB ObserveJournal fixture reached the 15s default on hosted runners.
+        run: npm test -- --testTimeout=30000
+
+      # Collect each suite's result after a successful build, even after a test failure.
+      - name: Run Linux runtime tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          runtime_tests=()
+          for test_file in scripts/test-runtime-*.mjs; do
+            # The v2 integration suite requires a quiescent real /proc inventory.
+            if [[ "$test_file" == scripts/test-runtime-v2-integration.mjs ]]; then
+              continue
+            fi
+            runtime_tests+=("$test_file")
+          done
+          # This stress test depends on retiring enough records within a 1.5-second I/O budget.
+          node --test \
+            --test-skip-pattern='^an entry drains more than SESSION_LIMIT completed records so control and PreToolUse still run$' \
+            "${runtime_tests[@]}"
+
+      # Hook preflight rebuilds dist after the runtime tests have read it.
+      - name: Test hook preflight
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/test-hook-preflight.sh
+
+      - name: Test installer safety and skill contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/test-install-safety.sh

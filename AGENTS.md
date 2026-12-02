@@ -37,9 +37,9 @@ Notion AI Workspace를 Claude Code·Codex·Gemini CLI·OpenCode에서 쓰게 하
 npm run build          # dist 정리 → tsc → control 실행 파일 0755
 npm run typecheck      # 테스트 파일까지 타입 검사 (tsconfig.test.json)
 npm test               # vitest
-node --test scripts/test-runtime-safety.mjs scripts/test-runtime-store.mjs \
-  scripts/test-runtime-deploy.mjs scripts/test-runtime-entry.mjs
+node --test scripts/test-runtime-*.mjs       # Linux 런타임 시험
 node scripts/test-pr-skill-contract.mjs      # 스킬 계약 (issue·commit·review·task·skill-alias·claude-command-dir도 같은 형식)
+bash scripts/test-hook-preflight.sh         # 신뢰할 수 있는 checkout에서 guard preflight 검증
 bash scripts/test-install-safety.sh           # 격리된 임시 HOME에서 설치기 안전성 (수 분)
 node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사 (쓰기 없음)
 ```
@@ -48,11 +48,19 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
   (컴파일되지 않는 e2e 하네스가 나머지 두 게이트를 통과한 적이 있다, #43·#46). 건너뛰지 않는다.
 - `test-runtime-entry.mjs`의 일부는 `mcp-server/node_modules`의 rolldown을 쓴다. 새 worktree에서는
   `mcp-server/`에서 먼저 `npm ci`한다(없으면 bundle 테스트 5개가 실패한다).
-- `test-runtime-safety.mjs`의 "non-dumpable current-user tasks…" 테스트는 실제 `/proc`을 보므로 이
-  호스트에 관리형 MCP가 떠 있으면 실패한다. 변경 전 기준선에서도 같은지 확인하고 환경 실패로 보고한다.
+- `test-runtime-safety.mjs`의 "non-dumpable current-user tasks…" 테스트는 Linux `/proc`과
+  Python 3가 필요하며 시험용 자식 프로세스만 집계한다.
 - `npm run test:live`는 `RUN_LIVE_NOTION_TESTS=1`일 때만 sandbox DB를 건드린다.
-- CI가 강제하는 것은 리뷰 워크플로와 `skills-sync.yml`(main 대상 PR에서 `--check`)뿐이다.
-  build·typecheck·test·런타임 테스트는 CI가 돌리지 않으므로 변경을 마치기 전에 직접 돌린다.
+- `mcp-ci.yml`은 `main` 대상 PR과 `main` push에서 Node.js 22로 서버 build·typecheck·Vitest,
+  런타임·hook preflight·설치기 안전성 시험을 실행한다. 설치기 안전성 시험에는 스킬 계약 검사도
+  포함된다. 워크플로는 저장소 읽기 권한으로 동작한다.
+  `test-runtime-v2-integration.mjs`는 실제 `/proc`으로 초기 활성화 전 소비자 부재를 확인한다.
+  프로세스 관측이 불확실하면 `DEPLOY_INVENTORY_UNCERTAIN`이 나므로 격리된 환경에서 별도로 실행한다.
+  `test-runtime-sessions.mjs`의 `SESSION_LIMIT` 초과 회수 시험은 1.5초 안에 실제 디스크에서
+  레코드를 회수해야 하므로 다른 런타임 시험과 별도로 실행한다.
+  런타임 시험의 root 전용 시나리오와 `JHW_MEASURE_ENTRY` 성능 측정은 해당 실행 조건에서만 동작한다.
+  `npm run test:live`는 sandbox DB 접근이 필요해 CI 대상에서 제외한다.
+  `skills-sync.yml`은 대상 파일 변경 시 스킬 동기화를 검사한다.
 - 결과는 실행·실패·skip 수와 대상 종료코드로 보고한다. `| tail` 뒤의 종료코드나 PASS 문자열은
   증거가 아니다. 테스트가 도는 동안 입력 파일을 고치지 않는다.
 
