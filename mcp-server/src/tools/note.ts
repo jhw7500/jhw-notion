@@ -3,8 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
 import { NOTION_CONFIG, REPORT_VALUES } from "../config.js";
 import { resolveProjectRelationId } from "./record.js";
-import { callNotion } from "../notion/api.js";
-import { paragraphBlocks } from "../notion/blocks.js";
+import { createPageWithChildren } from "../notion/api.js";
+import { markdownBlocks } from "../notion/blocks.js";
 import { buildKbScaffold } from "../notion/templates.js";
 import { applyMultiSelectGuard } from "../notion/multi-select-guard.js";
 import { clampRichText } from "../notion/rich-text.js";
@@ -29,7 +29,9 @@ const KB_CATEGORIES = [
 
 const NoteInput = z.object({
   title: z.string().describe("메모 제목"),
-  content: z.string().optional().describe("메모 내용 (본문 markdown). 없으면 category 맞춤 스캐폴드 주입."),
+  content: z.string().optional().describe(
+    "메모 본문 Markdown. ##·### 제목과 -·1. 목록을 지원합니다. 없으면 category 맞춤 스캐폴드를 사용합니다."
+  ),
   summary: z.string().optional().describe("한줄 요약 (테이블에서 보임)"),
   category: z
     .enum(KB_CATEGORIES)
@@ -107,19 +109,15 @@ export function registerNote(server: McpServer, authority: NotionAuthorityGuard 
         }
       }
 
-      // content 있으면 paragraph 변환, 없으면 category 맞춤 스캐폴드 주입.
+      // content가 있으면 본문을 변환하고, 없으면 category 맞춤 스캐폴드를 쓴다.
       const children = content?.trim()
-        ? paragraphBlocks(content)
+        ? markdownBlocks(content)
         : buildKbScaffold({ summary, category });
 
-      const page = await callNotion(
-        () =>
-          notion.pages.create({
-            parent: { database_id: NOTION_CONFIG.databases.knowledgeBase },
-            properties,
-            children,
-          }),
-        { operation: "note.knowledgeBase.create" }
+      const page = await createPageWithChildren(
+        notion,
+        { parent: { database_id: NOTION_CONFIG.databases.knowledgeBase }, properties, children },
+        "note.knowledgeBase.create",
       );
 
       cachePage({

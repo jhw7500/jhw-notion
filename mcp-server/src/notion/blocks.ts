@@ -1,23 +1,22 @@
-/**
- * Notion paragraph 블록 빌더.
- *
- * 한 paragraph block의 rich_text content는 2000자 한도. 호출자(스킬 등)가
- * `\n\n`으로 paragraph를 분리해 두면 여기서 그대로 paragraph block 배열로 변환.
- * 단일 paragraph가 2000자를 초과하면 안전 경계(line break → 마침표 → 강제 슬라이스)로
- * 자동 split.
- */
+import { MAX_RICH_TEXT_CHARS } from "./rich-text.js";
 
-const MAX_PARAGRAPH_CHARS = 2000;
 const SAFE_PARAGRAPH_CHARS = 1900; // 안전 마진
 
-function makeParagraph(text: string) {
-  return {
-    object: "block",
-    type: "paragraph",
-    paragraph: {
-      rich_text: [{ type: "text", text: { content: text } }],
-    },
-  };
+function textRun(content: string) {
+  return { type: "text" as const, text: { content } };
+}
+
+function richText(text: string) {
+  if (text.length <= MAX_RICH_TEXT_CHARS) return [textRun(text)];
+
+  const runs: ReturnType<typeof textRun>[] = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + MAX_RICH_TEXT_CHARS, text.length);
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
+    runs.push(textRun(text.slice(start, end)));
+    start = end;
+  }
+  return runs;
 }
 
 function splitLongParagraph(text: string, maxLen = SAFE_PARAGRAPH_CHARS): string[] {
@@ -38,25 +37,80 @@ function splitLongParagraph(text: string, maxLen = SAFE_PARAGRAPH_CHARS): string
   return result;
 }
 
-/**
- * Markdown 본문을 Notion paragraph block 배열로 변환.
- *
- * @param content 본문 markdown (`\n\n`으로 paragraph 분리)
- * @returns paragraph block 배열. content가 비면 빈 배열.
- */
+function textToParagraphBlocks(text: string): any[] {
+  const paragraph = text.trim();
+  if (!paragraph) return [];
+  const chunks = paragraph.length > MAX_RICH_TEXT_CHARS
+    ? splitLongParagraph(paragraph)
+    : [paragraph];
+  return chunks.map(para);
+}
+
+/** 프로젝트 템플릿의 본문을 빈 줄 기준으로 나누어 일반 문단에 저장한다. */
 export function paragraphBlocks(content: string | undefined | null): any[] {
+  return content?.split(/\n{2,}/).flatMap(textToParagraphBlocks) ?? [];
+}
+
+/** 저장 도구 본문의 2·3단계 제목과 목록을 Notion 블록으로 변환한다. */
+export function markdownBlocks(content: string | undefined | null): any[] {
   if (!content || !content.trim()) return [];
-  const paragraphs = content.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+
   const children: any[] = [];
-  for (const p of paragraphs) {
-    if (p.length <= MAX_PARAGRAPH_CHARS) {
-      children.push(makeParagraph(p));
-    } else {
-      for (const chunk of splitLongParagraph(p)) {
-        children.push(makeParagraph(chunk));
-      }
+  let lines: string[] = [];
+  let fence: string | undefined;
+  function flushParagraph() {
+    for (const paragraph of textToParagraphBlocks(lines.join("\n"))) children.push(paragraph);
+    lines = [];
+  }
+
+  for (const line of content.split(/\r?\n/)) {
+    const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      lines.push(line);
+      if (fenceLine?.[1].startsWith(fence) && !fenceLine[2].trim()) fence = undefined;
+      continue;
+    }
+    if (fenceLine && (fenceLine[1][0] === "~" || !fenceLine[2].includes("`"))) {
+      fence = fenceLine[1];
+      lines.push(line);
+      continue;
+    }
+    if (!line) {
+      flushParagraph();
+      continue;
+    }
+
+    const matched = /^(#{2,3}|-|\d{1,9}\.)[ \t]+(\S.*)$/.exec(line);
+    if (!matched) {
+      lines.push(line);
+      continue;
+    }
+    flushParagraph();
+    const [, marker, rawText] = matched;
+    const text = rawText.trimEnd();
+    switch (marker) {
+      case "##":
+        children.push(h2(text));
+        break;
+      case "###":
+        children.push(h3(text));
+        break;
+      case "-":
+        children.push({
+          object: "block",
+          type: "bulleted_list_item",
+          bulleted_list_item: { rich_text: richText(text) },
+        });
+        break;
+      default:
+        children.push({
+          object: "block",
+          type: "numbered_list_item",
+          numbered_list_item: { rich_text: richText(text) },
+        });
     }
   }
+  flushParagraph();
   return children;
 }
 
@@ -67,7 +121,7 @@ export function h2(text: string, emoji?: string): any {
   return {
     object: "block",
     type: "heading_2",
-    heading_2: { rich_text: [{ type: "text", text: { content: emoji ? `${emoji} ${text}` : text } }] },
+    heading_2: { rich_text: richText(emoji ? `${emoji} ${text}` : text) },
   };
 }
 
@@ -75,7 +129,7 @@ export function h3(text: string, emoji?: string): any {
   return {
     object: "block",
     type: "heading_3",
-    heading_3: { rich_text: [{ type: "text", text: { content: emoji ? `${emoji} ${text}` : text } }] },
+    heading_3: { rich_text: richText(emoji ? `${emoji} ${text}` : text) },
   };
 }
 
@@ -83,7 +137,7 @@ export function para(text = ""): any {
   return {
     object: "block",
     type: "paragraph",
-    paragraph: { rich_text: text ? [{ type: "text", text: { content: text } }] : [] },
+    paragraph: { rich_text: text ? [textRun(text)] : [] },
   };
 }
 

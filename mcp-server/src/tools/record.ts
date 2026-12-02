@@ -4,10 +4,10 @@ import { Client } from "@notionhq/client";
 import { getNotionClient } from "../notion-client.js";
 import { NOTION_CONFIG, DatabaseName, REPORT_VALUES } from "../config.js";
 import { resolveProjectId } from "../notion/resolve-project.js";
-import { callNotion } from "../notion/api.js";
+import { createPageWithChildren } from "../notion/api.js";
 import { buildPropertiesFromSchema } from "../notion/property-builder.js";
 import { FieldValidationError } from "../notion/field-vocab.js";
-import { paragraphBlocks } from "../notion/blocks.js";
+import { markdownBlocks } from "../notion/blocks.js";
 import { buildScaffold } from "../notion/templates.js";
 import { cachePage } from "../cache/page-cache.js";
 import {
@@ -25,7 +25,7 @@ const RecordInput = z.object({
     .string()
     .optional()
     .describe(
-      "본문 markdown (선택). `\\n\\n`으로 paragraph 분리. 각 paragraph 2000자 한도(초과 시 자동 split). " +
+      "본문 Markdown (선택). ##·### 제목과 -·1. 목록을 지원합니다. 빈 줄로 문단을 분리하고 2000자보다 긴 문단은 자동 분할합니다. " +
         "preferences/projects 등 properties에 본문 필드가 없는 DB에서 특히 유용."
     ),
   properties: z
@@ -163,16 +163,16 @@ export function registerRecord(server: McpServer, authority: NotionAuthorityGuar
       }
 
       const children = content?.trim()
-        ? paragraphBlocks(content)
+        ? markdownBlocks(content)
         : (scaffold ? buildScaffold(db as DatabaseName, properties ?? {}) : []);
-      const page = await callNotion(
-        () =>
-          notion.pages.create({
-            parent: { database_id: dbId },
-            properties: notionProps,
-            ...(children.length > 0 ? { children } : {}),
-          }),
-        { operation: `${db}.pages.create` }
+      const page = await createPageWithChildren(
+        notion,
+        {
+          parent: { database_id: dbId },
+          properties: notionProps,
+          ...(children.length > 0 ? { children } : {}),
+        },
+        `${db}.pages.create`,
       );
 
       cachePage({

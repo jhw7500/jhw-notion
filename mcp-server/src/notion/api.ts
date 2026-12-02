@@ -7,7 +7,10 @@
 //   isFullPage 필터링 + request_status.incomplete warning 캡슐화.
 
 import type {
+  AppendBlockChildrenParameters,
   Client,
+  CreatePageParameters,
+  CreatePageResponse,
   PageObjectResponse,
   PartialPageObjectResponse,
   DataSourceObjectResponse,
@@ -203,6 +206,73 @@ export async function callNotion<T>(
 ): Promise<T> {
   const limiter = opts.limiter ?? defaultRateLimiter;
   return limiter.run(() => withRetry(fn, opts));
+}
+
+const MAX_BLOCKS_PER_REQUEST = 100;
+
+export async function appendPageChildren(
+  notion: Client,
+  pageId: string,
+  children: AppendBlockChildrenParameters["children"],
+  operation: string,
+): Promise<{ appendedBlocks: number; batches: number }> {
+  for (let offset = 0; offset < children.length; offset += MAX_BLOCKS_PER_REQUEST) {
+    const batch = children.slice(offset, offset + MAX_BLOCKS_PER_REQUEST);
+    try {
+      await callNotion(
+        () => notion.blocks.children.append({ block_id: pageId, children: batch }),
+        // 응답이 유실되면 원격 적용 여부를 알 수 없어 중복 추가를 피한다.
+        { operation, attempts: 1 },
+      );
+    } catch (error) {
+      if (offset === 0) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Notion append가 ${offset}개 블록 후 부분 실패했습니다. ` +
+          `이미 추가된 블록이 있으므로 동일 요청을 자동 재시도하지 마세요. 원인: ${reason}`,
+        { cause: error },
+      );
+    }
+  }
+  return { appendedBlocks: children.length, batches: Math.ceil(children.length / MAX_BLOCKS_PER_REQUEST) };
+}
+
+export async function createPageWithChildren(
+  notion: Client,
+  params: CreatePageParameters,
+  operation: string,
+) {
+  const children = params.children ?? [];
+  const needsAppend = children.length > MAX_BLOCKS_PER_REQUEST;
+  const createParams = needsAppend
+    ? { ...params, children: children.slice(0, MAX_BLOCKS_PER_REQUEST) }
+    : params;
+  let page: CreatePageResponse;
+  try {
+    page = await callNotion(() => notion.pages.create(createParams), { operation, attempts: 1 });
+  } catch (error) {
+    if (!(error instanceof NotionError)) throw error;
+    const { status, requestId } = error;
+    if (status !== undefined && status !== 408 && status < 500) throw error;
+    throw new NotionError(
+      "Notion 페이지 생성 결과를 확인하지 못했습니다. " +
+        "페이지 생성 여부를 확인하기 전에 같은 저장 요청을 다시 보내지 마세요. " +
+        `원인: ${error.message}`,
+      { operation, status, requestId, retryable: false, cause: error },
+    );
+  }
+  if (!needsAppend) return page;
+  try {
+    await appendPageChildren(notion, page.id, children.slice(MAX_BLOCKS_PER_REQUEST), operation + ".append");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Notion 페이지 ${page.id}는 생성됐지만 나머지 본문의 저장 결과를 확인하지 못했습니다. ` +
+        `페이지가 중복되지 않도록 같은 저장 요청을 다시 보내지 마세요. 원인: ${reason}`,
+      { cause: error },
+    );
+  }
+  return page;
 }
 
 // =====================================================================

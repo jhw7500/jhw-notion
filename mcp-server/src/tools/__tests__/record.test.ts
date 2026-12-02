@@ -100,6 +100,20 @@ describe("jhw_record", () => {
     expect(createCall.properties["status"].select.name).toBe("확정");
   });
 
+  it("본문 이어쓰기가 실패하면 생성된 페이지를 안내하고 재시도하지 않는다", async () => {
+    const id = "record-partial-list";
+    mockClient.pages.create.mockResolvedValue({ id, url: "u" });
+    mockClient.blocks.children.append.mockRejectedValue(Object.assign(new Error("service unavailable"), { status: 503 }));
+    const content = "- 항목\n".repeat(101);
+
+    await expect(handler({ db: "references", title: "긴 목록", content })).rejects.toThrow(
+      /record-partial-list.*다시/,
+    );
+    expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
+    expect(mockClient.blocks.children.append).toHaveBeenCalledTimes(1);
+    expect(defaultPageCache.get(id)).toBeUndefined();
+  });
+
   it("projects DB에 레코드를 생성한다", async () => {
     mockClient.pages.create.mockResolvedValue({ id: "p", url: "u" });
 
