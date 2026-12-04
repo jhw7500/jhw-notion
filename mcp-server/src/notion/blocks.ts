@@ -155,14 +155,12 @@ export function markdownBlocks(
 
   const children: any[] = [];
   let lines: string[] = [];
-  let containsRejectedTable = false;
   let fence: string | undefined;
   function flushParagraph() {
-    for (const paragraph of textToParagraphBlocks(lines.join("\n"), containsRejectedTable)) {
+    for (const paragraph of textToParagraphBlocks(lines.join("\n"), tables)) {
       children.push(paragraph);
     }
     lines = [];
-    containsRejectedTable = false;
   }
 
   const source = content.split(/\r?\n/);
@@ -196,7 +194,6 @@ export function markdownBlocks(
         children.push(table.block);
       } else {
         for (let row = index; row < table.end; row++) lines.push(source[row]);
-        containsRejectedTable = true;
         if (table.warning) warnings?.push(table.warning);
       }
       index = table.end - 1;

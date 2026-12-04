@@ -208,6 +208,22 @@ describe("markdownBlocks", () => {
     expect(warnings).toEqual([]);
   });
 
+  it.each([
+    ["pipe rows without a delimiter", "| " + "x".repeat(1897), " | B |\n| x | y |"],
+    ["ordinary text", "x".repeat(1899), ""],
+  ])("preserves Unicode in %s when table mode is enabled", (_, prefix, suffix) => {
+    const content = prefix + "🙂" + "x".repeat(110) + suffix;
+    const warnings: string[] = [];
+
+    const blocks = markdownBlocks(content, { ...tables, warnings });
+    expect(blocks.map((block) => block.type)).toEqual(["paragraph", "paragraph"]);
+    const chunks = blocks.map((block) => block.paragraph.rich_text[0].text.content);
+    expect(chunks.map((chunk) => /[\uD800-\uDFFF]/u.test(chunk))).toEqual([false, false]);
+    expect(chunks[0]).toHaveLength(1899);
+    expect(chunks.join("")).toBe(content);
+    expect(warnings).toEqual([]);
+  });
+
   it("falls back to paragraphs above the row limit including the header", () => {
     const withinLimit = ["| A |", "|---|", ...Array(99).fill("| z |")].join("\n");
     const tooManyRows = withinLimit + "\n| extra |";
