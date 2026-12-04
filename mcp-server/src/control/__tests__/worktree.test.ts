@@ -1774,7 +1774,7 @@ describe("WorktreeManager", () => {
   );
 
   it.each([".gitignore", "info/exclude", "core.excludesFile"] as const)(
-    "blocks released Handoff cleanup for operator data from %s",
+    "archives released Handoff with ignored operator data from %s",
     async (ignoreSource) => {
       const { fixture, repoDir, manager } = await worktreeFixture();
       const rules = ".ai/\n.operator/\n";
@@ -1821,27 +1821,32 @@ describe("WorktreeManager", () => {
       const operatorData = "uncommitted operator notes";
       await writeFile(other, operatorData);
       expect(await git(path, "status", "--porcelain", "--untracked-files=all")).toBe("");
+      await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({ target: "matched" });
+      await expect(manager.releasedCleanupStatus({
+        ...history, head_sha: "f".repeat(40),
+      }, content)).resolves.toMatchObject({ target: "blocked", reason: "worktree_head_changed" });
+      const untracked = join(path, "untracked.txt");
+      await writeFile(untracked, "untracked notes");
       await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
-        target: "blocked", reason: "snapshot_changed",
+        target: "blocked", reason: "worktree_dirty",
       });
       await expect(cleanup()).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
-      expect(await readFile(copy, "utf8")).toBe(content);
-      expect(await readFile(other, "utf8")).toBe(operatorData);
-      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+      await unlink(untracked);
 
-      await unlink(other);
-      await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({ target: "matched" });
+      const original = await stat(path, { bigint: true });
       let verifications = 0;
       await expect(cleanup(async () => {
-        if (++verifications === 2) await writeFile(other, operatorData);
-      })).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
-      expect(await readFile(copy, "utf8")).toBe(content);
-      expect(await readFile(other, "utf8")).toBe(operatorData);
-      await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "pending-remove", path_exists: true });
-
-      await unlink(other);
-      await expect(cleanup()).resolves.toMatchObject({ removed: true, recovered: true, lifecycle: "removed" });
+        if (++verifications === 2) await writeFile(join(path, ".operator", "late.txt"), "late operator data");
+      })).resolves.toMatchObject({
+        removed: true, lifecycle: "removed", cleanup_policy: "handoff-archive", archive_ref: active.claim_id,
+      });
       await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+      const archive = join(configFor(fixture.registryDir).worktreeRoot, ".handoff-archive", active.claim_id);
+      const archived = await stat(archive, { bigint: true });
+      expect([archived.dev, archived.ino]).toEqual([original.dev, original.ino]);
+      expect(await readFile(join(archive, ".ai", "handoff.md"), "utf8")).toBe(content);
+      expect(await readFile(join(archive, ".operator", "notes.txt"), "utf8")).toBe(operatorData);
+      expect(await readFile(join(archive, ".operator", "late.txt"), "utf8")).toBe("late operator data");
     },
   );
 
@@ -1864,13 +1869,19 @@ describe("WorktreeManager", () => {
     const content = "committed handoff";
     expect(await git(path, "status", "--porcelain", "--untracked-files=all", "--ignored=traditional")).toBe("");
     await expect(manager.releasedCleanupStatus(history, content)).resolves.toMatchObject({
-      target: "blocked", reason: "snapshot_changed",
+      target: "blocked", reason: "handoff_residue", dirty_files: [".operator/notification.fifo"],
     });
     await expect(manager.cleanupReleased(history, {
       closedHandoff: { content, revalidate: async () => undefined },
-    })).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+    })).rejects.toMatchObject({ code: "WORKTREE_DIRTY", details: { reason: "handoff_residue" } });
     expect((await stat(pipe)).isFIFO()).toBe(true);
     await expect(manager.recoveryStatus(active)).resolves.toMatchObject({ lifecycle: "active", path_exists: true });
+    const extraPipes = Array.from({ length: 17 }, (_, index) => join(directory, "extra-" + index));
+    await execFile("mkfifo", extraPipes);
+    const bounded = await manager.releasedCleanupStatus(history, content);
+    expect(bounded).toMatchObject({ target: "blocked", reason: "handoff_residue" });
+    expect(bounded.dirty_files).toHaveLength(16);
+    expect(bounded.dirty_files?.every((file) => file.startsWith(".operator/"))).toBe(true);
   });
 
   it.each(["ignored file", "FIFO"] as const)(
@@ -2046,6 +2057,51 @@ describe("WorktreeManager", () => {
     expect(verifications).toBe(3);
   });
 
+  it("revalidates a moved force-ended archive before completing its tombstone", async () => {
+    let saves = 0;
+    const { fixture, repoDir, manager } = await worktreeFixtureWithHooks({
+      beforeSave: () => {
+        if (++saves === 4) throw new Error("injected force-ended tombstone write failure");
+      },
+    });
+    await writeFile(join(repoDir, ".git", "info", "exclude"), ".review/\n");
+    const active = claim();
+    const { path } = await manager.createOrReuse(active, repoDir);
+    await mkdir(join(path, ".review"));
+    await writeFile(join(path, ".review", "findings.md"), "review evidence");
+    const history: ClaimHistory = {
+      ...active, status: "force-ended", released_at: "2026-08-13T12:35:56.789Z",
+    };
+    const options = { closedForceEnded: { revalidate: async () => undefined } };
+    await expect(manager.cleanupReleased(history, options)).rejects.toThrow("injected force-ended tombstone write failure");
+    const archive = join(configFor(fixture.registryDir).worktreeRoot, ".handoff-archive", active.claim_id);
+    await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(archive, ".review", "findings.md"), "utf8")).toBe("review evidence");
+    await expect(manager.cleanupReleased(history)).rejects.toMatchObject({ code: "WORKTREE_CLEANUP_NOT_ALLOWED" });
+
+    const unexpected = join(archive, "untracked.txt");
+    await writeFile(unexpected, "new work");
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({
+      target: "blocked", reason: "worktree_dirty",
+    });
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+    expect(await readFile(unexpected, "utf8")).toBe("new work");
+    await git(archive, "add", "untracked.txt");
+    await git(archive, "commit", "-m", "Unintegrated archive change");
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({
+      target: "blocked", reason: "integration_untrusted",
+    });
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({ code: "WORKTREE_UNPUSHED" });
+
+    await git(repoDir, "merge", "--ff-only", (await git(archive, "rev-parse", "HEAD")).trim());
+    await expect(manager.cleanupReleased(history, options)).resolves.toMatchObject({
+      recovered: true, lifecycle: "removed", cleanup_policy: "handoff-archive", archive_ref: active.claim_id,
+    });
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({ target: "removed" });
+    expect(await readFile(unexpected, "utf8")).toBe("new work");
+    expect(await readFile(join(archive, ".review", "findings.md"), "utf8")).toBe("review evidence");
+  });
+
   it("discovers a released cleanup target without changing mapping, refs, index, or directory modes", async () => {
     const { fixture, repoDir, manager } = await worktreeFixture();
     const active = claim();
@@ -2079,6 +2135,37 @@ describe("WorktreeManager", () => {
     expect(await git(repoDir, "show-ref")).toBe(beforeRefs);
     const afterIndex = await stat(join(repoDir, ".git", "index"));
     expect({ size: afterIndex.size, mtimeMs: afterIndex.mtimeMs }).toEqual({ size: beforeIndex.size, mtimeMs: beforeIndex.mtimeMs });
+  });
+
+  it("reports mapping_changed if the exact mapping changes during released cleanup discovery", async () => {
+    const { fixture, repoDir } = await worktreeFixture();
+    const config = configFor(fixture.registryDir);
+    const active = claim();
+    const statePath = join(fixture.root, "state", "worktrees.json");
+    const delegate = new ProcessRunner();
+    let changeDuringRead = false;
+    const manager = new WorktreeManager(config, {
+      async run(command, args, options) {
+        const result = await delegate.run(command, args, options);
+        if (changeDuringRead && command === "git" && args.includes("symbolic-ref") && args.includes(repoDir)) {
+          changeDuringRead = false;
+          const state = JSON.parse(await readFile(statePath, "utf8"));
+          state.worktrees[active.worktree_ref].base_sha = "f".repeat(40);
+          await writeFile(statePath, JSON.stringify(state) + "\n", "utf8");
+        }
+        return result;
+      },
+    });
+    const { path } = await manager.createOrReuse(active, repoDir);
+    const history: ClaimHistory = {
+      ...active, status: "completed", released_at: "2026-08-13T12:35:56.789Z", outcome: "done",
+      head_sha: (await git(path, "rev-parse", "HEAD")).trim(), validation_summary: "tests: pass",
+    };
+    changeDuringRead = true;
+    await expect(manager.releasedCleanupStatus(history)).resolves.toMatchObject({
+      target: "blocked", reason: "mapping_changed",
+    });
+    expect(changeDuringRead).toBe(false);
   });
 
   it("blocks released discovery when another mapping aliases the same Task or physical path", async () => {

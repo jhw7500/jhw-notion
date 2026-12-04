@@ -292,6 +292,12 @@ export type RetainedTaskSummary = z.infer<typeof RetainedTaskSummarySchema>;
  * a test walks: the untyped `reason:` literals in control sources must come
  * from this list, and the operator doc that interprets the axis must name it.
  */
+export const MAX_ARCHIVE_RESIDUE_PATHS = 16;
+export const ArchiveResiduePathSchema = z.string().refine((value) =>
+  Buffer.byteLength(value, "utf8") <= 256 && !/[\x00-\x1f\x7f\\]/u.test(value) &&
+  value.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+);
+
 export const ERROR_REASONS = [
   // HANDOFF_RETRY_CONFLICT — committed-handoff parse failures; one operator
   // action for all seven: the committed artifact is corrupt.
@@ -313,6 +319,11 @@ export const ERROR_REASONS = [
   // WORKTREE_DIRTY
   "handoff_copy_not_plain_file",
   "handoff_copy_mismatch",
+  "handoff_residue",
+  // Released cleanup discovery
+  "worktree_head_changed",
+  "worktree_dirty",
+  "mapping_changed",
   // WORKTREE_CLEANUP_NOT_ALLOWED
   "released_status",
   "handoff_issue_open",
@@ -320,6 +331,7 @@ export const ERROR_REASONS = [
   "handoff_not_latest",
   "handoff_archive_registration",
   "handoff_git_operation",
+  "legacy_cleanup_pending",
   // WORKTREE_MAPPING_AMBIGUOUS — three operator-facing recovery classes.
   "removed_checkout_present",
   "mapping_target_invalid",

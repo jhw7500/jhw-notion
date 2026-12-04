@@ -1233,7 +1233,7 @@ describe("runCli", () => {
       repository_path: "/private/source/control",
       issue_url: "https://github.com/example/control/issues/1",
     }, expect.any(Function));
-    expect(dependencies.taskService.recoveryDiscovery).toHaveBeenCalledWith(TASK_ID);
+    expect(dependencies.taskService.recoveryDiscovery).toHaveBeenCalledWith(TASK_ID, "open");
     expect(dependencies.mutationLock.run).not.toHaveBeenCalled();
     expect(result.stdout).not.toContain(activeClaim.session_id);
     expect(result.stdout).not.toContain(activeClaim.project_id);

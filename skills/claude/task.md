@@ -444,9 +444,11 @@ Claim은 release됐지만 exact host mapping만 남고 checkout은 사라졌다�
 
 exact `pending-remove`는 cleanup이 재개하는 상태다. active successor/cross-host/coordinate mismatch, dirty worktree, source checkout에 통합되지 않은 commit, `pending-create`, 또는 다른 generation의 ambiguous pending state에서만 멈춘다. 파일 삭제나 새 Claim으로 우회하지 않는다. cleanup은 worktree HEAD가 Task branch의 upstream 추적 ref(없으면 시작 기준 commit)보다 앞선 commit이 없거나 source checkout의 현재 attached branch에서 도달 가능하면 병합된 것으로 보고, commit 수와 무관하게 제거한다. remote에서만 병합되고 추적 ref가 사라졌다면 source checkout branch를 먼저 갱신해야 하며(별도 승인), local Task branch는 cleanup 뒤에도 남는다. `WORKTREE_UNPUSHED`는 이 cleanup 경로에서만 보인다 — 아직 병합되지 않았거나 source checkout이 detached인 것이므로, 병합과 checkout 상태를 확인하고 다시 실행한다. `task finish`는 이 코드를 표면화하지 않고 `worktree_removed: false`와 `cleanup_error`만 반환하므로, 사유를 알려면 위 cleanup을 실행한다.
 
-닫힌 formal Issue의 최신 `handoff`에 `cleanup.target: matched`가 표시되면 위 `--action cleanup`으로 정리한다. 이 경로는 active Claim 부재, 현재 GitHub Issue의 closed 상태, exact released Claim과 mapping, released HEAD의 source attached branch 통합, clean 작업본을 요구한다. 조회와 이동 직전에는 Git 무시 대상과 FIFO·소켓 같은 특수 파일을 확인한다. Registry에 커밋된 사본과 바이트가 같은 미추적 `.ai/handoff.md`는 허용한다.
+닫힌 formal Issue의 최신 `handoff` 또는 `force-ended`에 `cleanup.target: matched`가 표시되면 위 `--action cleanup`으로 정리한다. 현재 GitHub Issue가 닫혀 있고, active Claim이 없어야 하며, exact released Claim과 mapping이 일치해야 한다. `handoff`는 기록된 HEAD가 source checkout의 attached branch에 통합돼 있어야 한다. HEAD를 저장하지 않은 `force-ended` 기록은 조회와 정리 시 작업본에서 관측한 HEAD로 통합 여부를 검증한다. 이동 뒤 재시도할 때도 보관본의 HEAD와 파일 상태를 다시 확인한다.
 
-Handoff 정리는 같은 파일시스템에서 작업본 전체를 작업본 루트의 `.handoff-archive/<archive_ref>`로 원자적으로 옮긴다. 검사 직후 생성된 파일도 디렉터리와 함께 보존된다. 성공 결과의 `cleanup_policy: handoff-archive`와 `archive_ref`는 보관된 released Claim을 나타내며, `removed: true`는 기존 작업 경로가 비워졌음을 뜻한다. 보관본은 detached HEAD로 남고 Task branch와 Registry Handoff·Claim history는 보존된다. 같은 Claim으로 재시도하면 이동 완료와 Git 등록을 확인한다. 보관본 폐기는 별도 운영 단계다.
+조회와 이동 직전에는 추적·미추적 변경과 FIFO·소켓 같은 특수 파일을 확인한다. Git 무시 파일은 작업본과 함께 보관한다. `handoff`의 미추적 `.ai/handoff.md`는 Registry에 커밋된 사본과 바이트가 같아야 한다.
+
+보관 정리는 같은 파일시스템에서 작업본 전체를 작업본 루트의 `.handoff-archive/<archive_ref>`로 원자적으로 옮긴다. 검사 직후 생성된 파일도 디렉터리와 함께 보존된다. 성공 결과의 `cleanup_policy: handoff-archive`와 `archive_ref`는 보관된 released Claim을 나타내며, `removed: true`는 기존 작업 경로가 비워졌음을 뜻한다. 보관본은 detached HEAD로 남고 Task branch와 Registry Handoff·Claim history는 보존된다. 같은 Claim으로 재시도하면 이동 완료와 Git 등록을 확인한다. 보관본 폐기는 별도 운영 단계다.
 
 inactive discovery의 `released.available: true`는 timestamp 동률이 없는 exact latest released generation을 다시 exact history로 결속한 결과다. `registry_head`, `history_sha256`, `cleanup.snapshot_sha256`, `cleanup.source_ref`, `cleanup.source_head`, `cleanup.worktree_head`는 private cleanup manifest를 만드는 frozen 좌표이며 삭제 허가 자체가 아니다. `cleanup.target`이 `matched`가 아니면 proof cleanup을 만들지 않는다.
 
@@ -533,13 +535,18 @@ jhw-control guard preflight
 - `HANDOFF_RETRY_CONFLICT` + git-state 파스 계열 `invalid_git_state_line`·`duplicate_git_state_key`·`unexpected_git_state_key`·`missing_git_state_key`·`invalid_git_state_count`·`missing_git_identity`·`invalid_dirty_digest`: 커밋된 Handoff Git-state 증거 자체 손상이므로 멈추고 손상된 정본을 별도로 복구·수정한다.
 - `WORKTREE_DIRTY` + `handoff_copy_not_plain_file`: 로컬 `.ai/handoff.md`가 regular file인지 확인할 수 없다. 작업본을 보존하고 사본 상태를 확인한다.
 - `WORKTREE_DIRTY` + `handoff_copy_mismatch`: 로컬 사본이 Registry Handoff와 다르다. 사본을 보존하고 달라진 내용을 확인한다.
-- `WORKTREE_CLEANUP_NOT_ALLOWED` + `released_status`: released Claim 상태가 요청한 정리 방식을 허용하지 않는다. 닫힌 formal Issue의 최신 Handoff는 위 ancestor cleanup 절차를 따른다.
+- `handoff_residue`는 보관 전 파일 유형 확인에서 차단됐음을 나타낸다. discovery의 `cleanup.dirty_files`는 확인된 상대 경로를 최대 16개 표시한다. 같은 사유의 `WORKTREE_DIRTY`가 나오면 작업본을 보존하고 해당 파일을 확인한다.
+- `worktree_head_changed`는 현재 HEAD와 released 기록이 다를 때 표시한다. 두 HEAD와 통합 상태를 확인한다.
+- `worktree_dirty`는 추적·미추적 변경이 차단했음을 나타낸다. 작업본의 Git 상태를 확인한다.
+- `mapping_changed`는 discovery가 mapping 변경을 감지했음을 나타낸다. 읽기 전용 discovery로 현재 상태를 확인한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `legacy_cleanup_pending`은 이전 일반 제거 절차가 대기 중인 상태다. 읽기 전용으로 mapping과 작업본을 확인하고 보관 전환 판단을 보류한다.
+- `WORKTREE_CLEANUP_NOT_ALLOWED` + `released_status`: released Claim 상태가 요청한 정리 방식을 허용하지 않는다. 닫힌 formal Issue의 최신 `handoff`와 `force-ended`는 위 보관 정리 절차를 따른다.
 - `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_issue_open`: GitHub Issue가 열려 있다. 이동 전 재개라면 같은 live checkout을 증명해 대기 상태를 해제한다. 이동 후라면 정확한 보관본과 Git 등록을 확인해 남은 상태 기록을 완료한다.
 - `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_issue_unverified`: live Issue의 상태 검증 경로가 없다. 설치된 control 연결을 확인한다.
 - `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_archive_registration`: 보관 이동의 Git 등록을 확인할 수 없다. 두 경로와 Git 등록을 읽기 전용으로 조사하고 보관본을 유지한다. `git worktree repair`가 같은 저장소의 다른 작업본에도 영향을 줄 수 있으므로 등록 복구는 별도 승인으로 진행한다.
 - `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_git_operation`: 작업본에서 rebase, bisect 등 Git 작업이 진행 중이다. 해당 작업의 상태를 확인한 뒤 정리를 다시 승인받는다.
 - `WORKTREE_CLEANUP_NOT_ALLOWED` + `handoff_not_latest`·`snapshot_changed`: released Claim이 최신이 아니거나 검증 중 Registry·mapping·Git 상태가 바뀌었다. 읽기 전용 discovery로 현재 상태를 확인한다.
-- `WORKTREE_UNPUSHED` + `integration_untrusted`: released Handoff의 HEAD가 source checkout의 attached branch에 통합됐는지 확인한다.
+- `WORKTREE_UNPUSHED` + `integration_untrusted`: 정리할 작업본의 HEAD가 source checkout의 attached branch에 통합됐는지 확인한다.
 - `INVALID_WORKTREE_INSPECTION` + `duplicate_dirty_files`: inspection이 중복 dirty entry를 반환한 상태다. 멈추고 읽기 전용 status를 재실행하며, 반복되면 Git status 자체를 조사한다.
 - reason은 journal에도 `error_reason`으로 남아 사후 감사에서 같은 축을 쓴다.
 - `COMMAND_FAILED`의 optional `error.detail`은 실패한 자식 process의 redacted `command`, nullable `exit_code`, optional 최대 512 UTF-8 bytes의 `stderr_head`만 담는다. 같은 값은 journal의 `error_detail`에 남는다. 이 필드로 실패 경계를 식별하되 `stderr_head`를 전체 stderr로 간주하지 않고, detail이 없으면 자식 명령을 추측하지 않는다.

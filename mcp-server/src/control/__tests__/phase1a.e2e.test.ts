@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, link, mkdir, readFile, readdir, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -1775,8 +1776,9 @@ describe("Phase 1A deterministic adversarial gate", () => {
       }],
       dependencies: [],
     })).task;
+    const runner = new GateSourceRunner();
     const source = new GitHubSourceService({
-      runner: new GateSourceRunner(),
+      runner,
       catalog: graph.catalog,
       projects: {
         requireProjectRepository: async () => undefined,
@@ -1786,7 +1788,10 @@ describe("Phase 1A deterministic adversarial gate", () => {
         }),
       },
     });
-    const dependencies = cliDependencies(graph, { source });
+    const taskService = new TaskService(graph.config, graph.claims, graph.worktrees, graph.registry, undefined, undefined, {
+      readFormalIssueState: (task, repository) => source.readFormalIssueState(task, repository),
+    });
+    const dependencies = cliDependencies(graph, { source, taskService });
     const discoveryArgs = [
       "task", "recover", "--action", "status",
       "--resolve-from-checkout", "true",
@@ -1890,9 +1895,60 @@ describe("Phase 1A deterministic adversarial gate", () => {
         claim_id: replacementClaimId,
         status: "force-ended",
         repository_slug: "jhw7500/control",
-        cleanup: { target: "blocked", reason: "snapshot_changed" },
+        cleanup: { target: "blocked", reason: "handoff_issue_open" },
       },
     });
+    const legacyHistory = await graph.claims.getClaimHistory(formal.id, replacementClaimId);
+    expect(legacyHistory.head_sha).toBeUndefined();
+    const worktree = join(fixture.worktreeRoot, legacyHistory.worktree_ref);
+    await writeFile(join(fixture.sourceRepo, ".git", "info", "exclude"), ".ai/\n.review/\n");
+    await mkdir(join(worktree, ".review"));
+    const review = "ignored review evidence\n";
+    await writeFile(join(worktree, ".review", "findings.md"), review);
+    const cleanupArgs = ["task", "recover", "--task", formal.id, "--expect", replacementClaimId, "--action", "cleanup"];
+    const openCleanup = await runCli(cleanupArgs, dependencies);
+    expect(JSON.parse(openCleanup.stderr)).toEqual({
+      error: { code: "WORKTREE_CLEANUP_NOT_ALLOWED", reason: "handoff_issue_open" },
+    });
+    expect(await readFile(join(worktree, ".review", "findings.md"), "utf8")).toBe(review);
+
+    runner.issue.state = "closed";
+    await writeFile(join(worktree, "legacy-tip.txt"), "late committed integration\n");
+    await git(worktree, "add", "legacy-tip.txt");
+    await git(worktree, "commit", "-m", "Finish integration after force-end");
+    const notIntegrated = await runCli(discoveryArgs, dependencies);
+    expect(notIntegrated.exitCode).toBe(0);
+    expect(JSON.parse(notIntegrated.stdout).result.released.cleanup).toMatchObject({
+      target: "blocked", reason: "integration_untrusted",
+    });
+    await git(fixture.sourceRepo, "merge", "--ff-only", legacyHistory.branch);
+    const closed = await runCli(discoveryArgs, dependencies);
+    expect(closed.exitCode).toBe(0);
+    expect(JSON.parse(closed.stdout).result.released.cleanup).toMatchObject({
+      target: "matched", worktree_head: (await git(worktree, "rev-parse", "HEAD")).trim(),
+    });
+    const unsupported = join(worktree, ".review", "notification.fifo");
+    execFileSync("mkfifo", [unsupported]);
+    const residue = await runCli(discoveryArgs, dependencies);
+    expect(residue.exitCode, residue.stderr).toBe(0);
+    expect(JSON.parse(residue.stdout).result.released.cleanup).toMatchObject({
+      target: "blocked", reason: "handoff_residue", dirty_files: [".review/notification.fifo"],
+    });
+    expect(residue.stdout).not.toContain(fixture.root);
+    await unlink(unsupported);
+
+    const cleanup = await runCli(cleanupArgs, dependencies);
+    expect(cleanup.exitCode, cleanup.stderr).toBe(0);
+    expect(JSON.parse(cleanup.stdout).result).toMatchObject({
+      removed: true, cleanup_policy: "handoff-archive", archive_ref: replacementClaimId,
+    });
+    const archive = join(fixture.worktreeRoot, ".handoff-archive", replacementClaimId);
+    expect(await readFile(join(archive, ".review", "findings.md"), "utf8")).toBe(review);
+    expect(await exists(worktree)).toBe(false);
+    const again = await runCli(cleanupArgs, dependencies);
+    expect(again.exitCode, again.stderr).toBe(0);
+    expect(JSON.parse(again.stdout).result).toMatchObject({ recovered: true, lifecycle: "removed" });
+    expect(await graph.claims.getClaimHistory(formal.id, replacementClaimId)).toEqual(legacyHistory);
     expect(await exists(join(fixture.cloneA, "handoffs", formal.id, `${firstClaimId}.md`))).toBe(true);
   }, 30_000);
 

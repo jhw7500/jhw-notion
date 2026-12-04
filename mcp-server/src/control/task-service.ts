@@ -46,6 +46,7 @@ import { assertNoAbsoluteHostPaths, createSensitiveDataPolicy, type SensitiveDat
 import type { TaskCompletionEvidence, TaskCompletionEvidenceRecord } from "./task-completion.js";
 import {
   worktreePlan,
+  type ReleasedCleanupStatus,
   type RetainedWorktreeGeneration,
   type WorktreeCleanupOptions,
   type WorktreeCreateResult,
@@ -87,7 +88,9 @@ export interface WorktreeManagerPort {
   rebindTakeover(previous: ClaimHistory, successor: ActiveClaim): Promise<{ changed: boolean }>;
   repairOrphanedMapping(input: WorktreeMappingRepairInput): Promise<WorktreeMappingRepairResult>;
   cleanupReleased(history: ClaimHistory, options?: WorktreeCleanupOptions): Promise<WorktreeRemovalResult>;
-  releasedCleanupStatus?(history: ClaimHistory, handoffContent?: string): Promise<ReleasedCleanupStatus>;
+  releasedCleanupStatus?(
+    history: ClaimHistory, handoffContent?: string, forceEndedIssueClosed?: boolean,
+  ): Promise<ReleasedCleanupStatus>;
   claimsMappedToCheckout(
     claims: readonly ActiveClaim[],
     repositoryPath: string,
@@ -95,14 +98,7 @@ export interface WorktreeManagerPort {
   ): Promise<ReadonlySet<string>>;
 }
 
-export interface ReleasedCleanupStatus {
-  target: "matched" | "removed" | "unmapped" | "blocked";
-  reason?: string;
-  snapshot_sha256: string;
-  source_ref?: string;
-  source_head?: string;
-  worktree_head?: string;
-}
+export type { ReleasedCleanupStatus } from "./worktree.js";
 
 export interface RegistryGitPort {
   transact(message: string, mutate: () => Promise<RegistryMutationResult>): Promise<RegistryTransactionResult>;
@@ -762,7 +758,7 @@ export class TaskService {
     };
   }
 
-  async recoveryDiscovery(taskId: string, issueState?: "closed"): Promise<TaskRecoveryDiscovery> {
+  async recoveryDiscovery(taskId: string, issueState?: "open" | "closed"): Promise<TaskRecoveryDiscovery> {
     const active = await this.claims.getActive(taskId);
     if (!active) {
       const registryHead = await this.registry.assertReadyReadOnly();
@@ -799,9 +795,23 @@ export class TaskService {
       if (!this.worktrees.releasedCleanupStatus) {
         throw new ControlError("INVALID_RECOVERY_RESULT", "Worktree discovery port is unavailable");
       }
-      const cleanup = closedHandoff
-        ? await this.worktrees.releasedCleanupStatus(exact, (await this.readHandoff(exact)).content)
-        : await this.worktrees.releasedCleanupStatus(exact);
+      const cleanup = exact.status === "force-ended" && issueState !== undefined
+        ? await this.worktrees.releasedCleanupStatus(exact, undefined, issueState === "closed")
+        : closedHandoff
+          ? await this.worktrees.releasedCleanupStatus(exact, (await this.readHandoff(exact)).content)
+          : await this.worktrees.releasedCleanupStatus(exact);
+      if (cleanup.dirty_files) {
+        cleanup.dirty_files = cleanup.dirty_files.filter((path) => {
+          try {
+            this.sensitiveData.assertSafe(path);
+            return true;
+          } catch (cause) {
+            if (cause instanceof ControlError &&
+              ["SENSITIVE_DATA_REJECTED", "SENSITIVE_SCAN_TOO_LARGE"].includes(cause.code)) return false;
+            throw cause;
+          }
+        });
+      }
       const repository = await this.records.readJson(
         `repositories/${exact.repo_id}.yaml`,
         RepositoryRecordSchema,
@@ -1086,13 +1096,14 @@ export class TaskService {
           { task_id: input.task_id, active_claim_id: active.claim_id },
         );
       }
-      if (history.status === "handoff") {
+      if (history.status === "handoff" ||
+        (history.status === "force-ended" && input.action.cleanup_proof === undefined)) {
         if (input.action.cleanup_proof !== undefined) {
           throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Handoff cleanup requires ancestor integration", {
             reason: "released_status",
           });
         }
-        return this.cleanupClosedHandoff(history);
+        return this.cleanupClosedIssue(history);
       }
       if (input.action.cleanup_proof !== undefined) {
         const registryHead = await this.registry.assertReadyReadOnly();
@@ -1334,7 +1345,7 @@ export class TaskService {
   }
 
 
-  private async cleanupClosedHandoff(history: ClaimHistory): Promise<TaskCleanupRecoveryResult> {
+  private async cleanupClosedIssue(history: ClaimHistory): Promise<TaskCleanupRecoveryResult> {
     const registryHead = await this.registry.assertReadyReadOnly();
     const task = await this.records.readJson(
       taskRelativePath(history.task_id),
@@ -1342,13 +1353,16 @@ export class TaskService {
       { field: "id", value: history.task_id },
     );
     if (task.kind !== "formal") {
+      if (history.status === "force-ended") {
+        return { kind: "cleanup", history, worktree: await this.worktrees.cleanupReleased(history) };
+      }
       throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Handoff cleanup requires a formal Task", {
         reason: "released_status",
       });
     }
     if (task.project_id !== history.project_id || task.repo_id !== history.repo_id ||
       !history.task_alias || !task.aliases.includes(history.task_alias)) {
-      throw new ControlError("REGISTRY_CORRUPT", "Released Handoff and canonical Task coordinates disagree");
+      throw new ControlError("REGISTRY_CORRUPT", "Released Claim and canonical Task coordinates disagree");
     }
     const repository = await this.records.readJson(
       `repositories/${task.repo_id}.yaml`,
@@ -1367,18 +1381,18 @@ export class TaskService {
       if (active) {
         throw new ControlError(
           "WORKTREE_ACTIVE_SUCCESSOR",
-          "Refusing Handoff cleanup while the Task has an active Claim generation",
+          "Refusing archive cleanup while the Task has an active Claim generation",
           { task_id: history.task_id, active_claim_id: active.claim_id },
         );
       }
       const latest = await this.claims.latestClaimHistory(history.task_id);
       if (latest.claim_id !== history.claim_id) {
-        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Only the latest released Handoff can be cleaned up", {
+        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Archive cleanup requires the latest released Claim", {
           reason: "handoff_not_latest",
         });
       }
       if (releasedHistorySha256(latest) !== historySha256 || await this.registry.assertReadyReadOnly() !== registryHead) {
-        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Registry changed during Handoff cleanup", {
+        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Registry changed during archive cleanup", {
           reason: "snapshot_changed",
         });
       }
@@ -1388,18 +1402,20 @@ export class TaskService {
       const issueState = await readIssueState(task, repository);
       await assertLatest();
       if (issueState !== "closed") {
-        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Handoff cleanup requires a closed Issue", {
+        throw new ControlError("WORKTREE_CLEANUP_NOT_ALLOWED", "Archive cleanup requires a closed Issue", {
           reason: "handoff_issue_open",
         });
       }
     };
 
-    const { content } = await this.readHandoff(history);
+    const options = history.status === "handoff"
+      ? { closedHandoff: { content: (await this.readHandoff(history)).content, revalidate } }
+      : { closedForceEnded: { revalidate } };
     await assertLatest();
     return {
       kind: "cleanup",
       history,
-      worktree: await this.worktrees.cleanupReleased(history, { closedHandoff: { content, revalidate } }),
+      worktree: await this.worktrees.cleanupReleased(history, options),
     };
   }
 
