@@ -123,6 +123,31 @@ describe("markdownBlocks", () => {
     });
   });
 
+  it("parses GFM Example 199 with a single hyphen in the first delimiter cell", () => {
+    const content = "| abc | defghi |\n:-: | -----------:\nbar | baz";
+
+    expect(markdownBlocks(content, tables)).toMatchObject([
+      {
+        object: "block",
+        type: "table",
+        table: {
+          table_width: 2,
+          has_column_header: true,
+          children: [
+            {
+              type: "table_row",
+              table_row: { cells: [[{ text: { content: "abc" } }], [{ text: { content: "defghi" } }]] },
+            },
+            {
+              type: "table_row",
+              table_row: { cells: [[{ text: { content: "bar" } }], [{ text: { content: "baz" } }]] },
+            },
+          ],
+        },
+      },
+    ]);
+  });
+
   it("accepts a header and delimiter as a table with one row", () => {
     expect(markdownBlocks("| A |\n| :---: |", tables)).toMatchObject([
       { type: "table", table: { table_width: 1, children: [{ type: "table_row" }] } },
