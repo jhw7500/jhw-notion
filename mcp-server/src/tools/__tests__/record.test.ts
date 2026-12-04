@@ -78,6 +78,7 @@ describe("jhw_record", () => {
     const result = await handler({
       db: "decisionLog",
       title: "Vitest 선택",
+      content: "| 기준 | 결과 |\n|---|---:|\n| 속도 | 42 |",
       properties: { rationale: "ESM 지원", status: "확정" },
     });
 
@@ -89,6 +90,33 @@ describe("jhw_record", () => {
     expect(createCall.properties["title"].title[0].text.content).toBe("Vitest 선택");
     expect(createCall.properties["status"].select.name).toBe("확정");
     expect(createCall.properties["rationale"].rich_text[0].text.content).toBe("ESM 지원");
+    expect(createCall.children).toMatchObject([
+      { type: "table", table: { table_width: 2, has_column_header: true } },
+    ]);
+  });
+
+  it("큰 표는 문단으로 보존하고 Notion 요청의 바이트 한도에 맞춰 나눠 저장한다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "record-large-table", url: "u" });
+    mockClient.blocks.children.append.mockResolvedValue({});
+    const cell = "값".repeat(900);
+    const row = "| " + cell + " | " + cell + " |";
+    const content = ["| A | B |", "|---|---|", ...Array(99).fill(row)].join("\n");
+
+    const result = await handler({ db: "references", title: "큰 표", content });
+
+    expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
+    expect(mockClient.blocks.children.append).toHaveBeenCalledTimes(1);
+    const initial = mockClient.pages.create.mock.calls[0][0];
+    const appended = mockClient.blocks.children.append.mock.calls[0][0];
+    for (const request of [initial, appended]) {
+      expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(500_000);
+    }
+    const blocks = [...initial.children, ...appended.children];
+    expect(blocks.every((block) => block.type === "paragraph")).toBe(true);
+    expect(blocks.map((block) => block.paragraph.rich_text[0].text.content).join("\n")).toBe(content);
+    expect(JSON.parse(result.content[0].text).warnings).toEqual([
+      "Notion 요청 크기 500,000바이트 한도를 넘어 표 원문을 문단으로 저장했습니다.",
+    ]);
   });
 
   it("decisionLog 기본 상태는 '확정'이다", async () => {

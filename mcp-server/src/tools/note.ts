@@ -30,7 +30,7 @@ const KB_CATEGORIES = [
 const NoteInput = z.object({
   title: z.string().describe("메모 제목"),
   content: z.string().optional().describe(
-    "메모 본문 Markdown. ##·### 제목과 -·1. 목록을 지원합니다. 없으면 category 맞춤 스캐폴드를 사용합니다."
+    "메모 본문 Markdown. ##·### 제목, -·1. 목록, 파이프 표를 지원합니다. 없으면 category 맞춤 스캐폴드를 사용합니다."
   ),
   summary: z.string().optional().describe("한줄 요약 (테이블에서 보임)"),
   category: z
@@ -111,7 +111,7 @@ export function registerNote(server: McpServer, authority: NotionAuthorityGuard 
 
       // content가 있으면 본문을 변환하고, 없으면 category 맞춤 스캐폴드를 쓴다.
       const children = content?.trim()
-        ? markdownBlocks(content)
+        ? markdownBlocks(content, { tables: true, warnings })
         : buildKbScaffold({ summary, category });
 
       const page = await createPageWithChildren(

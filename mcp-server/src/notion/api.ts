@@ -18,6 +18,7 @@ import type {
 } from "@notionhq/client";
 import { getDataSourceId } from "../schema.js";
 import type { DatabaseName } from "../config.js";
+import { jsonByteLength, MAX_BLOCK_ELEMENTS_PER_REQUEST, MAX_ITEMS_PER_ARRAY, MAX_REQUEST_BYTES } from "./request-limits.js";
 
 export interface NotionErrorPayload {
   tool?: string;
@@ -208,17 +209,42 @@ export async function callNotion<T>(
   return limiter.run(() => withRetry(fn, opts));
 }
 
-const MAX_BLOCKS_PER_REQUEST = 100;
+const EMPTY_APPEND_BODY_BYTES = jsonByteLength({ children: [] });
+
+function pageChildBatchEnd(
+  children: AppendBlockChildrenParameters["children"],
+  offset: number,
+  emptyBodyBytes: number,
+): number {
+  let bytes = emptyBodyBytes;
+  let elements = 0;
+  let end = offset;
+  for (; end < children.length && end - offset < MAX_ITEMS_PER_ARRAY; end++) {
+    const child = children[end];
+    const childElements = "table" in child ? 1 + (child.table.children?.length ?? 0) : 1;
+    const childBytes = jsonByteLength(child) + (end === offset ? 0 : 1);
+    if (elements + childElements > MAX_BLOCK_ELEMENTS_PER_REQUEST || bytes + childBytes > MAX_REQUEST_BYTES) break;
+    elements += childElements;
+    bytes += childBytes;
+  }
+  return end;
+}
 
 export async function appendPageChildren(
   notion: Client,
   pageId: string,
   children: AppendBlockChildrenParameters["children"],
   operation: string,
+  { checkPayloadLimits = false }: { checkPayloadLimits?: boolean } = {},
 ): Promise<{ appendedBlocks: number; batches: number }> {
-  for (let offset = 0; offset < children.length; offset += MAX_BLOCKS_PER_REQUEST) {
-    const batch = children.slice(offset, offset + MAX_BLOCKS_PER_REQUEST);
+  let batches = 0;
+  for (let offset = 0; offset < children.length;) {
+    const end = checkPayloadLimits
+      ? pageChildBatchEnd(children, offset, EMPTY_APPEND_BODY_BYTES)
+      : Math.min(offset + MAX_ITEMS_PER_ARRAY, children.length);
+    const batch = children.slice(offset, end);
     try {
+      if (batch.length === 0) throw new Error("단일 Notion 블록이 요청 크기 제한을 초과했습니다.");
       await callNotion(
         () => notion.blocks.children.append({ block_id: pageId, children: batch }),
         // 응답이 유실되면 원격 적용 여부를 알 수 없어 중복 추가를 피한다.
@@ -233,8 +259,10 @@ export async function appendPageChildren(
         { cause: error },
       );
     }
+    offset = end;
+    batches++;
   }
-  return { appendedBlocks: children.length, batches: Math.ceil(children.length / MAX_BLOCKS_PER_REQUEST) };
+  return { appendedBlocks: children.length, batches };
 }
 
 export async function createPageWithChildren(
@@ -243,9 +271,10 @@ export async function createPageWithChildren(
   operation: string,
 ) {
   const children = params.children ?? [];
-  const needsAppend = children.length > MAX_BLOCKS_PER_REQUEST;
+  const initialChildCount = pageChildBatchEnd(children, 0, jsonByteLength({ ...params, children: [] }));
+  const needsAppend = initialChildCount < children.length;
   const createParams = needsAppend
-    ? { ...params, children: children.slice(0, MAX_BLOCKS_PER_REQUEST) }
+    ? { ...params, children: children.slice(0, initialChildCount) }
     : params;
   let page: CreatePageResponse;
   try {
@@ -263,7 +292,9 @@ export async function createPageWithChildren(
   }
   if (!needsAppend) return page;
   try {
-    await appendPageChildren(notion, page.id, children.slice(MAX_BLOCKS_PER_REQUEST), operation + ".append");
+    await appendPageChildren(notion, page.id, children.slice(initialChildCount), operation + ".append", {
+      checkPayloadLimits: true,
+    });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(

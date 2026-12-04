@@ -70,7 +70,7 @@ describe("jhw_note", () => {
 
     const result = await handler({
       title: "ESM 팁",
-      content: "import에 .js 확장자 필수",
+      content: "| 위치 | 확장자 |\n|---|---|\n| import | .js |",
     });
     const parsed = JSON.parse(result.content[0].text);
 
@@ -78,7 +78,36 @@ describe("jhw_note", () => {
     const createCall = mockClient.pages.create.mock.calls[0][0];
     expect(createCall.parent.database_id).toBeDefined();
     expect(createCall.properties.title.title[0].text.content).toBe("ESM 팁");
-    expect(createCall.children.length).toBe(1); // content paragraph 1개
+    expect(createCall.children).toMatchObject([
+      { type: "table", table: { table_width: 2, has_column_header: true } },
+    ]);
+  });
+
+  it("행 한도를 넘는 표는 문단으로 저장하고 기존 경고에 사유를 덧붙인다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-large-table", url: "u" });
+    const content = ["| A |", "|---|", ...Array(100).fill("| row |")].join("\n");
+
+    const result = await handler({ title: "행이 많은 표", content, summary: "s".repeat(2001) });
+
+    expect(mockClient.pages.create.mock.calls[0][0].children).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content } }] } },
+    ]);
+    expect(JSON.parse(result.content[0].text).warnings).toEqual([
+      expect.stringContaining("summary:"),
+      "Notion 행 100개 한도를 넘어 표 원문을 문단으로 저장했습니다.",
+    ]);
+  });
+
+  it("열 수가 맞지 않는 표 형식은 경고 없이 일반 문단으로 저장한다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-malformed-table", url: "u" });
+    const content = "| A | B |\n|---|---|\n| missing |";
+
+    const result = await handler({ title: "열 수가 맞지 않는 행", content });
+
+    expect(mockClient.pages.create.mock.calls[0][0].children).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content } }] } },
+    ]);
+    expect(JSON.parse(result.content[0].text)).not.toHaveProperty("warnings");
   });
 
   it("프로젝트 키워드를 projects DB에서 검색해 relation으로 연결한다", async () => {
@@ -118,6 +147,27 @@ describe("jhw_note", () => {
         bulleted_list_item: { rich_text: [{ type: "text", text: { content: "항목 101" } }] },
       }],
     });
+  });
+
+  it("여러 표의 행도 요청당 총 블록 수에 포함해 순서대로 나눠 저장한다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-tables", url: "u" });
+    mockClient.blocks.children.append.mockResolvedValue({});
+    const content = Array.from({ length: 10 }, (_, index) => [
+      "| " + index + " |", "|---|", ...Array(99).fill("| row |"),
+    ].join("\n")).join("\n\n");
+
+    await handler({ title: "여러 표", content });
+
+    expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
+    expect(mockClient.blocks.children.append).toHaveBeenCalledTimes(1);
+    const initial = mockClient.pages.create.mock.calls[0][0].children;
+    const appended = mockClient.blocks.children.append.mock.calls[0][0].children;
+    expect(initial).toHaveLength(9);
+    expect(appended).toHaveLength(1);
+    const tables = [...initial, ...appended];
+    expect(tables.map((block) => block.table.children.length)).toEqual(Array(10).fill(100));
+    expect(tables.map((block) => block.table.children[0].table_row.cells[0][0].text.content))
+      .toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
   });
 
   it.each([
