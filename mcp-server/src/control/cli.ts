@@ -85,6 +85,7 @@ import { DATABASE_SCHEMAS } from "../schema.js";
 import {
   AuthorityRecordSchema,
   ActiveClaimSchema,
+  ArchiveResiduePathSchema,
   BoardConflictSummarySchema,
   BoardRecoveryProofSchema,
   BoundedPortfolioPayloadSchema,
@@ -94,6 +95,7 @@ import {
   ClaimCoordinateSchema,
   GuardRequestSchema,
   LockHolderSummarySchema,
+  MAX_ARCHIVE_RESIDUE_PATHS,
   ErrorReasonSchema,
   PreflightResultSchema,
   ProjectRecordLinkSchema,
@@ -167,11 +169,14 @@ const ReleasedRecoveryDiscoverySchema = z.union([
     cleanup: z.object({
       target: z.enum(["matched", "removed", "unmapped", "blocked"]),
       reason: ErrorReasonSchema.optional(),
+      dirty_files: z.array(ArchiveResiduePathSchema).max(MAX_ARCHIVE_RESIDUE_PATHS).optional(),
       snapshot_sha256: Sha256Schema,
       source_ref: ClaimCoordinateSchema.refine((ref) => ref.startsWith("refs/heads/")).optional(),
       source_head: GitObjectIdSchema.optional(),
       worktree_head: GitObjectIdSchema.optional(),
-    }).strict(),
+    }).strict().refine(({ target, reason, dirty_files }) =>
+      dirty_files === undefined || (target === "blocked" && reason === "handoff_residue"),
+    ),
   }).strict(),
 ]);
 const CleanupRecoveryProjectionSchema = z.object({
@@ -3531,9 +3536,7 @@ async function execute(
         issue_url: required(flags, "--issue-url"),
       }, async ({ task, issue_state }) => ({
         task_id: task.id,
-        snapshot: issue_state === "closed"
-          ? await dependencies.taskService.recoveryDiscovery(task.id, "closed")
-          : await dependencies.taskService.recoveryDiscovery(task.id),
+        snapshot: await dependencies.taskService.recoveryDiscovery(task.id, issue_state),
       }));
       if (discovered.snapshot.state === "active") {
         return {
