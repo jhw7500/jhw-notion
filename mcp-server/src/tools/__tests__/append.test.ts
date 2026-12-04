@@ -221,6 +221,21 @@ describe("jhw_append", () => {
     ).toBeUndefined();
   });
 
+  it("파이프 표 문법은 일반 문단으로 append한다", async () => {
+    const pageId = "33a8a230-a04e-8154-8fa5-d96ebdd63500";
+    const content = "| A | B |\n|---|---|\n| x | y |";
+
+    await handler({ pageId, content });
+
+    expect(mockClient.blocks.children.append).toHaveBeenCalledExactlyOnceWith({
+      block_id: pageId,
+      children: [{
+        object: "block", type: "paragraph",
+        paragraph: { rich_text: [{ type: "text", text: { content } }] },
+      }],
+    });
+  });
+
   it("100개를 넘는 블록은 API 제한에 맞춰 나눠 append한다", async () => {
     const content = Array.from({ length: 101 }, (_, i) => `문단 ${i + 1}`).join("\n\n");
 

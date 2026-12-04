@@ -25,7 +25,7 @@ const RecordInput = z.object({
     .string()
     .optional()
     .describe(
-      "본문 Markdown (선택). ##·### 제목과 -·1. 목록을 지원합니다. 빈 줄로 문단을 분리하고 2000자보다 긴 문단은 자동 분할합니다. " +
+      "본문 Markdown (선택). ##·### 제목, -·1. 목록, 파이프 표를 지원합니다. 빈 줄로 문단을 분리하고 2000자보다 긴 문단은 자동 분할합니다. " +
         "preferences/projects 등 properties에 본문 필드가 없는 DB에서 특히 유용."
     ),
   properties: z
@@ -163,7 +163,7 @@ export function registerRecord(server: McpServer, authority: NotionAuthorityGuar
       }
 
       const children = content?.trim()
-        ? markdownBlocks(content)
+        ? markdownBlocks(content, { tables: true })
         : (scaffold ? buildScaffold(db as DatabaseName, properties ?? {}) : []);
       const page = await createPageWithChildren(
         notion,

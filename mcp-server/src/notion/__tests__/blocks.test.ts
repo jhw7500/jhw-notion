@@ -3,6 +3,8 @@ import { markdownBlocks } from "../blocks.js";
 import { buildCloseRetro, buildStartBody } from "../templates.js";
 
 describe("markdownBlocks", () => {
+  const tables = { tables: true };
+
   it("returns empty array for empty/null content", () => {
     expect(markdownBlocks("")).toEqual([]);
     expect(markdownBlocks(null)).toEqual([]);
@@ -72,10 +74,132 @@ describe("markdownBlocks", () => {
     ["````", "```"],
     ["~~~~", "~~~"],
   ])("leaves the contents of a %s fence as literal text", (fence, shorterFence) => {
-    const fenced = [fence + "markdown", "## literal", shorterFence, "- literal", "", "1. literal", fence].join("\n");
-    expect(markdownBlocks(fenced + "\n### Heading")).toMatchObject([
+    const fenced = [
+      fence + "markdown", "## literal", shorterFence, "- literal", "",
+      "| A | B |", "|---|---|", "| x | y |", "1. literal", fence,
+    ].join("\n");
+    expect(markdownBlocks(fenced + "\n### Heading", tables)).toMatchObject([
       { type: "paragraph", paragraph: { rich_text: [{ text: { content: fenced } }] } },
       { type: "heading_3", heading_3: { rich_text: [{ text: { content: "Heading" } }] } },
+    ]);
+  });
+
+  it("writes trimmed pipe cells with a column header in Markdown block order", () => {
+    const content = [
+      "Intro", " Metric | Result ", " :-: | ---: ", "| time | 42 |", "| memory | |",
+      "## Next | section", "- follow | up", "Outro",
+    ].join("\r\n");
+    const blocks = markdownBlocks(content, tables);
+
+    expect(blocks.map((block) => block.type)).toEqual([
+      "paragraph", "table", "heading_2", "bulleted_list_item", "paragraph",
+    ]);
+    expect(blocks[1]).toEqual({
+      object: "block",
+      type: "table",
+      table: {
+        table_width: 2,
+        has_column_header: true,
+        has_row_header: false,
+        children: [
+          {
+            object: "block", type: "table_row",
+            table_row: {
+              cells: [[{ type: "text", text: { content: "Metric" } }], [{ type: "text", text: { content: "Result" } }]],
+            },
+          },
+          {
+            object: "block", type: "table_row",
+            table_row: {
+              cells: [[{ type: "text", text: { content: "time" } }], [{ type: "text", text: { content: "42" } }]],
+            },
+          },
+          {
+            object: "block", type: "table_row",
+            table_row: { cells: [[{ type: "text", text: { content: "memory" } }], []] },
+          },
+        ],
+      },
+    });
+  });
+
+  it("accepts a header and delimiter as a table with one row", () => {
+    expect(markdownBlocks("| A |\n| :---: |", tables)).toMatchObject([
+      { type: "table", table: { table_width: 1, children: [{ type: "table_row" }] } },
+    ]);
+  });
+
+  it("leaves a following blockquote with a pipe in the paragraph flow", () => {
+    const quote = "> text | with a pipe";
+    expect(markdownBlocks("| A | B |\n|---|---|\n| x | y |\n" + quote, tables)).toMatchObject([
+      { type: "table", table: { children: [{ type: "table_row" }, { type: "table_row" }] } },
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: quote } }] } },
+    ]);
+  });
+
+  it("keeps escaped pipes in cells and uses unescaped pipes as separators", () => {
+    const content = "| A | B |\n|---|---|\nC\\|D | \\|\nE\\\\| F";
+    expect(markdownBlocks(content, tables)).toMatchObject([
+      {
+        type: "table",
+        table: {
+          table_width: 2,
+          children: [
+            { table_row: { cells: [[{ text: { content: "A" } }], [{ text: { content: "B" } }]] } },
+            { table_row: { cells: [[{ text: { content: "C|D" } }], [{ text: { content: "|" } }]] } },
+            { table_row: { cells: [[{ text: { content: "E\\\\" } }], [{ text: { content: "F" } }]] } },
+          ],
+        },
+      },
+    ]);
+  });
+
+  it.each([
+    ["missing delimiter", "| A | B |\n| x | y |"],
+    ["invalid delimiter", "| A | B |\n|---|xx|\n| x | y |"],
+    ["delimiter width mismatch", "| A | B |\n|---|\n| x | y |"],
+    ["body width mismatch", "| A | B |\n|---|---|\n| x | y |\n| missing |"],
+    ["another delimiter inside a rejected table", "| A | B |\n|---|---|\n| only |\n|---|\n| tail |"],
+    ["indented code", "    | A | B |\n    |---|---|\n    | x | y |"],
+    ["first-level heading", "# A | B\n|---|---|\n| x | y |"],
+  ])("preserves the original paragraph for %s", (_, content) => {
+    expect(markdownBlocks(content, tables)).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: content.trim() } }] } },
+    ]);
+  });
+
+  it("falls back to paragraphs above the row limit including the header", () => {
+    const withinLimit = ["| A |", "|---|", ...Array(99).fill("| z |")].join("\n");
+    const tooManyRows = withinLimit + "\n| extra |";
+
+    const [table] = markdownBlocks(withinLimit, tables);
+    expect(table.type).toBe("table");
+    expect(table.table.children).toHaveLength(100);
+    expect(markdownBlocks(tooManyRows, tables)).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: tooManyRows } }] } },
+    ]);
+  });
+
+  it("falls back to paragraphs above the column limit", () => {
+    const row = (width: number, cell: string) => "|" + Array(width).fill(cell).join("|") + "|";
+    const tooWide = [row(101, "A"), row(101, "---"), row(101, "z")].join("\n");
+
+    expect(markdownBlocks([row(100, "A"), row(100, "---"), row(100, "z")].join("\n"), tables)[0])
+      .toMatchObject({ type: "table", table: { table_width: 100 } });
+    expect(markdownBlocks(tooWide, tables)).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: tooWide } }] } },
+    ]);
+  });
+
+  it("falls back to paragraphs for an overlong cell without splitting a Unicode character", () => {
+    const beforeEmoji = "| " + "x".repeat(1897);
+    const remaining = "🙂" + "x".repeat(102) + " | B |\n|---|---|\n| x | y |";
+    const content = beforeEmoji + remaining;
+
+    expect(markdownBlocks("|" + "x".repeat(2000) + "|\n|---|", tables)[0].type).toBe("table");
+    expect(markdownBlocks(content, tables)).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: beforeEmoji } }] } },
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content: remaining } }] } },
     ]);
   });
 
