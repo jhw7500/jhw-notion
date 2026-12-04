@@ -111,7 +111,7 @@ export function registerNote(server: McpServer, authority: NotionAuthorityGuard 
 
       // content가 있으면 본문을 변환하고, 없으면 category 맞춤 스캐폴드를 쓴다.
       const children = content?.trim()
-        ? markdownBlocks(content, { tables: true })
+        ? markdownBlocks(content, { tables: true, warnings })
         : buildKbScaffold({ summary, category });
 
       const page = await createPageWithChildren(

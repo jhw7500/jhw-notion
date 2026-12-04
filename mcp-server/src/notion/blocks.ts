@@ -81,7 +81,9 @@ function splitPipeRow(line: string): string[] | undefined {
   return cells.map((cell) => cell.trim().replace(/\\\|/g, "|"));
 }
 
-function readPipeTable(source: string[], start: number): { end: number; block?: BlockObjectRequest } | undefined {
+function readPipeTable(
+  source: string[], start: number,
+): { end: number; block?: BlockObjectRequest; warning?: string } | undefined {
   if (start + 1 >= source.length || TABLE_ROW_BLOCK_START.test(source[start])) return;
   const header = splitPipeRow(source[start]);
   if (!header?.length) return;
@@ -89,44 +91,65 @@ function readPipeTable(source: string[], start: number): { end: number; block?: 
   if (!delimiter?.length || !delimiter.every((cell) => /^:?-+:?$/.test(cell))) return;
 
   const width = header.length;
-  const fitsRow = (cells: string[]) =>
-    cells.length === width && cells.every((cell) => cell.length <= MAX_RICH_TEXT_CHARS);
+  const tooManyColumns = width > MAX_ITEMS_PER_ARRAY;
   const rows = [header];
-  let valid = delimiter.length === width && width <= MAX_ITEMS_PER_ARRAY && fitsRow(header);
+  let consistentWidth = delimiter.length === width;
   let end = start + 2;
   for (; end < source.length; end++) {
     const line = source[end];
     if (TABLE_ROW_BLOCK_START.test(line) || isOpeningFence(FENCE_LINE.exec(line))) break;
     const cells = splitPipeRow(line);
     if (!cells) break;
-    // Keep scanning after a rejection so the same input cannot become a smaller table.
-    if (!valid) continue;
-    valid = rows.length < MAX_ITEMS_PER_ARRAY && fitsRow(cells);
-    if (valid) rows.push(cells);
+    // Check widths across the full candidate before reporting any Notion limit.
+    if (cells.length !== width) consistentWidth = false;
+    if (consistentWidth && !tooManyColumns && rows.length < MAX_ITEMS_PER_ARRAY) rows.push(cells);
   }
-  if (!valid) return { end };
+  if (!consistentWidth) return { end };
 
-  const block: BlockObjectRequest = {
+  const overLimit = (limit: string) => ({
+    end,
+    warning: `Notion ${limit} 한도를 넘어 표 원문을 문단으로 저장했습니다.`,
+  });
+  if (tooManyColumns) return overLimit(`열 ${MAX_ITEMS_PER_ARRAY}개`);
+  const rowCount = end - start - 1; // The delimiter line does not become a Notion row.
+  if (rowCount > MAX_ITEMS_PER_ARRAY) return overLimit(`행 ${MAX_ITEMS_PER_ARRAY}개`);
+
+  const block: Extract<BlockObjectRequest, { table: unknown }> = {
     object: "block",
     type: "table",
     table: {
       table_width: width,
       has_column_header: true,
       has_row_header: false,
-      children: rows.map((cells) => ({
-        object: "block",
-        type: "table_row",
-        table_row: { cells: cells.map((cell) => cell ? [textRun(cell)] : []) },
-      })),
+      children: [],
     },
   };
-  return jsonByteLength({ children: [block] }) <= MAX_REQUEST_BYTES ? { end, block } : { end };
+  const children = block.table.children;
+  // The empty request includes the array brackets. Each row adds its JSON bytes and any comma.
+  let requestBytes = jsonByteLength({ children: [block] });
+  for (const row of rows) {
+    const cells = row.map((cell) => cell ? richText(cell) : []);
+    if (cells.some((runs) => runs.length > MAX_ITEMS_PER_ARRAY)) {
+      return overLimit(`셀당 rich_text ${MAX_ITEMS_PER_ARRAY}개`);
+    }
+    const child: (typeof children)[number] = {
+      object: "block",
+      type: "table_row",
+      table_row: { cells },
+    };
+    requestBytes += jsonByteLength(child) + (children.length > 0 ? 1 : 0);
+    if (requestBytes > MAX_REQUEST_BYTES) {
+      return overLimit(`요청 크기 ${MAX_REQUEST_BYTES.toLocaleString("ko-KR")}바이트`);
+    }
+    children.push(child);
+  }
+  return { end, block };
 }
 
 /** 본문의 2·3단계 제목과 목록을 변환하고, 표를 지원하는 저장 도구에서는 파이프 표도 변환한다. */
 export function markdownBlocks(
   content: string | undefined | null,
-  { tables = false }: { tables?: boolean } = {},
+  { tables = false, warnings }: { tables?: boolean; warnings?: string[] } = {},
 ): any[] {
   if (!content || !content.trim()) return [];
 
@@ -174,6 +197,7 @@ export function markdownBlocks(
       } else {
         for (let row = index; row < table.end; row++) lines.push(source[row]);
         containsRejectedTable = true;
+        if (table.warning) warnings?.push(table.warning);
       }
       index = table.end - 1;
       continue;

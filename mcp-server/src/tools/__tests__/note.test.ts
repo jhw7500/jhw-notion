@@ -83,6 +83,33 @@ describe("jhw_note", () => {
     ]);
   });
 
+  it("행 한도를 넘는 표는 문단으로 저장하고 기존 경고에 사유를 덧붙인다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-large-table", url: "u" });
+    const content = ["| A |", "|---|", ...Array(100).fill("| row |")].join("\n");
+
+    const result = await handler({ title: "행이 많은 표", content, summary: "s".repeat(2001) });
+
+    expect(mockClient.pages.create.mock.calls[0][0].children).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content } }] } },
+    ]);
+    expect(JSON.parse(result.content[0].text).warnings).toEqual([
+      expect.stringContaining("summary:"),
+      "Notion 행 100개 한도를 넘어 표 원문을 문단으로 저장했습니다.",
+    ]);
+  });
+
+  it("열 수가 맞지 않는 표 형식은 경고 없이 일반 문단으로 저장한다", async () => {
+    mockClient.pages.create.mockResolvedValue({ id: "note-malformed-table", url: "u" });
+    const content = "| A | B |\n|---|---|\n| missing |";
+
+    const result = await handler({ title: "열 수가 맞지 않는 행", content });
+
+    expect(mockClient.pages.create.mock.calls[0][0].children).toMatchObject([
+      { type: "paragraph", paragraph: { rich_text: [{ text: { content } }] } },
+    ]);
+    expect(JSON.parse(result.content[0].text)).not.toHaveProperty("warnings");
+  });
+
   it("프로젝트 키워드를 projects DB에서 검색해 relation으로 연결한다", async () => {
     mockClient.dataSources.query.mockResolvedValue({
       results: [{ id: "proj-page-id" }],

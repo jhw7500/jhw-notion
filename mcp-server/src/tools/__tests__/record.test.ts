@@ -102,7 +102,7 @@ describe("jhw_record", () => {
     const row = "| " + cell + " | " + cell + " |";
     const content = ["| A | B |", "|---|---|", ...Array(99).fill(row)].join("\n");
 
-    await handler({ db: "references", title: "큰 표", content });
+    const result = await handler({ db: "references", title: "큰 표", content });
 
     expect(mockClient.pages.create).toHaveBeenCalledTimes(1);
     expect(mockClient.blocks.children.append).toHaveBeenCalledTimes(1);
@@ -114,6 +114,9 @@ describe("jhw_record", () => {
     const blocks = [...initial.children, ...appended.children];
     expect(blocks.every((block) => block.type === "paragraph")).toBe(true);
     expect(blocks.map((block) => block.paragraph.rich_text[0].text.content).join("\n")).toBe(content);
+    expect(JSON.parse(result.content[0].text).warnings).toEqual([
+      "Notion 요청 크기 500,000바이트 한도를 넘어 표 원문을 문단으로 저장했습니다.",
+    ]);
   });
 
   it("decisionLog 기본 상태는 '확정'이다", async () => {

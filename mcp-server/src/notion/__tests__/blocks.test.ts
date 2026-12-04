@@ -184,48 +184,103 @@ describe("markdownBlocks", () => {
     ["invalid delimiter", "| A | B |\n|---|xx|\n| x | y |"],
     ["delimiter width mismatch", "| A | B |\n|---|\n| x | y |"],
     ["body width mismatch", "| A | B |\n|---|---|\n| x | y |\n| missing |"],
+    ["body width mismatch past the row limit", ["| A | B |", "|---|---|", ...Array(100).fill("| x | y |"), "| missing |"].join("\n")],
     ["another delimiter inside a rejected table", "| A | B |\n|---|---|\n| only |\n|---|\n| tail |"],
     ["indented code", "    | A | B |\n    |---|---|\n    | x | y |"],
     ["first-level heading", "# A | B\n|---|---|\n| x | y |"],
   ])("preserves the original paragraph for %s", (_, content) => {
-    expect(markdownBlocks(content, tables)).toMatchObject([
+    const warnings: string[] = [];
+    expect(markdownBlocks(content, { ...tables, warnings })).toMatchObject([
       { type: "paragraph", paragraph: { rich_text: [{ text: { content: content.trim() } }] } },
     ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("preserves Unicode at a paragraph boundary in a malformed long table without a warning", () => {
+    const content = "| " + "x".repeat(1897) + "🙂" + "x".repeat(110) + " | B |\n|---|---|\n| missing |";
+    const warnings: string[] = [];
+
+    const blocks = markdownBlocks(content, { ...tables, warnings });
+    expect(blocks.map((block) => block.type)).toEqual(["paragraph", "paragraph"]);
+    const chunks = blocks.map((block) => block.paragraph.rich_text[0].text.content);
+    expect(chunks[1].startsWith("🙂")).toBe(true);
+    expect(chunks.join("")).toBe(content);
+    expect(warnings).toEqual([]);
   });
 
   it("falls back to paragraphs above the row limit including the header", () => {
     const withinLimit = ["| A |", "|---|", ...Array(99).fill("| z |")].join("\n");
     const tooManyRows = withinLimit + "\n| extra |";
+    const warnings: string[] = [];
 
     const [table] = markdownBlocks(withinLimit, tables);
     expect(table.type).toBe("table");
     expect(table.table.children).toHaveLength(100);
-    expect(markdownBlocks(tooManyRows, tables)).toMatchObject([
+    expect(markdownBlocks(tooManyRows, { ...tables, warnings })).toMatchObject([
       { type: "paragraph", paragraph: { rich_text: [{ text: { content: tooManyRows } }] } },
     ]);
+    expect(warnings).toEqual(["Notion 행 100개 한도를 넘어 표 원문을 문단으로 저장했습니다."]);
   });
 
   it("falls back to paragraphs above the column limit", () => {
     const row = (width: number, cell: string) => "|" + Array(width).fill(cell).join("|") + "|";
     const tooWide = [row(101, "A"), row(101, "---"), row(101, "z")].join("\n");
+    const warnings: string[] = [];
 
     expect(markdownBlocks([row(100, "A"), row(100, "---"), row(100, "z")].join("\n"), tables)[0])
       .toMatchObject({ type: "table", table: { table_width: 100 } });
-    expect(markdownBlocks(tooWide, tables)).toMatchObject([
+    expect(markdownBlocks(tooWide, { ...tables, warnings })).toMatchObject([
       { type: "paragraph", paragraph: { rich_text: [{ text: { content: tooWide } }] } },
     ]);
+    expect(warnings).toEqual(["Notion 열 100개 한도를 넘어 표 원문을 문단으로 저장했습니다."]);
   });
 
-  it("falls back to paragraphs for an overlong cell without splitting a Unicode character", () => {
-    const beforeEmoji = "| " + "x".repeat(1897);
-    const remaining = "🙂" + "x".repeat(102) + " | B |\n|---|---|\n| x | y |";
-    const content = beforeEmoji + remaining;
+  it("splits a long table cell into rich text runs without splitting a Unicode character", () => {
+    const prefix = "x".repeat(1999);
+    const content = "| A |\n|---|\n| " + prefix + "🙂 end |";
+    const warnings: string[] = [];
 
-    expect(markdownBlocks("|" + "x".repeat(2000) + "|\n|---|", tables)[0].type).toBe("table");
-    expect(markdownBlocks(content, tables)).toMatchObject([
-      { type: "paragraph", paragraph: { rich_text: [{ text: { content: beforeEmoji } }] } },
-      { type: "paragraph", paragraph: { rich_text: [{ text: { content: remaining } }] } },
+    expect(markdownBlocks(content, { ...tables, warnings })).toMatchObject([
+      {
+        type: "table",
+        table: {
+          children: [
+            { type: "table_row", table_row: { cells: [[{ text: { content: "A" } }]] } },
+            { type: "table_row", table_row: { cells: [[
+              { text: { content: prefix } }, { text: { content: "🙂 end" } },
+            ]] } },
+          ],
+        },
+      },
     ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("stores a cell with exactly 100 rich text runs without a warning", () => {
+    const chunk = "x".repeat(2000);
+    const warnings: string[] = [];
+    const [table] = markdownBlocks("| " + chunk.repeat(100) + " |\n|---|", { ...tables, warnings });
+
+    expect(table.type).toBe("table");
+    expect(table.table.children[0].table_row.cells[0]).toEqual(
+      Array(100).fill({ type: "text", text: { content: chunk } }),
+    );
+    expect(warnings).toEqual([]);
+  });
+
+  it("preserves the source and Unicode characters when a cell needs more than 100 runs", () => {
+    const beforeEmoji = "| " + "x".repeat(1897);
+    const remaining = "🙂" + "x".repeat(198102) + " |\n|---|";
+    const content = beforeEmoji + remaining;
+    const warnings: string[] = [];
+
+    const blocks = markdownBlocks(content, { ...tables, warnings });
+    expect(blocks.every((block) => block.type === "paragraph")).toBe(true);
+    const chunks = blocks.map((block) => block.paragraph.rich_text[0].text.content);
+    expect(chunks[0]).toBe(beforeEmoji);
+    expect(chunks[1].startsWith("🙂")).toBe(true);
+    expect(chunks.join("")).toBe(content);
+    expect(warnings).toEqual(["Notion 셀당 rich_text 100개 한도를 넘어 표 원문을 문단으로 저장했습니다."]);
   });
 
   it("preserves unsupported Markdown as paragraph text", () => {

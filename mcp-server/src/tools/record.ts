@@ -163,7 +163,7 @@ export function registerRecord(server: McpServer, authority: NotionAuthorityGuar
       }
 
       const children = content?.trim()
-        ? markdownBlocks(content, { tables: true })
+        ? markdownBlocks(content, { tables: true, warnings })
         : (scaffold ? buildScaffold(db as DatabaseName, properties ?? {}) : []);
       const page = await createPageWithChildren(
         notion,
