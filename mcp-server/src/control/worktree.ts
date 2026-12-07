@@ -687,7 +687,7 @@ export class WorktreeManager {
 
     const intent = mapping.handoff_archive;
     if (live) {
-      const repository = await this.repositoryForMappedWorktree(mapping);
+      const repository = await this.repositoryForMappedWorktree(mapping, { forArchive: true });
       this.assertExactGeneration(mapping, claim, repository.identity, root, mapping.lifecycle);
       // Keep the actual source checkout path when the original input was moved.
       const selected = { ...mapping, repository_path: repository.root };
@@ -1174,7 +1174,7 @@ export class WorktreeManager {
         return this.archiveCleanupBlock(cause, snapshotSha256);
       }
     }
-    const repository = await this.repositoryForMappedWorktree(mapping);
+    const repository = await this.repositoryForMappedWorktree(mapping, { forArchive: useArchive });
     this.assertExactGeneration(mapping, history, repository.identity, root, mapping.lifecycle);
     const inspection = await this.inspectMappedFull(mapping, history, root, repository.root);
     const expectedHead = history.head_sha ?? (archiveForceEnded ? inspection.inspection.head_sha : undefined);
@@ -1759,7 +1759,7 @@ export class WorktreeManager {
   private async assertForceEndedArchiveReady(
     mapping: WorktreeMapping, path: string, head: string, worktreeRef: string,
   ): Promise<void> {
-    const repository = await this.repositoryForMappedWorktree(mapping, path);
+    const repository = await this.repositoryForMappedWorktree(mapping, { checkoutPath: path });
     if (repository.identity !== mapping.repository_identity) throw this.handoffCleanupSnapshotChanged();
     await this.assertHandoffIntegration({
       path, repository_path: repository.root, branch: mapping.branch, head_sha: head,
@@ -1920,18 +1920,24 @@ export class WorktreeManager {
   }
 
   /**
-   * A Task may have been created from a linked checkout that is later removed.
-   * In that case Git's surviving main worktree is the only safe integration
-   * point: the managed Task worktree itself would make every Task tip appear
-   * integrated. Recovery is attempted only when the recorded path is absent,
-   * and the physical common-directory identity must still match exactly.
+   * Recover Git's primary worktree when the recorded source is absent or an
+   * archive has yet to record its intent and the source is the Task checkout.
+   * The primary must share the mapped worktree's physical Git common directory.
    */
-  private async repositoryForMappedWorktree(mapping: WorktreeMapping, checkoutPath = mapping.path): Promise<RepositoryInfo> {
-    try {
-      await lstat(mapping.repository_path);
-      return this.repositoryInfo(mapping.repository_path);
-    } catch (cause) {
-      if (!isNotFound(cause)) throw cause;
+  private async repositoryForMappedWorktree(
+    mapping: WorktreeMapping,
+    { checkoutPath = mapping.path, forArchive = false }: {
+      checkoutPath?: string;
+      forArchive?: boolean;
+    } = {},
+  ): Promise<RepositoryInfo> {
+    const source = await lstat(mapping.repository_path).catch((cause) => {
+      if (isNotFound(cause)) return undefined;
+      throw cause;
+    });
+    if (source) {
+      const repository = await this.repositoryInfo(mapping.repository_path);
+      if (!forArchive || mapping.lifecycle !== "active" || repository.root !== checkoutPath) return repository;
     }
 
     const listed = await this.git(["-C", checkoutPath, "worktree", "list", "--porcelain", "-z"]);
@@ -1942,7 +1948,7 @@ export class WorktreeManager {
     if (!primaryPath || !isAbsolute(primaryPath)) {
       throw new ControlError(
         "WORKTREE_REPOSITORY_MISMATCH",
-        "Stored source checkout is absent and Git did not report a primary worktree",
+        "Git did not report a primary worktree for source checkout recovery",
       );
     }
     const repository = await this.repositoryInfo(primaryPath);

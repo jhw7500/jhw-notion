@@ -2057,6 +2057,63 @@ describe("WorktreeManager", () => {
     expect(verifications).toBe(3);
   });
 
+  it("requires primary integration before archiving a force-ended Claim resumed from its own checkout", async () => {
+    const { fixture, repoDir, manager } = await worktreeFixture();
+    await writeFile(join(repoDir, ".git", "info", "exclude"), ".review/\n");
+    const { path } = await manager.createOrReuse(claim(), repoDir);
+    const active = claim({
+      claim_id: "clm-0198aabb-ccdd-7eef-8abc-0123456789ac",
+      session_id: "codex-successor",
+    });
+    await manager.createOrReuse(active, path);
+    await git(path, "commit", "--allow-empty", "-m", "Work resumed from the Task checkout");
+    const head = (await git(path, "rev-parse", "HEAD")).trim();
+    await mkdir(join(path, ".review"));
+    await writeFile(join(path, ".review", "findings.md"), "review evidence");
+    const history: ClaimHistory = { ...active, status: "force-ended", released_at: "2026-08-13T12:35:56.789Z" };
+    const options = { closedForceEnded: { revalidate: async () => undefined } };
+
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({
+      target: "blocked", reason: "integration_untrusted",
+    });
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({
+      code: "WORKTREE_UNPUSHED", details: { reason: "integration_untrusted" },
+    });
+
+    await git(repoDir, "merge", "--ff-only", active.branch);
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({
+      target: "matched", source_ref: "refs/heads/main", source_head: head, worktree_head: head,
+    });
+    await expect(manager.cleanupReleased(history, options)).resolves.toMatchObject({
+      removed: true, cleanup_policy: "handoff-archive", branch_preserved: true, archive_ref: active.claim_id,
+    });
+    const archive = join(configFor(fixture.registryDir).worktreeRoot, ".handoff-archive", active.claim_id);
+    await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(archive, ".review", "findings.md"), "utf8")).toBe("review evidence");
+    expect((await git(archive, "rev-parse", "HEAD")).trim()).toBe(head);
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({ target: "removed" });
+  });
+
+  it("requires integration in a distinct recorded source even when the primary checkout includes the Task", async () => {
+    const { fixture, repoDir, manager } = await worktreeFixture();
+    const source = join(fixture.root, "linked-source");
+    await git(repoDir, "worktree", "add", "-b", "linked-source", source);
+    const active = claim();
+    const { path } = await manager.createOrReuse(active, source);
+    await git(path, "commit", "--allow-empty", "-m", "Task change");
+    await git(repoDir, "merge", "--ff-only", active.branch);
+    const history: ClaimHistory = { ...active, status: "force-ended", released_at: "2026-08-13T12:35:56.789Z" };
+    const options = { closedForceEnded: { revalidate: async () => undefined } };
+
+    await expect(manager.releasedCleanupStatus(history, undefined, true)).resolves.toMatchObject({
+      target: "blocked", reason: "integration_untrusted",
+    });
+    await expect(manager.cleanupReleased(history, options)).rejects.toMatchObject({
+      code: "WORKTREE_UNPUSHED", details: { reason: "integration_untrusted" },
+    });
+    await expect(stat(path)).resolves.toBeDefined();
+  });
+
   it("revalidates a moved force-ended archive before completing its tombstone", async () => {
     let saves = 0;
     const { fixture, repoDir, manager } = await worktreeFixtureWithHooks({
