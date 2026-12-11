@@ -595,3 +595,72 @@ test('v2 registration preserves the existing SESSION_LIMIT bound', async t => {
   for(let index=0;index<1024;index++)fs.mkdirSync(path.join(sessions,`.creating.s-${index.toString(16).padStart(32,'0')}`),{mode:0o700});
   assert.throws(()=>store.bindEntryPair({repositoryRoot:f.root,kind:'session',selectedPair:pair,admissionLease}),{code:'DEPLOY_SESSION_INVALID'});
 });
+
+function writeDeadPublicRecord({directory,id,pair,parentBinding,template,malformed=false}) {
+  const target=path.join(directory,id);fs.mkdirSync(target,{mode:0o700});fs.chmodSync(target,0o700);
+  const lease=path.join(target,'lease');fs.writeFileSync(lease,'',{mode:0o600});fs.chmodSync(lease,0o600);
+  const manifest=path.join(target,'manifest.json');const fd=fs.openSync(manifest,'wx',0o600);
+  try{fs.fchmodSync(fd,0o600);
+    if(malformed){fs.writeFileSync(fd,'not-json\n');return;}
+    const manifestStat=fs.fstatSync(fd,{bigint:true});const leaseStat=fs.statSync(lease,{bigint:true});
+    // A start time that cannot match the live process makes the owner provably dead.
+    const record={version:2,id,kind:'invocation',...pair,parentBinding,repository:template.record.repository,
+      owner:{...template.record.owner,startTime:'1'},
+      manifest:{dev:String(manifestStat.dev),ino:String(manifestStat.ino)},
+      lease:{dev:String(leaseStat.dev),ino:String(leaseStat.ino),fd:template.record.lease.fd},createdAt:template.record.createdAt};
+    fs.writeFileSync(fd,canonical(record)+'\n');fs.fsyncSync(fd);
+  }finally{fs.closeSync(fd);}
+}
+async function deadInvocationFixture(t,{dead,held=0,malformed=0}) {
+  const {f,pair,admissionLease}=await prepared(t);
+  const root=store.bindEntryPair({repositoryRoot:f.root,kind:'session',selectedPair:pair,admissionLease});t.after(()=>root.close());
+  const group=path.join(f.root,'.jhw-runtime/v2/invocations',pair.bootstrapId);fs.mkdirSync(group,{recursive:true,mode:0o700});
+  const make=(index,options={})=>{const id=`i-${index.toString(16).padStart(32,'0')}`;
+    writeDeadPublicRecord({directory:group,id,pair,parentBinding:root.token,template:root,...options});return id;};
+  let next=1;
+  const deadIds=Array.from({length:dead},()=>make(next++));
+  const heldIds=Array.from({length:held},()=>make(next++));
+  const leases=heldIds.map(id=>acquireLease(path.join(group,id,'lease'),{shared:true}));t.after(()=>leases.forEach(lease=>lease.close()));
+  const malformedIds=Array.from({length:malformed},()=>make(next++,{malformed:true}));
+  const remaining=ids=>ids.filter(id=>fs.existsSync(path.join(group,id)));
+  return {f,pair,admissionLease,root,group,deadIds,heldIds,malformedIds,remaining};
+}
+
+test('v2 registration reclaims dead records when its namespace is at SESSION_LIMIT', async t => {
+  const x=await deadInvocationFixture(t,{dead:1024});
+  assert.equal(fs.readdirSync(x.group).length,1024);
+  const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
+  t.after(()=>binding.close());
+  assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
+  assert.ok(x.remaining(x.deadIds).length<1024,'at least one dead record is reclaimed');
+});
+
+test('v2 registration reclaims at most two dead records and preserves held and malformed ones', async t => {
+  const x=await deadInvocationFixture(t,{dead:10,held:2,malformed:1});
+  const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
+  t.after(()=>binding.close());
+  const removed=10-x.remaining(x.deadIds).length;
+  assert.ok(removed>=1&&removed<=2,`removed ${removed} dead records`);
+  assert.equal(x.remaining(x.heldIds).length,2);
+  assert.equal(x.remaining(x.malformedIds).length,1);
+  assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
+});
+
+test('v2 registration reclaim examines and keeps every held and malformed record', async t => {
+  // Three candidates and no reclaim stay inside the four-attempt budget, so every run reaches each
+  // held record's lease check regardless of the random start.
+  const x=await deadInvocationFixture(t,{dead:0,held:2,malformed:1});
+  const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
+  t.after(()=>binding.close());
+  assert.equal(x.remaining(x.heldIds).length,2);
+  assert.equal(x.remaining(x.malformedIds).length,1);
+  assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
+});
+
+test('v2 registration drain above the floor still registers and shrinks the dead set', async t => {
+  const x=await deadInvocationFixture(t,{dead:961});
+  const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
+  t.after(()=>binding.close());
+  assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
+  assert.ok(x.remaining(x.deadIds).length<961);
+});

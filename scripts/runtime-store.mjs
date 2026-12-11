@@ -2319,6 +2319,23 @@ function retireUnusedSessionRecord({ repositoryRoot, id, token = null, expectedR
 // Uncertain candidates are skipped and kept as evidence; this never fails an entry.
 const SESSION_RECLAIM_FLOOR = SESSION_LIMIT - 64;
 const SESSION_RECLAIM_DEADLINE_NS = 1_500_000_000n;
+// Cheap prefilter without flock: a same-boot owner whose start time
+// (field 22, as in sessionProcess) still matches may hold the lease.
+function sessionOwnerMayLive(owner, bootId) {
+  let mayLive = false;
+  if (owner.bootId === bootId) {
+    let stat = null;
+    try { stat = fs.readFileSync('/proc/' + owner.pid + '/stat', 'latin1'); }
+    catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error; }
+    if (stat !== null) {
+      const end = stat.lastIndexOf(')');
+      const fields = stat.slice(end + 1).trim().split(/\s+/);
+      mayLive = !stat.startsWith(owner.pid + ' (') || end < 0 || !DECIMAL.test(fields[19] ?? '') ||
+        fields[19] === owner.startTime;
+    }
+  }
+  return mayLive;
+}
 function reclaimCompletedSessions({ repositoryRoot, runtime, root, sessions }) {
   try {
     const deadline = process.hrtime.bigint() + SESSION_RECLAIM_DEADLINE_NS;
@@ -2364,20 +2381,7 @@ function reclaimCompletedSessions({ repositoryRoot, runtime, root, sessions }) {
         } else {
           const data = sessionRecord(runtime, root, repositoryRoot, name);
           const { owner } = data.record;
-          let mayLive = false;
-          // Cheap prefilter without flock: a same-boot owner whose start time
-          // (field 22, as in sessionProcess) still matches may hold the lease.
-          if (owner.bootId === bootId) {
-            let stat = null;
-            try { stat = fs.readFileSync('/proc/' + owner.pid + '/stat', 'latin1'); }
-            catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error; }
-            if (stat !== null) {
-              const end = stat.lastIndexOf(')');
-              const fields = stat.slice(end + 1).trim().split(/\s+/);
-              mayLive = !stat.startsWith(owner.pid + ' (') || end < 0 || !DECIMAL.test(fields[19] ?? '') ||
-                fields[19] === owner.startTime;
-            }
-          }
+          const mayLive = sessionOwnerMayLive(owner, bootId);
           if (!mayLive) removed = retireUnusedSessionRecord({ repositoryRoot, id: name, token: data.token, expectedRecord: data.record }) === true;
         }
         if (removed) { reclaimed++; total--; }
@@ -2891,12 +2895,12 @@ export function resolveSessionBindingV2({repositoryRoot,token,pid=process.pid}) 
     });
   });
 }
-function retireV2Record({repositoryRoot,record,token}) {
+function retireV2Record({repositoryRoot,record,token,indexDeadline}) {
   let generation;
   try {
     try { generation=acquireLease(path.join(repositoryRoot,`.jhw-runtime/v2/bootstraps/${record.bootstrapId}/lease`),{shared:true}); }
     catch (error) { if (error.code === 'DEPLOY_LOCK_CONTENDED') return false; throw error; }
-    const index = v2IndexLease(repositoryRoot,record.bootstrapId,record.kind,false);
+    const index = v2IndexLease(repositoryRoot,record.bootstrapId,record.kind,false,indexDeadline===undefined?{}:{deadline:indexDeadline});
     try {
       return withStore(repositoryRoot,false,(runtime,root) => {
       const data = v2Record(runtime,root,repositoryRoot,record.id,token);
@@ -2919,6 +2923,55 @@ function retireV2Record({repositoryRoot,record,token}) {
       });
     } finally { index.close(); }
   } finally { generation?.close(); }
+}
+const SESSION_RECLAIM_NORMAL_DEADLINE_NS = 250_000_000n;
+// Entry-side bounded reclaim of signal-killed v2 records, scoped to the namespace
+// being registered into. Runs before the index EX is taken (the index lease is not
+// re-entrant) while the generation SH lease is held: generation -> index -> record lease.
+// Every index lease uses a deadline, so contention skips reclaim rather than waits.
+function reclaimCompletedBindingsV2({repositoryRoot,bootstrapId,kind}) {
+  try {
+    const start=process.hrtime.bigint();
+    let pool;
+    const listDeadline=start+SESSION_RECLAIM_DEADLINE_NS;
+    const listIndex=v2IndexLease(repositoryRoot,kind==='session'?'b-'+'0'.repeat(64):bootstrapId,kind,true,{deadline:start});
+    try {
+      pool=withStore(repositoryRoot,false,runtime=>{
+        if(!runtime)return null;
+        let location;
+        try{location=v2Namespace(runtime,bootstrapId,kind,false);}
+        catch(error){if(error.code==='ENOENT')return null;throw error;}
+        try{
+          const snapshot=v2BindingEntries(location.namespace,kind,{enforceCapacity:false,deadline:listDeadline,scan:{count:0}});
+          return snapshot.complete?snapshot.entries:null;
+        }finally{closeV2Namespace(location);}
+      });
+    } finally { listIndex.close(); }
+    if(!pool||!pool.length)return;
+    let total=pool.length;
+    const drain=total>SESSION_RECLAIM_FLOOR;
+    const deadline=start+(drain?SESSION_RECLAIM_DEADLINE_NS:SESSION_RECLAIM_NORMAL_DEADLINE_NS);
+    const offset=randomBytes(4).readUInt32LE(0)%pool.length;
+    const candidates=[...pool.slice(offset),...pool.slice(0,offset)];
+    const bootId=sessionBootId();
+    const hintBootstrap=kind==='session'?null:bootstrapId;
+    let attempts=0;let reclaimed=0;
+    for(const candidate of candidates){
+      if(drain?total<=SESSION_RECLAIM_FLOOR||process.hrtime.bigint()>=deadline:reclaimed>=2||attempts>=4||process.hrtime.bigint()>=deadline)break;
+      attempts++;
+      try{
+        let removed=false;
+        if(candidate.state!=='public')
+          removed=reapV2PrivateCandidate({repositoryRoot,kind,bootstrapId:hintBootstrap,name:candidate.name,dryRun:false,indexDeadline:deadline})===true;
+        else{
+          const data=withStore(repositoryRoot,false,(runtime,root)=>v2Record(runtime,root,repositoryRoot,candidate.id,null,hintBootstrap));
+          if(!sessionOwnerMayLive(data.record.owner,bootId))
+            removed=retireV2Record({repositoryRoot,record:data.record,token:data.token,indexDeadline:deadline})===true;
+        }
+        if(removed){reclaimed++;total--;}
+      }catch{/* Preserve an uncertain candidate and continue. */}
+    }
+  } catch { /* Best effort only; the SESSION_LIMIT check at registration still decides. */ }
 }
 function createV2Record({repositoryRoot,selectedPair,kind,parentBinding,generationLease,parentLease,pairEvidence}) {
   return withStore(repositoryRoot,false,(runtime,root) => {
@@ -2991,6 +3044,7 @@ export function bindEntryPair({repositoryRoot,token,kind='invocation',selectedPa
         withStore(repositoryRoot,false,(runtime,root)=>revalidateV2ParentForPublication(runtime,root,repositoryRoot,token,process.pid,selectedPair,parentLease));
       }
       const pairEvidence=prepareEntryPairEvidence({repositoryRoot,selectedPair,generationLease});
+      try{reclaimCompletedBindingsV2({repositoryRoot,bootstrapId:selectedPair.bootstrapId,kind});}catch{}
       let indexDeadline=null;
       for(;;){
         withStore(repositoryRoot,false,(runtime,root)=>
@@ -3185,11 +3239,12 @@ export function verifyPairPublicationConsumer({prepared,observation}) {
   if(!expected)return false;
   try{requireSessionDescendant(observation.pid,expected.row);ownerMatches(expected.row);return true;}catch{return false;}
 }
-function reapV2PrivateCandidate({repositoryRoot,kind,bootstrapId,name,dryRun}) {
+function reapV2PrivateCandidate({repositoryRoot,kind,bootstrapId,name,dryRun,indexDeadline}) {
+  const leaseOptions=indexDeadline===undefined?{}:{deadline:indexDeadline};
   const match=V2_PRIVATE_BINDING.exec(name);const id=match?.[1]??match?.[2];
   if(!id||(kind==='session'?!SESSION_ID.test(id):!INVOCATION_ID.test(id)))return false;
   let snapshot;let snapshotIndex;
-  try{snapshotIndex=v2IndexLease(repositoryRoot,bootstrapId??'b-'+'0'.repeat(64),kind,true);
+  try{snapshotIndex=v2IndexLease(repositoryRoot,bootstrapId??'b-'+'0'.repeat(64),kind,true,leaseOptions);
     snapshot=withStore(repositoryRoot,false,(runtime,root)=>{
     const location=v2Namespace(runtime,bootstrapId,kind);
     try{return v2PrivateEvidence(location.namespace,root.stat,repositoryRoot,kind,bootstrapId,{name,id});}
@@ -3199,7 +3254,7 @@ function reapV2PrivateCandidate({repositoryRoot,kind,bootstrapId,name,dryRun}) {
   let generation;let index;let exclusive;
   try{
     generation=acquireLease(path.join(repositoryRoot,`.jhw-runtime/v2/bootstraps/${snapshot.record.bootstrapId}/lease`),{shared:true});
-    index=v2IndexLease(repositoryRoot,snapshot.record.bootstrapId,kind,false);
+    index=v2IndexLease(repositoryRoot,snapshot.record.bootstrapId,kind,false,leaseOptions);
     return withStore(repositoryRoot,false,(runtime,root)=>{
       const location=v2Namespace(runtime,snapshot.record.bootstrapId,kind);let directory;
       try{directory=location.namespace.child(name,false,true);if(canonical(names(directory))!==canonical(['lease','manifest.json']))sessionFail();const manifest=readBytes(directory,'manifest.json',SESSION_MANIFEST_LIMIT);
