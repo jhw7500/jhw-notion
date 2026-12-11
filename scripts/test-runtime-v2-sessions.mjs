@@ -646,6 +646,17 @@ test('v2 registration reclaims at most two dead records and preserves held and m
   assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
 });
 
+test('v2 registration reclaim examines and keeps every held and malformed record', async t => {
+  // Three candidates and no reclaim stay inside the four-attempt budget, so every run reaches each
+  // held record's lease check regardless of the random start.
+  const x=await deadInvocationFixture(t,{dead:0,held:2,malformed:1});
+  const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
+  t.after(()=>binding.close());
+  assert.equal(x.remaining(x.heldIds).length,2);
+  assert.equal(x.remaining(x.malformedIds).length,1);
+  assert.equal(fs.existsSync(path.join(x.group,binding.id)),true);
+});
+
 test('v2 registration drain above the floor still registers and shrinks the dead set', async t => {
   const x=await deadInvocationFixture(t,{dead:961});
   const binding=store.bindEntryPair({repositoryRoot:x.f.root,token:x.root.token,selectedPair:x.pair,admissionLease:x.admissionLease});
