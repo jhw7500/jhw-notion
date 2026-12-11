@@ -11,7 +11,7 @@ import {observeCompatiblePairDeployment, observeLivePruneInventory, observePrune
 import {ensureBootstrapGeneration, readActivation, inspectSessionBindingsV2} from './runtime-store.mjs';
 import {readRuntimeJournalV2} from './runtime-prune.mjs';
 import {acquireLease} from './runtime-safety.mjs';
-import {createRuntimeFixture} from './test-support/runtime-v2.mjs';
+import {assertNoBindingRecords, createRuntimeFixture} from './test-support/runtime-v2.mjs';
 
 const source = path.dirname(fileURLToPath(import.meta.url));
 const clientProgram = path.join(source, 'test-support/runtime-v2-client.mjs');
@@ -890,7 +890,7 @@ test('v2 prune dry run classifies candidates during five real bound sessions', a
   } finally {
     await stopClients(clients);
   }
-  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: fixture.root}), []);
+  assertNoBindingRecords(fixture.root);
 });
 
 
@@ -1136,7 +1136,7 @@ async function generationPruneExperiment(t, continuous) {
     await stopClients(clients);
   }
   assert.ok(diagnostic, 'generation prune evidence was not completed');
-  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: fixture.root}), []);
+  assertNoBindingRecords(fixture.root);
 }
 
 test('v2 prune removes only an aged third generation between five-root calls', async t => {
@@ -1257,7 +1257,7 @@ test('v2 prune first inventory attributes uncertainty across idle and continuous
     await stopClients(clients);
   }
   assert.ok(diagnostic,'prune first inventory evidence was not completed');
-  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot:fixture.root}),[]);
+  assertNoBindingRecords(fixture.root);
 });
 
 test('v2 prune compares two baseline and prepared scans with five live roots', async t => {
@@ -1381,7 +1381,7 @@ test('v2 prune compares two baseline and prepared scans with five live roots', a
     t.diagnostic(JSON.stringify(diagnostic));
   }finally{await stopClients(clients);}
   assert.ok(diagnostic,'prune scan comparison evidence was not completed');
-  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot:fixture.root}),[]);
+  assertNoBindingRecords(fixture.root);
 });
 
 test('v2 observation records three inventory stages without publishing a candidate', async t => {
@@ -1533,7 +1533,7 @@ test('v2 observation records three inventory stages without publishing a candida
     await stopClients(clients);
   }
   assert.ok(observation, 'observation evidence was not completed');
-  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: fixture.root}), []);
+  assertNoBindingRecords(fixture.root);
 });
 
 test('v2 real dependencies keep bound sessions and claim-free hook conformance through transitions', async t => {
@@ -2095,7 +2095,7 @@ test('v2 real dependencies keep bound sessions and claim-free hook conformance t
   if (!failure) {
     activeStage = 'final';
     try {
-      assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: fixture.root}), []);
+      assertNoBindingRecords(fixture.root);
       if (safeRefusal) {
         assert.deepEqual(transitionResult.stop, {
           kind: safeRefusal === 'prune' ? 'indeterminate' : 'refused',

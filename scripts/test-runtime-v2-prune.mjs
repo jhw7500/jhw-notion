@@ -595,6 +595,26 @@ test('prune retained evidence tolerates an inactive published root', async t => 
   assert.equal(fs.existsSync(path.join(value.runtime,'.prune.v1')),false);
 });
 
+// Break caught: a dead unbound invocation refused retained prune revalidation as unbound_invocation (#280).
+// Preservation: an unbound invocation whose lease is held is still refused with that reason.
+test('retained prune revalidation ignores a dead unbound invocation and refuses a live one', async t => {
+  const value=await retainedGenerationFixture(t);const {fixture,store,pairB,retainedEvidence}=value;
+  const admission=acquireLease(path.join(fixture.root,'.jhw-runtime/admission.lock'),{shared:true});
+  t.after(()=>admission.close());
+  const dead=store.bindEntryPair({repositoryRoot:fixture.root,kind:'invocation',selectedPair:pairB,admissionLease:admission});
+  dead.lease.close();dead.generationLease.close();
+  const manifest=path.join(value.runtime,'v2/invocations',pairB.bootstrapId,dead.id,'manifest.json');
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).parentBinding,null);
+  assert.equal(store.revalidateRetainedPruneEvidence({repositoryRoot:fixture.root,retainedEvidence}).length,2);
+  const live=store.bindEntryPair({repositoryRoot:fixture.root,kind:'invocation',selectedPair:pairB,admissionLease:admission});
+  try{assert.throws(()=>store.revalidateRetainedPruneEvidence({repositoryRoot:fixture.root,retainedEvidence}),
+    {code:'DEPLOY_CONSUMERS_ACTIVE',reason:'unbound_invocation'});}finally{live.close();}
+  const result=applyRetainedFixture(value);
+  assert.equal(result.removed.bootstrapGenerations,1);
+  assert.equal(fs.existsSync(value.generation),false);
+  assert.equal(fs.existsSync(manifest),true);
+});
+
 test('public prune rejects a live v1 session and preserves a released v1 record', async t => {
   const value=await unreferencedGenerationFixture(t);
   const {root:repositoryRoot,home,environment}=value.fixture;
@@ -992,11 +1012,11 @@ test('public prune apply removes an unchanged C generation in an isolated fixtur
   assert.equal(fs.existsSync(path.join(value.runtime,'.prune.v1')),false);
 });
 
-async function staleGenerationFixture(t,{privateState=null}={}) {
+async function staleGenerationFixture(t,{privateState=null,kind='session'}={}) {
   const fixture=await createRuntimeFixture(t);const first=await fixture.prepare();fixture.write('scripts/runtime-entry.mjs','export const nextGeneration=true;\n');const second=await fixture.prepare(),store=await import('./runtime-store.mjs'),deploy=acquireLease(path.join(fixture.root,'.jhw-runtime/deploy.lock'));let oldPair,currentPair;
   try{oldPair=store.ensureBootstrapGeneration({repositoryRoot:fixture.root,releaseId:first.releaseId,deployLease:deploy});currentPair=store.ensureBootstrapGeneration({repositoryRoot:fixture.root,releaseId:second.releaseId,deployLease:deploy});}finally{deploy.close();}
-  fixture.seedPair(oldPair);const admission=acquireLease(path.join(fixture.root,'.jhw-runtime/admission.lock'),{shared:true,create:true}),binding=store.bindEntryPair({repositoryRoot:fixture.root,kind:'session',selectedPair:oldPair,admissionLease:admission});fixture.seedPair(currentPair);binding.lease.close();binding.generationLease.close();admission.close();
-  const sessions=path.join(fixture.root,'.jhw-runtime/v2/sessions');let recordName=binding.id;if(privateState){recordName=privateState==='creating'?`.creating.${binding.id}`:`.retired.${binding.id}.${'a'.repeat(32)}`;fs.renameSync(path.join(sessions,binding.id),path.join(sessions,recordName));}
+  fixture.seedPair(oldPair);const admission=acquireLease(path.join(fixture.root,'.jhw-runtime/admission.lock'),{shared:true,create:true}),binding=store.bindEntryPair({repositoryRoot:fixture.root,kind,selectedPair:oldPair,admissionLease:admission});fixture.seedPair(currentPair);binding.lease.close();binding.generationLease.close();admission.close();
+  const sessions=kind==='session'?path.join(fixture.root,'.jhw-runtime/v2/sessions'):path.join(fixture.root,'.jhw-runtime/v2/invocations',oldPair.bootstrapId);let recordName=binding.id;if(privateState){recordName=privateState==='creating'?`.creating.${binding.id}`:`.retired.${binding.id}.${'a'.repeat(32)}`;fs.renameSync(path.join(sessions,binding.id),path.join(sessions,recordName));}
   const generation=path.join(fixture.root,'.jhw-runtime/v2/bootstraps',oldPair.bootstrapId),old=new Date(Date.now()-40*DAY);fs.utimesSync(generation,old,old);return {fixture,store,oldPair,currentPair,binding,generation,sessions,recordName};
 }
 
@@ -1005,6 +1025,17 @@ for(const privateState of ['creating','retired'])test(`private ${privateState} r
   const deploy=acquireLease(path.join(value.fixture.root,'.jhw-runtime/deploy.lock')),publication=acquireLease(path.join(value.fixture.root,'.jhw-runtime/publication.lock'),{create:true});let first;try{first=applyRuntimePrune({repositoryRoot:value.fixture.root,deployLease:deploy,publicationLease:publication});}finally{publication.close();deploy.close();}
   assert.equal(first.removed.bootstrapGenerations,0);assert.equal(fs.existsSync(value.generation),true);assert.equal(fs.existsSync(path.join(value.sessions,value.recordName)),false);
   const nextDeploy=acquireLease(path.join(value.fixture.root,'.jhw-runtime/deploy.lock')),nextPublication=acquireLease(path.join(value.fixture.root,'.jhw-runtime/publication.lock'));let second;try{second=applyRuntimePrune({repositoryRoot:value.fixture.root,deployLease:nextDeploy,publicationLease:nextPublication});}finally{nextPublication.close();nextDeploy.close();}assert.equal(second.removed.bootstrapGenerations,1);
+});
+
+// Preservation: generation reclaim still sees a dead unbound invocation of the old generation and retires it before the copy.
+test('a dead unbound invocation of an old generation is retired before that generation is reclaimed',async t=>{
+  const value=await staleGenerationFixture(t,{kind:'invocation'});const record=path.join(value.sessions,value.recordName);
+  assert.equal(value.binding.record.parentBinding,null);assert.equal(fs.existsSync(record),true);
+  assert.equal(planRuntimePrune({repositoryRoot:value.fixture.root}).candidates.bootstrapGenerations.includes(value.oldPair.bootstrapId),true);
+  const deploy=acquireLease(path.join(value.fixture.root,'.jhw-runtime/deploy.lock')),publication=acquireLease(path.join(value.fixture.root,'.jhw-runtime/publication.lock'),{create:true});let first;try{first=applyRuntimePrune({repositoryRoot:value.fixture.root,deployLease:deploy,publicationLease:publication});}finally{publication.close();deploy.close();}
+  assert.equal(first.removed.bootstrapGenerations,0);assert.equal(fs.existsSync(value.generation),true);assert.equal(fs.existsSync(record),false);
+  const nextDeploy=acquireLease(path.join(value.fixture.root,'.jhw-runtime/deploy.lock')),nextPublication=acquireLease(path.join(value.fixture.root,'.jhw-runtime/publication.lock'));let second;try{second=applyRuntimePrune({repositoryRoot:value.fixture.root,deployLease:nextDeploy,publicationLease:nextPublication});}finally{nextPublication.close();nextDeploy.close();}
+  assert.equal(second.removed.bootstrapGenerations,1);assert.equal(fs.existsSync(value.generation),false);
 });
 
 async function crossProcessReaperScenario(t,privateState=null) {

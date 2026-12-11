@@ -8,10 +8,11 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DeploymentError, acquireLease } from './runtime-safety.mjs';
-import { prepareRelease, publishActivation, readActivation, releaseCompatibility,ensureBootstrapGeneration,inspectSessionBindingsV2,prepareRuntimeEvidence,preparePairPublicationEvidence,revalidatePairPublicationEvidence } from './runtime-store.mjs';
+import { prepareRelease, publishActivation, readActivation, releaseCompatibility,ensureBootstrapGeneration,inspectSessionBindingsV2,prepareRuntimeEvidence,preparePairPublicationEvidence,revalidatePairPublicationEvidence,bindEntryPair } from './runtime-store.mjs';
 import {installRouterV2} from './runtime-entry.mjs';
 import { runDeployment, wiringPhase, reconcilePairJournal } from './runtime-deploy.mjs';
 import {recordDeploymentRetention} from './runtime-prune.mjs';
+import {assertNoBindingRecords} from './test-support/runtime-v2.mjs';
 
 const source = path.dirname(fileURLToPath(import.meta.url));
 const helpers = ['runtime-entry.mjs','runtime-safety.mjs','runtime-store.mjs','runtime-deploy.mjs','install-wiring.sh','install-config.mjs','jhw-runtime-entry','jhw-runtime-control','jhw-runtime-hook','jhw-control-hook'];
@@ -590,6 +591,37 @@ test('an unbound managed invocation blocks a compatible update even without a cl
   write(f.root,'mcp-server/src/index.ts','export const generation=2;');const candidate=await f.prepare();
   await assert.rejects(compatible(f,candidate.releaseId),{code:'DEPLOY_CONSUMERS_ACTIVE'});
   assert.equal(readActivation({repositoryRoot:f.root}).releaseId,f.first.releaseId);
+});
+// Leaves a v2 unbound invocation record whose owner was SIGKILLed, as a signal-ended MCP server does.
+function deadUnboundInvocation(f,pair) {
+  const source=`import fs from 'node:fs';import {acquireLease} from ${JSON.stringify(new URL('./runtime-safety.mjs',import.meta.url).href)};import {bindEntryPair} from ${JSON.stringify(new URL('./runtime-store.mjs',import.meta.url).href)};const [repositoryRoot,pairText]=process.argv.slice(1);const admission=acquireLease(repositoryRoot+'/.jhw-runtime/admission.lock',{shared:true});const binding=bindEntryPair({repositoryRoot,kind:'invocation',selectedPair:JSON.parse(pairText),admissionLease:admission});fs.writeSync(1,binding.id+'\\n');process.kill(process.pid,'SIGKILL');`;
+  const r=spawnSync(process.execPath,['--input-type=module','-e',source,f.root,JSON.stringify(pair)],{encoding:'utf8',timeout:10000});
+  assert.equal(r.signal,'SIGKILL',r.stderr);const id=r.stdout.trim();assert.match(id,/^i-[a-f0-9]{32}$/);
+  const manifest=path.join(f.root,'.jhw-runtime/v2/invocations',pair.bootstrapId,id,'manifest.json');
+  assert.equal(JSON.parse(fs.readFileSync(manifest,'utf8')).parentBinding,null);return manifest;
+}
+// Break caught: a dead unbound invocation record (lease no longer held) refused compatible activation as unbound_invocation (#280).
+test('a dead unbound v2 invocation record does not block a compatible update',async t=>{
+  const f=await v2Fixture(t);assertNoBindingRecords(f.root);const manifest=deadUnboundInvocation(f,f.pairA);
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-dead-unbound";');const candidate=await f.prepare();
+  assert.equal((await compatible(f,candidate.releaseId)).code,'DEPLOY_COMPATIBLE_ACTIVATED');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,candidate.releaseId);
+  assert.equal(fs.existsSync(manifest),true,'the dead record must still be present while the gate passes');
+  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot:f.root}).filter(row=>row.kind==='invocation'),[]);
+  // The cleanup helper shared with the v2 integration suite still sees the record the exported view omits.
+  const id=path.basename(path.dirname(manifest));
+  assert.throws(()=>assertNoBindingRecords(f.root),error=>error.code==='ERR_ASSERTION'&&error.message.includes(id));
+});
+// Preservation: an unbound invocation whose lease is held is still refused with its exact reason.
+test('a live unbound v2 invocation still blocks a compatible update as unbound_invocation',async t=>{
+  const f=await v2Fixture(t);const admission=acquireLease(path.join(f.root,'.jhw-runtime/admission.lock'),{shared:true});
+  let binding;try{binding=bindEntryPair({repositoryRoot:f.root,kind:'invocation',selectedPair:f.pairA,admissionLease:admission});}finally{admission.close();}
+  t.after(()=>binding.close());
+  const row=inspectSessionBindingsV2({repositoryRoot:f.root}).find(item=>item.id===binding.id);
+  assert.equal(row?.live,true);assert.equal(row.parentBinding,null);
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-live-unbound";');const candidate=await f.prepare();
+  await assert.rejects(compatible(f,candidate.releaseId),{code:'DEPLOY_CONSUMERS_ACTIVE',reason:'unbound_invocation'});
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,f.pairA.releaseId);
 });
 for(const [label,contract] of [
   ['removed tool',{tools:[]}],

@@ -747,9 +747,10 @@ export function snapshotBootstrapReferences({repositoryRoot}) {
       const manifest=activationIn(runtime,repositoryRoot,current.activationId,false,2);
       if(manifest.priorCurrent?.version===2)retained.add(manifest.priorCurrent.bootstrapId);
     }
-    // inspectSessionBindingsV2 is authoritative: it either validates every
-    // public/private entry in every namespace or throws.
-    const records=[...inspectSessionBindingsV2({repositoryRoot}),...gcPrivateBindingRecords(runtime,root,repositoryRoot)];
+    // inspectSessionBindingsV2WithLimit is authoritative: it either validates every
+    // public/private entry in every namespace or throws. Unlike the exported view it
+    // keeps invocations without a held lease, which generation reclaim retires.
+    const records=[...inspectSessionBindingsV2WithLimit({repositoryRoot}),...gcPrivateBindingRecords(runtime,root,repositoryRoot)];
     for(const record of records)if(record.live)retained.add(record.bootstrapId);
     let v2;let bootstraps;
     try{v2=runtime.child('v2',false,true);bootstraps=v2.child('bootstraps',false,true);}
@@ -3024,7 +3025,9 @@ function inspectSessionBindingsV2WithLimit({repositoryRoot,limit=Number.MAX_SAFE
     }finally{v2.close();}
   }));
 }
-export function inspectSessionBindingsV2({repositoryRoot}){return inspectSessionBindingsV2WithLimit({repositoryRoot});}
+// Every entry is validated first. An invocation whose lease no process holds (neither its owner nor a descendant
+// that inherited the lease descriptor every v2 entry passes on) is not a consumer, so it is omitted here.
+export function inspectSessionBindingsV2({repositoryRoot}){return inspectSessionBindingsV2WithLimit({repositoryRoot}).filter(row=>row.kind!=='invocation'||row.live);}
 
 /** Prepare an opaque, fully validated root set whose publication-time checks
  * use only pointer, process, lease, and filesystem metadata. */
@@ -3128,10 +3131,11 @@ function revalidatePairPublicationIn({repositoryRoot,runtime,root,state,observer
       }
       const expected=state.records.get(entry.id);
       if(!expected){
-        if(!prune||!state.allowStale)sessionFail();
+        // Outside prune, an unexpected root without a held lease has no consumer and is skipped.
+        if(prune&&!state.allowStale)sessionFail();
         const data=v2Record(runtime,root,repositoryRoot,entry.id);
         if(leaseIsHeld(data.leaseFile))sessionFail();
-        stale.push({...data.record,token:data.token,live:false});
+        if(prune)stale.push({...data.record,token:data.token,live:false});
         continue;
       }
       let directory;
