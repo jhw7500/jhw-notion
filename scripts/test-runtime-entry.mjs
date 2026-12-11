@@ -345,6 +345,35 @@ test('the hook runner passes a core GUARD_DEADLINE_EXCEEDED deny line through ve
   assert.equal(result.stdout,line);
 });
 
+// Break caught: Claude observe mode repeats "Observe mode does not complete permits" after every tool call.
+test('the hook runner hides a claude PostToolUse whose status line is NO_STATE_CHANGE', async t => {
+  const inert=JSON.stringify({systemMessage:'NO_STATE_CHANGE\nObserve mode does not complete permits'})+'\n';
+  const f=await fixture(t,undefined,`process.stdout.write(${JSON.stringify(inert)});`);
+  const claude=run(f,'jhw-runtime-hook',['--adapter','claude','--event','PostToolUse'],'{}');
+  assert.equal(claude.status,0,claude.stderr);
+  assert.equal(claude.stdout,'{}\n');
+  // Preservation: Codex acceptance of an empty PostToolUse output is unverified, so its line passes unchanged.
+  const codex=run(f,'jhw-runtime-hook',['--adapter','codex','--event','PostToolUse'],'{}');
+  assert.equal(codex.status,0,codex.stderr);
+  assert.equal(codex.stdout,inert);
+});
+
+// Preservation: completion, failure, and deny notices still reach the screen, and a core cannot skip
+// the runner's PostToolUse shape check by printing an empty object itself.
+test('the hook runner keeps claude PostToolUse notices and still rejects an empty core object', async t => {
+  for (const systemMessage of ['Guarded tool completed','Guarded tool failed\nGUARD_JOURNAL_UNAVAILABLE','GUARD_PERMIT_MISMATCH','NO_STATE_CHANGED\nnot a status line']) {
+    const line=JSON.stringify({systemMessage})+'\n';
+    const f=await fixture(t,undefined,`process.stdout.write(${JSON.stringify(line)});`);
+    const result=run(f,'jhw-runtime-hook',['--adapter','claude','--event','PostToolUse'],'{}');
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(result.stdout,line);
+  }
+  const f=await fixture(t,undefined,"process.stdout.write('{}\\n');");
+  const result=run(f,'jhw-runtime-hook',['--adapter','claude','--event','PostToolUse'],'{}');
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout),hookFailure('PostToolUse','GUARD_UNAVAILABLE'));
+});
+
 // Break caught: a control core that dies while loading or running leaving no single-line error for jhw-control-host.
 test('a control bundle that throws exits 1 with exactly one JSON error line', async t => {
   const external=await fixture(t,undefined,undefined,{},{

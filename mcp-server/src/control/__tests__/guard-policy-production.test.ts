@@ -167,7 +167,8 @@ process.stdout.write("{}\n");
     const f = await fixture();
     expect(await invoke(f, adapter, "UserPromptSubmit")).not.toHaveProperty("systemMessage", "GUARD_UNAVAILABLE");
     expect(await invoke(f, adapter, "PreToolUse")).toEqual({ hookSpecificOutput: { hookEventName: "PreToolUse" } });
-    expect(await invoke(f, adapter, "PostToolUse")).not.toHaveProperty("systemMessage", "GUARD_UNAVAILABLE");
+    expect(await invoke(f, adapter, "PostToolUse"))
+      .toEqual({ systemMessage: "NO_STATE_CHANGE\nObserve mode does not complete permits" });
     expect(await invoke(f, adapter, "SessionEnd")).toEqual({});
     const config = loadControlConfig(resolveGuardEnvironment(f.environment).environment);
     await expect(new GuardRequestStore(config).inspect()).resolves.toEqual({ status: "ready", requests: [] });
