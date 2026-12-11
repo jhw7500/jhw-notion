@@ -379,6 +379,30 @@ test('prepared consumer checks reuse full evidence while root proof stays indepe
     'fresh root evidence exposes membership loss even though the prepared process proof remains opaque');
 });
 
+// Break caught: an unexpected root whose lease is no longer held failed non-prune publication (#280).
+// Preservation: an unexpected root whose lease is held still fails it.
+test('non-prune publication skips an unexpected root without a held lease and rejects a live one', async t => {
+  const f=await createRuntimeFixture(t);
+  const release=await f.prepare();
+  const deployLease=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));
+  t.after(()=>deployLease.close());
+  const pair=store.ensureBootstrapGeneration({repositoryRoot:f.root,releaseId:release.releaseId,deployLease});
+  const current=f.seedPair(pair);
+  const admission=acquireLease(path.join(f.root,'.jhw-runtime/admission.lock'),{shared:true,create:true});
+  t.after(()=>admission.close());
+  const evidence=store.prepareRuntimeEvidence({repositoryRoot:f.root,pairs:[pair]});
+  t.after(()=>evidence.close());
+  const prepared=store.preparePairPublicationEvidence({repositoryRoot:f.root,evidence,current,roots:[]});
+  const dead=store.bindEntryPair({repositoryRoot:f.root,selectedPair:pair,kind:'session',admissionLease:admission});
+  dead.lease.close();dead.generationLease.close();
+  assert.equal(fs.existsSync(path.join(f.root,'.jhw-runtime/v2/sessions',dead.id,'manifest.json')),true);
+  assert.equal(store.inspectSessionBindingsV2({repositoryRoot:f.root}).find(row=>row.id===dead.id)?.live,false);
+  assert.deepEqual(store.revalidatePairPublicationEvidence({repositoryRoot:f.root,prepared}),[]);
+  const live=store.bindEntryPair({repositoryRoot:f.root,selectedPair:pair,kind:'session',admissionLease:admission});
+  t.after(()=>live.close());
+  assert.throws(()=>store.revalidatePairPublicationEvidence({repositoryRoot:f.root,prepared}),{code:'DEPLOY_SESSION_INVALID'});
+});
+
 test('module-only pair observation requires both real MCP probes before post-probe census', async t => {
   const f=await createRuntimeFixture(t);
   const release=await f.prepare();

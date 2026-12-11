@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,7 +6,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 
-import {prepareRelease, releaseCompatibility} from '../runtime-store.mjs';
+import {inspectSessionBindingsV2, prepareRelease, releaseCompatibility} from '../runtime-store.mjs';
 
 const scriptsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = process.env.JHW_RUNTIME_TEST_SOURCE_ROOT ?? path.dirname(scriptsRoot);
@@ -299,4 +300,17 @@ process.stdout.write(JSON.stringify({fdEvidence,namedEvidence,releaseRoot:global
 
   return {root,home,procRoot,environment:Object.freeze({...privateEnvironment}),entry:path.join(root,'.jhw-runtime/bootstrap/jhw-runtime-entry'),write,prepare,run,spawnManaged,spawnRouter,seedPair,baselineRevision,
     compatibility(releaseId){return releaseCompatibility({repositoryRoot:root,releaseId});}};
+}
+
+// The exported view omits invocations whose lease is not held, so cleanup checks also list every public record.
+export function assertNoBindingRecords(root) {
+  assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: root}), []);
+  const v2 = path.join(root, '.jhw-runtime/v2');
+  const names = directory => {
+    try { return fs.readdirSync(directory); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  };
+  const records = [...names(path.join(v2, 'sessions')),
+    ...names(path.join(v2, 'invocations')).flatMap(group => names(path.join(v2, 'invocations', group)))]
+    .filter(name => /^[si]-[a-f0-9]{32}$/.test(name));
+  assert.deepEqual(records, []);
 }
