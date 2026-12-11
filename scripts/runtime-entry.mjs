@@ -635,6 +635,8 @@ const validate=bytes=>{
   else if(event==='PostToolUse') valid=exact(value,['systemMessage']) && typeof value.systemMessage==='string' && value.systemMessage.length>0;
   else if(event==='SessionEnd') valid=exact(value,[]);
   if(!valid) return;
+  // Claude shows every PostToolUse systemMessage; an inert NO_STATE_CHANGE result needs no notice.
+  if(event==='PostToolUse' && args[1]==='claude' && value.systemMessage.split('\n',1)[0]==='NO_STATE_CHANGE') value={};
   const output=Buffer.from(JSON.stringify(value)+'\n'); return output.length<=12*1024 ? output : undefined;
 };
 let child; let timer; let killTimer; let settled=false; let timedOut=false; let overflow=false; let length=0; const chunks=[];

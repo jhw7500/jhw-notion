@@ -323,9 +323,12 @@ function renderPreTool(result: GuardDecision): unknown {
 
 function renderPostTool(result: GuardSideEventResult): unknown {
   const warning = "journal_warning" in result ? result.journal_warning : undefined;
+  // The NO_STATE_CHANGE status line lets the runtime hook runner hide inert results without matching summary text.
   const message = result.status === "DENY"
     ? result.code
-    : [result.summary, ...(warning ? [warning] : [])].join("\n");
+    : result.status === "NO_STATE_CHANGE"
+      ? `NO_STATE_CHANGE\n${result.summary}`
+      : [result.summary, ...(warning ? [warning] : [])].join("\n");
   return { systemMessage: message };
 }
 

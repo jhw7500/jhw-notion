@@ -353,6 +353,39 @@ describe("native hook response renderers", () => {
     expect(Buffer.byteLength(post, "utf8")).toBeLessThanOrEqual(12 * 1024);
   });
 
+  it.each(adapters)("marks inert %s post-tool results with a NO_STATE_CHANGE status line", async (_adapter, key) => {
+    // Break caught: an inert observe-mode PostToolUse renders like a real completion, so the runtime runner
+    // cannot hide the repeated observe notice without also hiding completion, failure, or deny notices.
+    const codec = (await loadCodecs())[key];
+    expect(codec.renderPostTool({
+      status: "NO_STATE_CHANGE",
+      event: "post_tool_use",
+      summary: "Observe mode does not complete permits",
+    })).toEqual({ systemMessage: "NO_STATE_CHANGE\nObserve mode does not complete permits" });
+    // Preservation: completion, failure, deny, and journal warnings keep their existing text.
+    const binding = {
+      event: "post_tool_use",
+      request_id: REQUEST_ID,
+      task_id: "tsk-018f21e0-7b2c-7a00-8000-000000000001",
+      claim_id: "clm-018f21e0-7b2c-7a00-8000-000000000002",
+    } as const;
+    expect(codec.renderPostTool({
+      ...binding,
+      status: "COMPLETED",
+      summary: "Guarded tool completed",
+      journal_warning: "GUARD_JOURNAL_UNAVAILABLE",
+    })).toEqual({ systemMessage: "Guarded tool completed\nGUARD_JOURNAL_UNAVAILABLE" });
+    expect(codec.renderPostTool({ ...binding, status: "FAILED", summary: "Guarded tool failed" }))
+      .toEqual({ systemMessage: "Guarded tool failed" });
+    expect(codec.renderPostTool({
+      status: "DENY",
+      event: "post_tool_use",
+      code: "GUARD_PERMIT_MISMATCH",
+      summary: "Guard permit binding does not match",
+      journal_warning: "GUARD_JOURNAL_UNAVAILABLE",
+    })).toEqual({ systemMessage: "GUARD_PERMIT_MISMATCH" });
+  });
+
   it.each(adapters)("never reflects raw %s prompt or tool input bytes", async (adapter, key) => {
     // Break caught: failure/decision rendering serializes the native request and leaks prompt or tool arguments.
     const codec = (await loadCodecs())[key];
