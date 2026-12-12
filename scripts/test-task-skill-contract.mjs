@@ -792,11 +792,41 @@ function assertCoordinateLessResumeContract(label, markdown) {
     label + ": argument-free resume must enter existing handoff discovery");
   assert.match(discovery, /\.ai\/handoff\.md[^\n]*Task handoff 사본/);
   assert.match(discovery, /HANDOFF\*\.md[^\n]*세션 체크포인트/);
-  assert.match(discovery, /Task handoff 사본을 기본 추천/);
+  assert.match(discovery, /세 번째 후보 종류[^\n]*열린 이슈/,
+    label + ": open issues of the same repository must be a third candidate kind");
+  assert.match(discovery,
+    /`gh issue list --repo <owner>\/<repo> --state open --limit 21 --json number,title,url`[^\n]*한 번만/,
+    label + ": open issues must come from one pinned gh issue list call fetching 21");
+  assert.match(discovery, /<owner>\/<repo>[^\n]*origin[^\n]*고정/,
+    label + ": the gh repository must be pinned to the current repository origin");
+  assert.match(discovery, /검색을 넓히지 않는다[^\n]*유일한 예외[^\n]*같은 저장소[^\n]*열린 이슈/,
+    label + ": the open-issue list must be the only search-scope exception");
+  assert.match(discovery, /선택 전에는[^\n]*이슈 본문[^\n]*조회하지 않/,
+    label + ": issue bodies must not be fetched before selection");
+  assert.match(discovery,
+    /이슈 제목은 제3자 텍스트[^\n]*80 code point[^\n]*C0\/C1·ESC·bidi\/non-printable escape/,
+    label + ": issue titles must be length-capped and escaped like logical names");
+  assert.match(discovery, /열린 이슈[^\n]*최대 20개[^\n]*21개[^\n]*`20\+`/,
+    label + ": more than 20 open issues must show the 20+ marker instead of a count");
+  assert.match(discovery, /`gh` 호출이 실패하면[^\n]*경고[^\n]*로컬 파일 후보만/,
+    label + ": a gh failure must fall back to the local file candidates");
+  assert.doesNotMatch(discovery, /Task handoff 사본을 기본 추천|기본 추천으로 표시/,
+    label + ": no candidate kind may be recommended by default");
+  assert.match(discovery, /어떤 후보도 기본 추천하지 않/);
   assert.match(discovery, /추천[^\n]*자동 선택[^\n]*Claim/);
   assert.match(discovery, /후보가 1개여도[^\n]*사용자[^\n]*확인/);
   assert.match(discovery, /선택 전에는[^\n]*읽[^\n]*task start/);
-  assert.match(discovery, /0개면[^\n]*Issue URL[^\n]*Task ID[^\n]*멈/);
+  assert.match(discovery, /파일 후보와 열린 이슈가 모두 0개면[^\n]*Issue URL[^\n]*Task ID[^\n]*멈/,
+    label + ": the stop case requires both no file candidate and no open issue");
+  const issueSelection = discovery.match(/^\d+\. 선택한 후보가 \*\*열린 이슈\*\*이면[^\n]*$/m)?.[0];
+  assert.ok(issueSelection, label + ": selecting an open issue must have its own step");
+  assert.match(issueSelection, /파일을 읽지 않/);
+  assert.match(issueSelection, /recovery-discovery block을 한 번만 실행/);
+  assert.match(issueSelection, /`active`[^\n]*여섯 Claim 좌표[^\n]*멈/);
+  assert.match(issueSelection, /`inactive`[^\n]*기존 Task 재개/);
+  assert.match(issueSelection, /`TASK_NOT_FOUND`[^\n]*Task start authorization gate[^\n]*Formal start/);
+  assert.match(issueSelection, /54~58초/,
+    label + ": the measured recover cost explains why only the selected issue is checked");
 
   const resume = markdown.match(
     /## 기존 Task 재개\n([\s\S]*?)\n### checkout과 Issue로 기존 formal Task 발견/,

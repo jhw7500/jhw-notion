@@ -1559,6 +1559,37 @@ jhw_pr_expected_base() {
   printf '%s\n' "$base"
 }
 
+# rc 5: unmerged base commits changed shared workflow files, so a review round on this head would run stale pins.
+jhw_pr_base_workflow_drift_gate() {
+  local base_ref="${1}" local_head="${2}" listing tip ref merge_base changed path
+  jhw_pr_validate_context || return
+  [[ -n "$base_ref" && "$base_ref" != *$'\n'* && "$base_ref" != *$'\r'* ]] || { echo "invalid PR base" >&2; return 2; }
+  git check-ref-format --branch "$base_ref" >/dev/null 2>&1 || { echo "invalid PR base" >&2; return 2; }
+  [[ "$local_head" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid local head" >&2; return 2; }
+  listing="$(git ls-remote --refs origin "refs/heads/$base_ref")" || { echo "base tip lookup failed" >&2; return 1; }
+  [[ -n "$listing" && "$listing" != *$'\n'* && "$listing" != *$'\r'* ]] || { echo "base tip lookup failed" >&2; return 1; }
+  IFS=$'\t' read -r tip ref <<<"$listing"
+  [[ "$tip" =~ ^[0-9a-f]{40}$ && "$ref" == "refs/heads/$base_ref" ]] || { echo "base tip lookup failed" >&2; return 1; }
+  if ! git cat-file -e "$tip^{commit}" 2>/dev/null; then
+    git fetch --no-tags --quiet origin "refs/heads/$base_ref" || { echo "base tip fetch failed" >&2; return 1; }
+    git cat-file -e "$tip^{commit}" 2>/dev/null || { echo "base tip is unavailable after fetch" >&2; return 1; }
+  fi
+  merge_base="$(git merge-base "$local_head" "$tip")" || { echo "base merge-base lookup failed" >&2; return 1; }
+  [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || { echo "base merge-base lookup failed" >&2; return 1; }
+  [[ "$merge_base" != "$tip" ]] || return 0
+  changed="$(git diff --name-only "$merge_base" "$tip" -- .github/workflows .github/workflow-config.yml)" || {
+    echo "base workflow diff failed" >&2
+    return 1
+  }
+  [[ -n "$changed" ]] || return 0
+  {
+    printf 'base %s has unmerged commits that change shared workflow files:\n' "$base_ref"
+    while IFS= read -r path; do printf '  %s\n' "$path"; done <<<"$changed"
+    printf 'rebase onto origin/%s before requesting review\n' "$base_ref"
+  } >&2
+  return 5
+}
+
 jhw_pr_validate_remote_head_wait() {
   local attempts="${JHW_PR_REMOTE_HEAD_ATTEMPTS:-10}" interval="${JHW_PR_REMOTE_HEAD_INTERVAL:-3}"
   # The digit-count check runs first so arithmetic never sees a value that could overflow.
@@ -1894,7 +1925,7 @@ jhw_pr_apply_new_pr_policy() {
 
 jhw_pr_apply_new_pr_policy_with_snapshot() {
   local mode="${1}" local_head actual_local_head draft expected_base workflow_trigger_event created_pr_url
-  local body_snapshot="${2}"
+  local body_snapshot="${2}" drift_gate=false
   case "$mode" in request|skip|auto) ;; *) echo "invalid review mode" >&2; return 2 ;; esac
   case "$mode" in
     request|auto) workflow_trigger_event=pull_request ;;
@@ -1905,6 +1936,14 @@ jhw_pr_apply_new_pr_policy_with_snapshot() {
   expected_base="$(jhw_pr_expected_base)" || return
   jhw_pr_validate_remote_head_wait || return
   jhw_pr_require_write_permission || return
+  case "$mode" in
+    request) drift_gate=true ;;
+    auto) drift_gate="$(jhw_pr_global_auto_enabled "${JHW_PR_CONFIG_PATH:-}")" || return ;;
+  esac
+  if [[ "$drift_gate" == true ]]; then
+    local_head="$(git rev-parse HEAD)" || return 1
+    jhw_pr_base_workflow_drift_gate "$expected_base" "$local_head" || return
+  fi
   jhw_pr_prepare_review_plan "$mode" "$workflow_trigger_event" || return
   jhw_pr_ensure_review_labels || return
   local_head="$(git rev-parse HEAD)" || return 1
@@ -1930,6 +1969,7 @@ jhw_pr_apply_new_pr_policy_with_snapshot() {
 jhw_pr_apply_existing_pr_policy() {
   local mode="${1}" expected_local_head="${2}"
   local remote_head remote_base actual_local_head expected_base workflow_trigger_event draft label_refresh='' plan_transport auto_enabled
+  local drift_gate=false
   case "$mode" in request|skip|auto) ;; *) echo "invalid review mode" >&2; return 2 ;; esac
   [[ "${PR:-}" =~ ^[1-9][0-9]*$ ]] || { echo "invalid PR" >&2; return 2; }
   [[ "$expected_local_head" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid local head" >&2; return 2; }
@@ -1966,6 +2006,13 @@ jhw_pr_apply_existing_pr_policy() {
   export JHW_PR_WORKFLOW_TRIGGER_EVENT
   plan_transport="$workflow_trigger_event"
   [[ "$label_refresh" == refresh ]] && plan_transport=labeled
+  case "$mode" in
+    request) drift_gate=true ;;
+    auto) drift_gate="$(jhw_pr_global_auto_enabled "${JHW_PR_CONFIG_PATH:-}")" || return ;;
+  esac
+  if [[ "$drift_gate" == true ]]; then
+    jhw_pr_base_workflow_drift_gate "$expected_base" "$expected_local_head" || return
+  fi
   jhw_pr_prepare_review_plan "$mode" "$plan_transport" || return
   jhw_pr_ensure_review_labels || return
   jhw_pr_mark_round_started || return
@@ -2013,6 +2060,7 @@ jhw_pr_apply_existing_pr_policy() {
    - `REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"   # Owner/Repo (nameWithOwner)`
 2. **PR 생성 또는 감지**
    - `--base`는 새 PR과 기존 PR 모두에 적용한다. 기존 PR의 base가 다르면 review-triggering 라벨 변경이나 push 전에 `gh pr edit --base`로 맞추고 `baseRefName`을 재조회한다. 수정·재조회가 실패하면 리뷰를 요청하지 않는다.
+   - `request`와 `auto=true`에서는 두 policy helper가 기대 base를 확정한 뒤 review-triggering 라벨·base·push·ready mutation 전에 `jhw_pr_base_workflow_drift_gate <base> <local head>`를 실행한다. local head에 아직 없는 base 커밋이 `.github/workflows/**`나 `.github/workflow-config.yml`을 바꿨으면(낡은 base의 관리형 workflow는 핀 불일치로 실패한다) rc 5로 멈추고 바뀐 파일을 보고한다. 다음은 사용자가 정한다: base로 rebase한 뒤 다시 실행하거나 `--no-review`로 다시 실행한다. base tip 조회·fetch·git 실패는 rc 1로 멈춘다.
    - 새 PR: explicit title/body contract preflight → reviewer plan·현재 head workflow run-ID floor 캡처 → push → `gh pr create --draft --title "$JHW_PR_TITLE" --body-file "$body_snapshot"` → mode 라벨 reconcile/read-back → head/base/draft 검증 → ready 순서다. head 검증 전에는 GitHub의 push 반영 지연을 흡수하도록 PR `headRefOid`를 상한 있는 대기(3초 간격 최대 10회가 기본값, `JHW_PR_REMOTE_HEAD_INTERVAL` 0~60·`JHW_PR_REMOTE_HEAD_ATTEMPTS` 1~100으로 조정)로 다시 읽고, 끝까지 다르면 `remote PR head mismatch`로 실패한다. `jhw_pr_apply_new_pr_policy`가 push와 ready보다 먼저 floor를 잡는다.
    - 기존 PR의 새 head: reviewer plan·현재 local head workflow run-ID floor 캡처 → base reconcile/read-back → mode 라벨 reconcile/read-back → push → 같은 상한 대기로 원격 head 재확인 → 새 원격 head/base 검증 순서다. 기존 draft는 push와 검증 뒤 ready/read-back하여 새 head의 `ready_for_review`를 발생시킨다. `jhw_pr_apply_existing_pr_policy`가 base/label/push/ready mutation 전에 floor를 잡는다.
    - 이미 ready인 같은 head의 명시적 `request`는 synchronize push를 생략하고 `review:request`의 `labeled` event run을 사용한다. 라벨이 이미 붙어 있으면 떼었다 다시 붙여 새 `labeled` 이벤트를 만든다. `workflow_dispatch`는 보내지 않는다 — override 라벨 없는 `force_review` dispatch는 budget이 항상 거부하고, 그 거부를 이번 라운드로 판정하면 성공한 labeled 리뷰를 FAILED로 오보한다(#156). 변경 없는 ready `auto=true`는 리뷰 이벤트가 생기지 않으므로 어떤 mutation보다 먼저 멈추고 `--review` 재실행을 안내한다. 새 PR·draft PR 또는 새 head를 push하는 `request|auto=true`는 `ready_for_review|synchronize`의 `pull_request` event run을 사용한다.
@@ -2025,7 +2073,7 @@ jhw_pr_apply_existing_pr_policy() {
    - 워크플로우 리뷰어: `actions/runs?head_sha=$SHA`(주 감지, PAT에서 동작) + `gh run watch <run-id> --exit-status`(BG, 라이브 대기). `gh pr checks`/`commits/{sha}/check-runs`는 토큰 Checks-read 권한 없으면 403이라 의존하지 않는다.
    - 앱/봇 리뷰어: 매 간격 `reviews`/`comments`/`issue-comments`/`reactions` 수집
 5. **분류** — 리뷰어별 `PENDING / CLEAN / FEEDBACK / FAILED / TRIGGER_FAILED` 판정. **CLEAN = 열린 블로킹 지적 0건**(블로킹 미만 nit은 보고만), **FEEDBACK = 열린 블로킹 지적 ≥1** (심각도 라벨로 판정 — "심각도 게이트" 참조). `TRIGGER_FAILED`는 리뷰가 시작되지 않은 상태이고, 시작 후 무응답인 `TIMEOUT`과 구분한다. planned reviewer별 terminal 상태를 `ROUND_REVIEW_STATUSES` 배열에 정확히 하나의 `<reviewer>=<STATUS>` 행으로 보존하고 `ROUND_EXPECTED_REVIEWERS`와 이름까지 대조한다. reviewer가 하나도 계획되지 않았으면 빈 배열을 임의의 `CLEAN`으로 바꾸지 않는다.
-6. **(--auto-fix & FEEDBACK)** — `ship_auto_fix_push_ready`가 성공하는 경우, 즉 **모든 expected 리뷰어가 CLEAN/FEEDBACK으로 terminal에 도달하고 FEEDBACK이 하나 이상일 때만** 블로킹 지적을 고쳐 커밋한다. 커밋 뒤 **push 전에** `ROUND_HEAD="$(git rev-parse HEAD)"`와 workflow run-ID floor를 캡처하고, 직후 `ROUND_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`를 잡아 재푸시한다. 성공 직후 `ROUND_PUSHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`, `SHA="$ROUND_HEAD"`, `ROUND_BASE_OID="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)"`를 확정한 뒤 아래 라운드 계약을 실행하고 4로 복귀한다. `ROUND_STARTED_AT`은 run 필터 경계이고, ID floor가 같은 초의 이전 run을 분리하며, 180초 생성 유예는 느린 push 시간을 제외하도록 `ROUND_PUSHED_AT`부터 잰다. PENDING뿐 아니라 FAILED/TRIGGER_FAILED/TIMEOUT이 하나라도 있으면 다음 push를 금지하고 보고한다. **수렴 판정**: 한 라운드에서 **새 블로킹 지적이 없으면**(nit만이거나 모두 resolved/declined) → 전원 CLEAN 간주, 루프 종료(7로). `--max-rounds`(기본 5) 도달했는데 블로킹이 남으면 머지 안 하고 보고.
+6. **(--auto-fix & FEEDBACK)** — `ship_auto_fix_push_ready`가 성공하는 경우, 즉 **모든 expected 리뷰어가 CLEAN/FEEDBACK으로 terminal에 도달하고 FEEDBACK이 하나 이상일 때만** 블로킹 지적을 고쳐 커밋한다. `ship_auto_fix_push_ready`는 상태 행 검증 뒤 2단계와 같은 base workflow drift gate도 실행하며, rc 5이면 고치거나 push하지 않고 바뀐 workflow 파일을 보고한 뒤 멈춘다(이후 선택은 2단계와 같다). 커밋 뒤 **push 전에** `ROUND_HEAD="$(git rev-parse HEAD)"`와 workflow run-ID floor를 캡처하고, 직후 `ROUND_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`를 잡아 재푸시한다. 성공 직후 `ROUND_PUSHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`, `SHA="$ROUND_HEAD"`, `ROUND_BASE_OID="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)"`를 확정한 뒤 아래 라운드 계약을 실행하고 4로 복귀한다. `ROUND_STARTED_AT`은 run 필터 경계이고, ID floor가 같은 초의 이전 run을 분리하며, 180초 생성 유예는 느린 push 시간을 제외하도록 `ROUND_PUSHED_AT`부터 잰다. PENDING뿐 아니라 FAILED/TRIGGER_FAILED/TIMEOUT이 하나라도 있으면 다음 push를 금지하고 보고한다. **수렴 판정**: 한 라운드에서 **새 블로킹 지적이 없으면**(nit만이거나 모두 resolved/declined) → 전원 CLEAN 간주, 루프 종료(7로). `--max-rounds`(기본 5) 도달했는데 블로킹이 남으면 머지 안 하고 보고.
 7. **머지 게이트** — `--merge` AND **required CI 성공** AND **현재 head/base OID 불변** AND **전원 `CLEAN`(블로킹 0)** AND (타겟 미요청 또는 타겟 `PASS`) AND mergeable/supported method → `jhw_pr_merge_reviewed_head "$PR" "$ROUND_HEAD" "$ROUND_BASE_OID" <merge> "$EFFECTIVE_REVIEW_POLICY" "${ROUND_REVIEW_STATUSES[@]}"`. 이 helper는 review-on policy에서 상태가 0개인 vacuous CLEAN을 거부하고 모든 상태가 `CLEAN`인지 확인한 뒤, `jhw_pr_validate_round_exclusions`로 #200 제외를 다시 검사한다: 라운드 계획 때 잡은 `ROUND_PLANNED_REVIEWERS`가 없으면 거부하고, 그것이 남은 `ROUND_EXPECTED_REVIEWERS`와 `ROUND_UNAVAILABLE_REVIEWERS` 제외 리뷰어의 합과 정확히 같고 둘이 겹치지 않으며, 모든 제외 사유가 허용 목록에 있고, 제외된 run이 reviewed head에서 그 workflow의 가장 새로운 완료 run/attempt(더 새롭거나 진행 중인 run 없음 — `review:request`가 아닌 라벨 이벤트로 job이 건너뛰어진 `skipped` run만 무시)여야 한다. force-review `workflow_dispatch` run은 같은 PR head를 리뷰해도 dispatch한 ref의 SHA를 달아 head 목록에 나오지 않고 대상 PR도 드러내지 않으므로, 그 workflow의 dispatch run이 제외된 run보다 새롭거나 끝나지 않았으면 다른 PR 것이라도 거부한다(`skipped` dispatch만 무시). 두 run 목록은 빈 필드가 열을 밀지 않도록 단위 구분자로 읽고, 제외된 reviewer의 workflow 행만 판정한다. 그 행의 id·attempt가 양의 정수가 아니거나, `status`가 GitHub run 상태(`completed`·`in_progress`·`queued`·`waiting`·`requested`·`pending`)가 아니거나(빈 값·null 포함), `event`가 비었거나, 필드가 남으면 목록 조회 실패와 마찬가지로 사유를 출력하고 거부한다. 그다음 base OID를 즉시 재검증한다. 제외가 있으면 push 직전에 `jhw_pr_post_exclusion_comment`가 head별 제외 코멘트를 남기며, 게시(또는 중복 확인)에 실패하면 머지하지 않는다. native GitHub 정책을 우회하지 않도록 classic protection이 꺼져 있고 적용 active rule이 0개이며 repository가 merge commit을 허용한다는 세 조건을 권위 있게 확인하지 못하면 중단한다. 허용된 direct merge는 GitHub의 `refs/pull/<PR>/merge`가 정확한 reviewed base/head 두 부모를 갖는지 확인한 뒤, base와 동일 저장소 head를 그 merge commit으로 전진시키는 단일 `git push --atomic`에 명시적 두 ref lease를 건다. base 또는 head가 그 사이 바뀌면 어느 ref도 갱신하지 않는다. GitHub는 직접 push만으로 PR을 병합 처리한다고 보장하지 않으므로, push 뒤 GitHub가 해당 commit으로 PR을 `MERGED` 처리했는지 3초 간격 최대 10회 확인한다. 확인된 경우에만 완료로 보고하고 별도 exact lease로 head를 삭제하며, 삭제만 실패하면 완료 보고를 유지하되 branch를 안전하게 남긴다. 끝내 확인되지 않으면(상태 조회 실패·`MERGED` 미기록·다른 merge commit) helper는 **rc 4**로 끝나고 `JHW_PR_MERGE_COMMIT`에 base에 이미 반영된 commit을 남긴다. 이때 머지를 완료로 보고하지 않고, 재머지·재push·head 삭제·PR close/reopen을 하지 않는다. 대신 PR URL, base ref, merge commit SHA, 마지막 GitHub 상태를 보고하고 운영자에게 인계한다. 인계는 사실 보고까지이며, GitHub의 병합 기록 복구는 약속하지 않는다. 보호/ruleset-managed base, squash/rebase와 cross-repository PR은 자동 머지하지 않는다.
    - 명시적 `--no-review --merge`에서는 AI gate만 면제한다. required CI, 타겟, 현재 head, mergeability와 merge method 검증은 그대로 유지하고 `AI review: explicitly skipped (--no-review; review:skip)` receipt를 남긴다.
    - `review.auto=false`인 implicit auto mode는 zero-review merge exemption이 아니다. 자동 머지를 원하면 사용자가 명시적으로 `--no-review --merge`를 선택해야 한다.
@@ -3750,7 +3798,12 @@ ship_signal_cleanup_finish() {
 }
 
 ship_auto_fix_push_ready() {
-  jhw_pr_validate_review_status_rows autofix "$@"
+  local base_ref head
+  jhw_pr_validate_review_status_rows autofix "$@" || return
+  case "${EFFECTIVE_REVIEW_POLICY:-}" in skip|auto=false) return 0 ;; esac
+  base_ref="$(jhw_pr_expected_base)" || return
+  head="$(git rev-parse HEAD)" || return 1
+  jhw_pr_base_workflow_drift_gate "$base_ref" "$head"
 }
 ```
 <!-- pr-round-contract: trigger-and-scope:end -->

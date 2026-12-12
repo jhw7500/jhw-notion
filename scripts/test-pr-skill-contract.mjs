@@ -938,6 +938,46 @@ if (argv[0] === "push") {
   process.exit(0);
 }
 
+// Base workflow drift gate. Defaults model a head that already contains the base tip (no drift).
+const baseTip = () => state.baseTipOid || state.prBaseOid;
+const baseMergeBase = () => state.baseMergeBase || baseTip();
+
+if (argv[0] === "ls-remote" && argv[1] === "--refs" && argv[2] === "origin" &&
+    argv.length === 4 && argv[3].startsWith("refs/heads/")) {
+  if (state.failBaseTipLookup) process.exit(1);
+  process.stdout.write(baseTip() + "\t" + argv[3] + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "cat-file" && argv[1] === "-e" && argv.length === 3) {
+  if (argv[2] !== baseTip() + "^{commit}") process.exit(2);
+  process.exit(state.baseTipMissing && !state.baseTipFetched ? 1 : 0);
+}
+
+if (argv[0] === "fetch" && argv[1] === "--no-tags" && argv[2] === "--quiet" &&
+    argv[3] === "origin" && argv.length === 5 && argv[4].startsWith("refs/heads/")) {
+  if (state.failBaseFetch) process.exit(1);
+  if (!state.baseFetchLeavesTipMissing) state.baseTipFetched = true;
+  save();
+  process.exit(0);
+}
+
+if (argv[0] === "merge-base" && argv.length === 3) {
+  if (argv[1] !== state.localHead || argv[2] !== baseTip()) process.exit(2);
+  process.stdout.write(baseMergeBase() + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "diff" && argv[1] === "--name-only") {
+  const [mergeBase, tip, separator, ...paths] = argv.slice(2);
+  if (mergeBase !== baseMergeBase() || tip !== baseTip() || separator !== "--" ||
+      paths.join(" ") !== ".github/workflows .github/workflow-config.yml") process.exit(2);
+  const changed = (state.baseChangedPaths || []).filter((path) =>
+    path.startsWith(".github/workflows/") || path === ".github/workflow-config.yml");
+  process.stdout.write(changed.map((path) => path + "\n").join(""));
+  process.exit(0);
+}
+
 process.stderr.write("unexpected fake git command: " + argv.join(" ") + "\n");
 process.exit(2);
 `;
@@ -2993,6 +3033,120 @@ async function main() {
       "an existing PR base must be reconciled before synchronize");
     assert.equal(existingPrWithDifferentBase.state.prBase, "release/v2",
       "--base must apply to an already-open PR");
+
+    // #282 (35a): a base tip whose unmerged commits changed shared workflow files stops review rounds.
+    const driftTip = "d".repeat(40);
+    const isBaseTipLookup = (args) => args[0] === "git" && args[1] === "ls-remote" &&
+      args[4] === "refs/heads/main";
+    const isBaseFetch = (args) => args[0] === "git" && args[1] === "fetch" && args[5] === "refs/heads/main";
+    const isBaseWorkflowDiff = (args) => args[0] === "git" && args[1] === "diff" && args[2] === "--name-only";
+    const driftState = (overrides = {}) => baseState({
+      prLabels: ["review:skip"],
+      baseTipOid: driftTip,
+      baseMergeBase: currentBaseOid,
+      baseChangedPaths: [".github/workflows/x.yml", "src/app.ts"],
+      ...overrides,
+    });
+    for (const [name, state, command] of [
+      ["existing request", driftState(), `jhw_pr_apply_existing_pr_policy request ${currentHead}`],
+      ["existing auto=true", driftState(), `jhw_pr_apply_existing_pr_policy auto ${currentHead}`],
+      ["new request", driftState({ prExists: false }), "jhw_pr_apply_new_pr_policy request"],
+    ]) {
+      const drifted = await runResult(state, command);
+      assert.equal(drifted.code, 5, `${name}: base workflow drift must return its distinct status`);
+      assert.deepEqual(mutationCalls(drifted.log), [],
+        `${name}: base workflow drift must stop before label, base, push, ready, and PR mutations`);
+      assert.match(drifted.stderr, /\.github\/workflows\/x\.yml/,
+        `${name}: the drift report must name the changed workflow file`);
+      assert.match(drifted.stderr, /rebase/, `${name}: the drift report must advise a rebase`);
+      assert.equal(drifted.log.filter(isBaseTipLookup).length, 1, `${name}: one base tip lookup`);
+    }
+
+    const nonWorkflowDrift = await run(
+      driftState({ baseChangedPaths: ["src/app.ts"] }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(nonWorkflowDrift.log.filter(isBaseWorkflowDiff).length, 1);
+    assert.equal(nonWorkflowDrift.log.filter(isGitPush).length, 1,
+      "a base that moved only non-workflow files must not block the review round");
+
+    const containedTip = await run(
+      driftState({ baseMergeBase: driftTip }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(containedTip.log.filter(isBaseWorkflowDiff).length, 0,
+      "a head that already contains the base tip needs no workflow diff");
+    requireBefore(containedTip.log, isBaseTipLookup, removeSkip,
+      "the drift gate must run before review-triggering label reconciliation");
+    requireBefore(containedTip.log, isBaseTipLookup, isGitPush,
+      "the drift gate must run before the synchronize push");
+    const containedNewTip = await run(
+      driftState({ prExists: false, baseMergeBase: driftTip }),
+      "jhw_pr_apply_new_pr_policy request",
+    );
+    requireBefore(containedNewTip.log, isBaseTipLookup, isGitPush,
+      "the new-PR drift gate must run before the first push");
+
+    const tipLookupFailure = await runResult(
+      driftState({ failBaseTipLookup: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(tipLookupFailure.code, 1, "a failed base tip lookup must stop with status 1");
+    assert.deepEqual(mutationCalls(tipLookupFailure.log), [],
+      "a failed base tip lookup must stop before any mutation");
+
+    for (const [name, state, command] of [
+      ["existing skip", driftState(), `jhw_pr_apply_existing_pr_policy skip ${currentHead}`],
+      ["new skip", driftState({ prExists: false }), "jhw_pr_apply_new_pr_policy skip"],
+    ]) {
+      const skipped = await run(state, command);
+      assert.equal(skipped.log.some(isBaseTipLookup), false, `${name}: skip mode must not run the drift gate`);
+    }
+    await writeFile(fixtureConfigPath, enabledReviewConfig.replace("  auto: true", "  auto: false"));
+    const autoDisabledNoGate = await runResult(
+      driftState(),
+      `jhw_pr_apply_existing_pr_policy auto ${currentHead}`,
+    );
+    const autoDisabledNewNoGate = await runResult(
+      driftState({ prExists: false }),
+      "jhw_pr_apply_new_pr_policy auto",
+    );
+    await writeFile(fixtureConfigPath, enabledReviewConfig);
+    for (const [name, result] of [["existing", autoDisabledNoGate], ["new", autoDisabledNewNoGate]]) {
+      assert.equal(result.code, 0, `${name}: auto=false must proceed without the drift gate`);
+      assert.equal(result.log.some(isBaseTipLookup), false, `${name}: auto=false must not run the drift gate`);
+    }
+
+    const fetchedTip = await run(
+      driftState({ baseMergeBase: driftTip, baseTipMissing: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(fetchedTip.log.filter(isBaseFetch).length, 1,
+      "a missing base tip object must be fetched exactly once");
+    assert.equal(fetchedTip.log.filter(isGitPush).length, 1);
+    const unfetchableTip = await runResult(
+      driftState({ baseMergeBase: driftTip, baseTipMissing: true, baseFetchLeavesTipMissing: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(unfetchableTip.code, 1, "a base tip still missing after one fetch must stop");
+    assert.equal(unfetchableTip.log.filter(isBaseFetch).length, 1);
+    assert.deepEqual(mutationCalls(unfetchableTip.log), []);
+
+    const autoFixDrift = await runResult(
+      driftState(),
+      [
+        "ROUND_EXPECTED_REVIEWERS=$'codex\\ngemini'; export ROUND_EXPECTED_REVIEWERS",
+        "EFFECTIVE_REVIEW_POLICY=request; export EFFECTIVE_REVIEW_POLICY",
+        "ship_auto_fix_push_ready codex=CLEAN gemini=FEEDBACK",
+      ].join("\n"),
+    );
+    assert.equal(autoFixDrift.code, 5, "the auto-fix push gate must stop on base workflow drift");
+    assert.match(autoFixDrift.stderr, /\.github\/workflows\/x\.yml/);
+    assert.match(prText,
+      /2\. \*\*PR 생성 또는 감지\*\*[\s\S]*?jhw_pr_base_workflow_drift_gate[^\n]*rc 5[^\n]*rebase[^\n]*`--no-review`[\s\S]*?3\. \*\*병렬 게이트 시작\*\*/,
+      "step 2 must explain the drift stop and the user's choices");
+    assert.match(prText, /6\. \*\*\(--auto-fix & FEEDBACK\)\*\*[^\n]*ship_auto_fix_push_ready[^\n]*rc 5/,
+      "step 6 must stop the auto-fix push on the drift status");
 
     await writeFile(
       fixtureConfigPath,
