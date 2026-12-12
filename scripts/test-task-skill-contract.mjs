@@ -799,6 +799,9 @@ function assertCoordinateLessResumeContract(label, markdown) {
     label + ": open issues must come from one pinned gh issue list call fetching 21");
   assert.match(discovery, /<owner>\/<repo>[^\n]*origin[^\n]*고정/,
     label + ": the gh repository must be pinned to the current repository origin");
+  assert.match(discovery,
+    /origin URL은 github\.com HTTPS[^\n]*SSH[^\n]*`\^\[A-Za-z0-9_\.-\]\+\/\[A-Za-z0-9_\.-\]\+\$`에 맞아야[^\n]*`gh` 호출 실패와 똑같이[^\n]*로컬 파일 후보만/,
+    label + ": only github.com HTTPS/SSH origins with a valid owner/repo may pin gh; others act like a gh failure");
   assert.match(discovery, /검색을 넓히지 않는다[^\n]*유일한 예외[^\n]*같은 저장소[^\n]*열린 이슈/,
     label + ": the open-issue list must be the only search-scope exception");
   assert.match(discovery, /선택 전에는[^\n]*이슈 본문[^\n]*조회하지 않/,
@@ -815,6 +818,11 @@ function assertCoordinateLessResumeContract(label, markdown) {
   assert.match(discovery, /어떤 후보도 기본 추천하지 않/);
   assert.match(discovery, /추천[^\n]*자동 선택[^\n]*Claim/);
   assert.match(discovery, /후보가 1개여도[^\n]*사용자[^\n]*확인/);
+  assert.match(discovery,
+    /후보가 1개여도[^\n]*파일 후보 최대 20개 \+ 열린 이슈 최대 20개, 개수는 종류별로 표시[^\n]*사용자[^\n]*확인/,
+    label + ": the list caps each candidate kind separately and counts per kind");
+  assert.doesNotMatch(discovery, /총 개수와 최대 20개의 번호 목록/,
+    label + ": a single 20-entry cap no longer describes a list that adds open issues");
   assert.match(discovery, /선택 전에는[^\n]*읽[^\n]*task start/);
   assert.match(discovery, /파일 후보와 열린 이슈가 모두 0개면[^\n]*Issue URL[^\n]*Task ID[^\n]*멈/,
     label + ": the stop case requires both no file candidate and no open issue");
@@ -824,6 +832,11 @@ function assertCoordinateLessResumeContract(label, markdown) {
   assert.match(issueSelection, /recovery-discovery block을 한 번만 실행/);
   assert.match(issueSelection, /`active`[^\n]*여섯 Claim 좌표[^\n]*멈/);
   assert.match(issueSelection, /`inactive`[^\n]*기존 Task 재개/);
+  assert.match(issueSelection, /`inactive`[^\n]*`released\.status: handoff`[^\n]*cleanup[^\n]*기존 Task 재개/,
+    label + ": both inactive interpretation rules must be followed for a selected issue");
+  assert.match(issueSelection,
+    /선택한 이슈의 `url`이 `https:\/\/github\.com\/<owner>\/<repo>\/issues\/<number>`와 정확히 같을 때만[^\n]*다르면[^\n]*멈춘다/,
+    label + ": the selected issue URL must be verified before recovery discovery");
   assert.match(issueSelection, /`TASK_NOT_FOUND`[^\n]*Task start authorization gate[^\n]*Formal start/);
   assert.match(issueSelection, /54~58초/,
     label + ": the measured recover cost explains why only the selected issue is checked");

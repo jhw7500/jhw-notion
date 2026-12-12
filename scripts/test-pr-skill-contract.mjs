@@ -221,6 +221,104 @@ function collectorContractBlock(markdown) {
   return match[1];
 }
 
+// Real git, not the fake, checks the drift gate's pathspecs and single fetch against actual clones (#282).
+async function assertRealGitDriftGate(markdown) {
+  const policy = policyContractBlock(markdown);
+  const extractFunction = (name) => {
+    const match = policy.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}$`, "m"));
+    assert.ok(match, `${name} must be defined in the review-mode contract`);
+    return match[0];
+  };
+  const gateSource = [
+    extractFunction("jhw_pr_validate_context"),
+    extractFunction("jhw_pr_base_workflow_drift_gate"),
+  ].join("\n");
+  const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+  assert.ok(realGit.startsWith("/"), "the real-git drift test needs git on PATH");
+  const root = await mkdtemp(join(tmpdir(), "jhw-pr-real-drift-"));
+  const shimDir = join(root, "shim");
+  const gitLog = join(root, "git.log");
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gc.auto",
+    GIT_CONFIG_VALUE_0: "0",
+    GIT_CONFIG_KEY_1: "maintenance.auto",
+    GIT_CONFIG_VALUE_1: "false",
+    GIT_AUTHOR_NAME: "contract",
+    GIT_AUTHOR_EMAIL: "contract@example.invalid",
+    GIT_COMMITTER_NAME: "contract",
+    GIT_COMMITTER_EMAIL: "contract@example.invalid",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  const git = (cwd, ...args) => execFileAsync(realGit, args, { cwd, env });
+  const commitFile = async (repo, path, content, message) => {
+    await mkdir(dirname(join(repo, path)), { recursive: true });
+    await writeFile(join(repo, path), content);
+    await git(repo, "add", "--", path);
+    await git(repo, "commit", "-q", "-m", message);
+  };
+  try {
+    await mkdir(shimDir);
+    await writeFile(join(shimDir, "git"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "$JHW_TEST_GIT_LOG"\nexec '${realGit.replaceAll("'", "'\\''")}' "$@"\n`);
+    await chmod(join(shimDir, "git"), 0o755);
+    const origin = join(root, "origin.git");
+    const seed = join(root, "seed");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(root, "init", "-q", seed);
+    await git(seed, "checkout", "-q", "-b", "release/v2");
+    await commitFile(seed, ".github/workflows/review.yml", "pin: v0\n", "base workflow");
+    await commitFile(seed, "src/app.txt", "app v0\n", "base app");
+    await git(seed, "remote", "add", "origin", origin);
+    await git(seed, "push", "-q", "origin", "release/v2");
+
+    let scenario = 0;
+    const runScenario = async (basePath, fromSubdir) => {
+      scenario += 1;
+      const work = join(root, `work-${scenario}`);
+      await git(root, "clone", "-q", "--branch", "release/v2", origin, work);
+      await commitFile(work, "src/feature.txt", `feature ${scenario}\n`, "feature");
+      await commitFile(seed, basePath, `base advance ${scenario}\n`, `base advance ${scenario}`);
+      await git(seed, "push", "-q", "origin", "release/v2");
+      const tip = (await git(seed, "rev-parse", "HEAD")).stdout.trim();
+      await assert.rejects(git(work, "cat-file", "-e", `${tip}^{commit}`),
+        `scenario ${scenario}: the clone must start without the advanced base tip object`);
+      const head = (await git(work, "rev-parse", "HEAD")).stdout.trim();
+      await writeFile(gitLog, "");
+      let code = 0;
+      let stderr = "";
+      try {
+        ({ stderr } = await execFileAsync("bash", ["-c", `${gateSource}\njhw_pr_base_workflow_drift_gate release/v2 ${head}`], {
+          cwd: fromSubdir ? join(work, "src") : work,
+          env: { ...env, PATH: `${shimDir}:${process.env.PATH}`, REPO_NWO: "example/repo", JHW_TEST_GIT_LOG: gitLog },
+        }));
+      } catch (error) {
+        code = Number.isInteger(error.code) ? error.code : 1;
+        stderr = error.stderr ?? "";
+      }
+      const fetches = (await readFile(gitLog, "utf8")).split("\n")
+        .filter((line) => line === "fetch --no-tags --quiet origin refs/heads/release/v2").length;
+      return { code, stderr, fetches };
+    };
+
+    const subdirDrift = await runScenario(".github/workflows/review.yml", true);
+    assert.equal(subdirDrift.code, 5, "real git: workflow drift must be caught from a subdirectory");
+    assert.match(subdirDrift.stderr, /\.github\/workflows\/review\.yml/);
+    assert.equal(subdirDrift.fetches, 1, "real git: a missing base tip object must be fetched exactly once");
+    const rootDrift = await runScenario(".github/workflows/review.yml", false);
+    assert.equal(rootDrift.code, 5, "real git: workflow drift must be caught from the repository root");
+    assert.equal(rootDrift.fetches, 1);
+    const subdirNonWorkflow = await runScenario("src/app.txt", true);
+    assert.equal(subdirNonWorkflow.code, 0, "real git: a non-workflow base change must not stop the round");
+    assert.equal(subdirNonWorkflow.fetches, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 const fakeGhSource = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 ${syncOutputPrelude}
@@ -964,14 +1062,21 @@ if (argv[0] === "fetch" && argv[1] === "--no-tags" && argv[2] === "--quiet" &&
 
 if (argv[0] === "merge-base" && argv.length === 3) {
   if (argv[1] !== state.localHead || argv[2] !== baseTip()) process.exit(2);
+  if (state.failBaseMergeBase) process.exit(1);
   process.stdout.write(baseMergeBase() + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "rev-parse" && argv[1] === "--is-shallow-repository" && argv.length === 2) {
+  process.stdout.write((state.shallowRepository ? "true" : "false") + "\n");
   process.exit(0);
 }
 
 if (argv[0] === "diff" && argv[1] === "--name-only") {
   const [mergeBase, tip, separator, ...paths] = argv.slice(2);
+  // Only top-anchored pathspecs are accepted: cwd-relative ones miss drift below the repository root.
   if (mergeBase !== baseMergeBase() || tip !== baseTip() || separator !== "--" ||
-      paths.join(" ") !== ".github/workflows .github/workflow-config.yml") process.exit(2);
+      paths.join(" ") !== ":(top).github/workflows :(top).github/workflow-config.yml") process.exit(2);
   const changed = (state.baseChangedPaths || []).filter((path) =>
     path.startsWith(".github/workflows/") || path === ".github/workflow-config.yml");
   process.stdout.write(changed.map((path) => path + "\n").join(""));
@@ -3142,6 +3247,63 @@ async function main() {
     );
     assert.equal(autoFixDrift.code, 5, "the auto-fix push gate must stop on base workflow drift");
     assert.match(autoFixDrift.stderr, /\.github\/workflows\/x\.yml/);
+    for (const policy of ["skip", "auto=false"]) {
+      const autoFixNoGate = await runResult(
+        driftState(),
+        [
+          "ROUND_EXPECTED_REVIEWERS=$'codex\\ngemini'; export ROUND_EXPECTED_REVIEWERS",
+          `EFFECTIVE_REVIEW_POLICY=${policy}; export EFFECTIVE_REVIEW_POLICY`,
+          "ship_auto_fix_push_ready codex=CLEAN gemini=FEEDBACK",
+        ].join("\n"),
+      );
+      assert.equal(autoFixNoGate.code, 0, `auto-fix ${policy}: the drift gate must be skipped`);
+      assert.equal(autoFixNoGate.log.some(isBaseTipLookup), false, `auto-fix ${policy}: no base tip lookup`);
+    }
+
+    const shallowMergeBase = await runResult(
+      driftState({ failBaseMergeBase: true, shallowRepository: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(shallowMergeBase.code, 1, "a merge-base failure must stop with status 1");
+    assert.match(shallowMergeBase.stderr, /shallow clone[^\n]*fetch --unshallow/,
+      "a shallow clone must get a specific unshallow instruction");
+    assert.deepEqual(mutationCalls(shallowMergeBase.log), []);
+    const fullMergeBase = await runResult(
+      driftState({ failBaseMergeBase: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(fullMergeBase.code, 1);
+    assert.doesNotMatch(fullMergeBase.stderr, /shallow/,
+      "a full clone merge-base failure must not claim a shallow clone");
+
+    const isReleaseTipLookup = (args) => args[0] === "git" && args[1] === "ls-remote" &&
+      args[4] === "refs/heads/release/v2";
+    const gateBeforeBaseEdit = await run(
+      driftState({ baseMergeBase: driftTip, prBase: "main" }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+      { JHW_PR_BASE: "release/v2" },
+    );
+    requireBefore(gateBeforeBaseEdit.log, isReleaseTipLookup, editBase,
+      "the drift gate must check the requested base before gh pr edit --base");
+    const gateBeforeRelabel = await run(
+      driftState({
+        baseMergeBase: driftTip,
+        prLabels: ["review:request"],
+        prHead: currentHead,
+        remoteBranchHead: currentHead,
+      }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(gateBeforeRelabel.log.filter(isGitPush).length, 0,
+      "the fixture must take the unchanged ready-head label refresh path");
+    requireBefore(gateBeforeRelabel.log, isBaseTipLookup, removeRequestLabel,
+      "the drift gate must run before the review:request relabel");
+    await assertRealGitDriftGate(prText);
+    assert.match(prText,
+      /jhw_pr_base_workflow_drift_gate <base> <local head>[^\n]*PR base[^\n]*기본 브랜치가 아니면[^\n]*검사하지 않는다/,
+      "the gate description must state that it checks the PR base, not the default branch");
+    assert.match(prText, /- \*\*실패 처리\*\*[^\n]*rc 5[^\n]*auto-fix[^\n]*수정 전[^\n]*push/,
+      "the failure list must include the drift stop and its auto-fix window");
     assert.match(prText,
       /2\. \*\*PR 생성 또는 감지\*\*[\s\S]*?jhw_pr_base_workflow_drift_gate[^\n]*rc 5[^\n]*rebase[^\n]*`--no-review`[\s\S]*?3\. \*\*병렬 게이트 시작\*\*/,
       "step 2 must explain the drift stop and the user's choices");
