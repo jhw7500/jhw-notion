@@ -986,12 +986,12 @@ if (argv[0] === "diff" && argv.includes("--binary") && argv.includes("--no-ext-d
   process.exit(0);
 }
 
-if (argv[0] === "diff" && argv[1] === "--quiet") {
-  const [base, head, separator, ...paths] = argv.slice(2);
+if (argv[0] === "diff" && argv[1] === "--quiet" && argv[2] === "--no-relative") {
+  const [base, head, separator, ...paths] = argv.slice(3);
   const pathspecs = {
-    ".github/workflows .github/workflow-config.yml": (path) =>
+    ":(top).github/workflows :(top).github/workflow-config.yml": (path) =>
       path.startsWith(".github/workflows/") || path === ".github/workflow-config.yml",
-    ":(glob)**/*.py :(glob)**/*.pyc :(glob)**/*.pyw :(glob)**/*.pyd :(glob)**/*.so": (path) =>
+    ":(top,glob)**/*.py :(top,glob)**/*.pyc :(top,glob)**/*.pyw :(top,glob)**/*.pyd :(top,glob)**/*.so": (path) =>
       /\.(py|pyc|pyw|pyd|so)$/.test(path),
   };
   const matches = pathspecs[paths.join(" ")];
@@ -1000,8 +1000,9 @@ if (argv[0] === "diff" && argv[1] === "--quiet") {
 }
 
 if (argv[0] === "diff" && argv[1] === "--raw") {
-  if (argv.length !== 5 || argv[2] !== "--no-renames" || argv[3] !== state.reviewedBaseOid ||
-      argv[4] !== state.reviewedHead) process.exit(2);
+  if (argv.length !== 7 || argv[2] !== "--no-relative" || argv[3] !== "--no-renames" ||
+      argv[4] !== "--ignore-submodules=none" || argv[5] !== state.reviewedBaseOid ||
+      argv[6] !== state.reviewedHead) process.exit(2);
   process.stdout.write(state.rawDiff || "");
   process.exit(0);
 }
@@ -1534,6 +1535,7 @@ async function main() {
     const {
       FAKE_DATE_INITIAL_EPOCH = startEpoch + 60,
       JHW_TEST_CWD,
+      JHW_TEST_PROCESS_ENV = process.env,
       ...envOverrides
     } = overrides;
     await writeFile(statePath, JSON.stringify(state, null, 2));
@@ -1541,8 +1543,8 @@ async function main() {
     await writeFile(nowEpochPath, String(FAKE_DATE_INITIAL_EPOCH));
     await rm(roundStatePath, { force: true });
     const env = {
-      ...process.env,
-      PATH: `${tempRoot}:${process.env.PATH}`,
+      ...JHW_TEST_PROCESS_ENV,
+      PATH: `${tempRoot}:${JHW_TEST_PROCESS_ENV.PATH}`,
       FAKE_GH_STATE: statePath,
       FAKE_GH_LOG: logPath,
       FAKE_DATE_EPOCH_FILE: nowEpochPath,
@@ -6385,6 +6387,68 @@ async function main() {
     const geminiExcluded = (reason) =>
       new RegExp(`^rc=0 reason=${reason} expected=codex unavailable=gemini:${reason}:9901:1$`, "m");
     const geminiKept = (reason) => new RegExp(`^rc=3 reason=${reason} expected=codex,gemini unavailable=$`, "m");
+    // Run the real exclusion helpers from a sibling directory. Only GitHub is simulated.
+    const exclusionRepo = join(tempRoot, "exclusion-repo");
+    const nestedCwd = join(exclusionRepo, "src");
+    const ghBin = join(tempRoot, "gh-only");
+    await mkdir(nestedCwd, { recursive: true });
+    await mkdir(ghBin);
+    await symlink(fakeGh, join(ghBin, "gh"));
+    const gitEnv = {
+      PATH: `${ghBin}:${process.env.PATH}`,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const fixtureGit = async (...args) =>
+      (await execFileAsync("git", args, { cwd: exclusionRepo, env: gitEnv })).stdout.trim();
+    await fixtureGit("init", "-q");
+    await fixtureGit("config", "diff.relative", "true");
+    await fixtureGit("config", "diff.ignoreSubmodules", "all");
+    await fixtureGit("config", "user.name", "contract");
+    await fixtureGit("config", "user.email", "contract@example.invalid");
+    await fixtureGit("commit", "--allow-empty", "-qm", "base");
+    const checkExclusion = async (base, head, verdict, label) => {
+      const observed = await geminiCase({
+        comments: [geminiSticky({ head })],
+        env: {
+          JHW_TEST_PROCESS_ENV: gitEnv, JHW_TEST_CWD: nestedCwd, PATH: gitEnv.PATH,
+          ROUND_HEAD: head, ROUND_BASE_OID: base, GIT_LITERAL_PATHSPECS: "1",
+        },
+      });
+      assert.match(observed.stdout, verdict("provider_overloaded"), `subdirectory exclusion for ${label}`);
+    };
+    for (const [path, verdict, linkTarget] of [
+      [".github/workflows/review.yml", geminiKept],
+      ["tools/module.py", geminiKept],
+      ["docs/note.md", geminiExcluded],
+      ["docs/note-link", geminiKept, "note.md"],
+    ]) {
+      const base = await fixtureGit("rev-parse", "HEAD");
+      const file = join(exclusionRepo, path);
+      await mkdir(dirname(file), { recursive: true });
+      if (linkTarget) {
+        await symlink(linkTarget, file);
+      } else {
+        await writeFile(file, "fixture\n");
+      }
+      await fixtureGit("add", "--", path);
+      await fixtureGit("commit", "-qm", path);
+      const head = await fixtureGit("rev-parse", "HEAD");
+      await checkExclusion(base, head, verdict, path);
+    }
+    // A gitlink records a commit ID. Local fixture commits suffice without a submodule checkout.
+    const firstTarget = await fixtureGit("rev-parse", "HEAD^");
+    const secondTarget = await fixtureGit("rev-parse", "HEAD");
+    for (const [change, indexArgs] of [
+      ["add", ["--add", "--cacheinfo", "160000", firstTarget, "component"]],
+      ["update", ["--cacheinfo", "160000", secondTarget, "component"]],
+      ["delete", ["--force-remove", "--", "component"]],
+    ]) {
+      const base = await fixtureGit("rev-parse", "HEAD");
+      await fixtureGit("update-index", ...indexArgs);
+      await fixtureGit("commit", "-qm", `${change} gitlink`);
+      await checkExclusion(base, await fixtureGit("rev-parse", "HEAD"), geminiKept, `${change} gitlink`);
+    }
     for (const [reason, text] of Object.entries(geminiErrors)) {
       assert.match((await geminiCase({ text })).stdout, geminiExcluded(reason),
         `a run-bound Gemini ${reason} artifact must exclude gemini from this round`);
