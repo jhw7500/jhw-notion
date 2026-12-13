@@ -2964,7 +2964,8 @@ ship_workflow_exclude_unavailable() {
   local reviewer="${1}" run_id="${2}" run_attempt="${3}" reason="${SHIP_WORKFLOW_PROVIDER_REASON:-}"
   jhw_pr_unavailable_reason_allowed "$reviewer" "$reason" || return 3
   # A workflow change can itself make a review fail, so it disables every exclusion.
-  git diff --quiet "$ROUND_BASE_OID" "$ROUND_HEAD" -- .github/workflows .github/workflow-config.yml || return 3
+  GIT_LITERAL_PATHSPECS=0 git diff --quiet --no-relative "$ROUND_BASE_OID" "$ROUND_HEAD" -- \
+    ':(top).github/workflows' ':(top).github/workflow-config.yml' || return 3
   grep -Fqx -- "$reviewer" <<<"${ROUND_EXPECTED_REVIEWERS:-}" || return 0
   ROUND_EXPECTED_REVIEWERS="$(grep -Fvx -- "$reviewer" <<<"$ROUND_EXPECTED_REVIEWERS" || true)"
   [[ -z "${ROUND_UNAVAILABLE_REVIEWERS:-}" ]] || ROUND_UNAVAILABLE_REVIEWERS+=$'\n'
@@ -3046,8 +3047,9 @@ if (state.schema !== 3 || state.reviewer !== "gemini" || String(state.pr) !== pr
     return 3
   # The model step runs `python gemini_review.py` from the PR checkout, so changed Python there
   # can be imported and write the provider-error file itself.
-  git diff --quiet "$ROUND_BASE_OID" "$ROUND_HEAD" -- ':(glob)**/*.py' ':(glob)**/*.pyc' \
-    ':(glob)**/*.pyw' ':(glob)**/*.pyd' ':(glob)**/*.so' || return 3
+  GIT_LITERAL_PATHSPECS=0 git diff --quiet --no-relative "$ROUND_BASE_OID" "$ROUND_HEAD" -- \
+    ':(top,glob)**/*.py' ':(top,glob)**/*.pyc' \
+    ':(top,glob)**/*.pyw' ':(top,glob)**/*.pyd' ':(top,glob)**/*.so' || return 3
   # A symlink or submodule needs no extension to reach that import path, so any symlink (120000)
   # or submodule (160000) entry on either side, or any type change, also blocks the exclusion.
   entries="$(git diff --raw --no-renames "$ROUND_BASE_OID" "$ROUND_HEAD")" || return 3
