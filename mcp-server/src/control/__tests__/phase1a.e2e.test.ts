@@ -2979,4 +2979,84 @@ describe("Phase 1A deterministic adversarial gate", () => {
     });
     expect(await exists(mapping.path)).toBe(false);
   }, 15_000);
+
+  it("31. read-only recovery blocks detached-source cleanup for a completed released Claim", async () => {
+    const fixture = await makeGateFixture();
+    const runner = new GateSourceRunner();
+    const graph = graphFor(fixture, fixture.cloneA);
+    await graph.catalog.registerRepository(repositoryInput);
+    const formal = (await graph.catalog.registerFormalTask({
+      ...issueInput,
+      ...emptyTaskContractIntent(),
+    })).task;
+    const source = new GitHubSourceService({
+      runner,
+      catalog: graph.catalog,
+      projects: {
+        requireProjectRepository: async () => undefined,
+        resolveUniqueProjectForRepository: async () => ({
+          project_id: "prj-control",
+          source_revision: "2026-08-29T00:00:00Z",
+        }),
+      },
+    });
+    const taskService = new TaskService(
+      graph.config,
+      graph.claims,
+      graph.worktrees,
+      graph.registry,
+      undefined,
+      undefined,
+      { readFormalIssueState: (task, repository) => source.readFormalIssueState(task, repository) },
+    );
+    const dependencies = cliDependencies(graph, { source, taskService });
+    const started = await runCli([
+      "task", "start", "--task", formal.id, "--repo-path", fixture.sourceRepo,
+      "--session", "codex-detached-completed-recovery", "--origin-adapter", "codex",
+    ], dependencies);
+    expect(started.exitCode, started.stderr).toBe(0);
+    const claim = JSON.parse(started.stdout).result.claim;
+    const worktree = join(fixture.worktreeRoot, claim.worktree_ref);
+    await writeFile(join(worktree, "completed.txt"), "completed change\n", "utf8");
+    await git(worktree, "add", "completed.txt");
+    await git(worktree, "commit", "-m", "Complete formal Issue");
+    await git(fixture.sourceRepo, "merge", "--ff-only", claim.branch);
+
+    const ready = await runCli([
+      "task", "completion-ready", "--task", formal.id, "--claim", claim.claim_id,
+      "--integration-validation", "detached recovery fixture: pass",
+    ], dependencies);
+    expect(ready.exitCode, ready.stderr).toBe(0);
+    await git(fixture.sourceRepo, "checkout", "--detach", "HEAD");
+    const finished = await runCli(completedFinishArgs(formal.id, claim.claim_id), dependencies);
+    expect(finished.exitCode, finished.stderr).toBe(0);
+    expect(JSON.parse(finished.stdout).result).toMatchObject({
+      task_id: formal.id,
+      claim_id: claim.claim_id,
+      status: "completed",
+      worktree_removed: false,
+      cleanup_error: "WORKTREE_CLEANUP_FAILED",
+    });
+    expect(await graph.claims.getActive(formal.id)).toBeUndefined();
+    expect(await exists(worktree)).toBe(true);
+
+    runner.issue.state = "closed";
+    const recovery = await runCli([
+      "task", "recover", "--action", "status", "--resolve-from-checkout", "true",
+      "--repo-path", fixture.sourceRepo, "--issue-url", issueInput.issue_url,
+    ], dependencies);
+
+    expect(recovery.exitCode, recovery.stderr).toBe(0);
+    expect(JSON.parse(recovery.stdout).result).toMatchObject({
+      state: "inactive",
+      released: {
+        available: true,
+        unique_latest: true,
+        claim_id: claim.claim_id,
+        status: "completed",
+        cleanup: { target: "blocked", reason: "integration_untrusted" },
+      },
+    });
+    expect(await exists(worktree)).toBe(true);
+  }, 20_000);
 });

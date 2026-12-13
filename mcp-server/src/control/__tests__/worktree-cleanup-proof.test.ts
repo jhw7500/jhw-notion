@@ -1087,6 +1087,20 @@ describe("historical cleanup proof", () => {
     })).rejects.toMatchObject({ code: "WORKTREE_EQUIVALENCE_UNSAFE", details: { reason: "integration_untrusted" } });
   });
 
+  it.each(["before proof", "at final revalidation"])("preserves the worktree if the source is detached %s", async (when) => {
+    const f = await proofFixture();
+    const manager = new WorktreeManager(configFor(f.fixture.registryDir), new ProcessRunner(), {}, sourceTrust);
+    const detach = () => git(f.source, "checkout", "--detach", f.manifest.source_head);
+    if (when === "before proof") await detach();
+    await expect(manager.cleanupReleased(f.history, {
+      ...cleanupOptions(f),
+      revalidate: async () => {
+        if (when === "at final revalidation") await detach();
+      },
+    })).rejects.toMatchObject({ code: "WORKTREE_EQUIVALENCE_UNSAFE", details: { reason: "snapshot_changed" } });
+    expect((await git(f.worktree, "rev-parse", "HEAD")).trim()).toBe(f.manifest.worktree_head);
+  });
+
   it("removes only the worktree, preserving its branch and external recovery backup", async () => {
     const f = await proofFixture();
     const manager = new WorktreeManager(configFor(f.fixture.registryDir), new ProcessRunner(), {}, sourceTrust);

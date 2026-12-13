@@ -352,6 +352,20 @@ async function git(runner: CleanupProofRunner, cwd: string, args: string[]): Pro
   return (await runner.run("git", ["--no-optional-locks", ...args], { cwd })).stdout.trim();
 }
 
+export async function readCleanupSourceRef(runner: CleanupProofRunner, source: string): Promise<string | null> {
+  try {
+    const result = await runner.run("git", ["--no-optional-locks", "-C", source, "symbolic-ref", "-q", "HEAD"]);
+    return result.stdout.trim();
+  } catch (cause) {
+    // symbolic-ref -q exits silently with status 1 when HEAD is detached.
+    if (cause instanceof ControlError && cause.code === "COMMAND_FAILED" &&
+      cause.details.exitCode === 1 && cause.details.stdout === "" && cause.details.stderr === "") {
+      return null;
+    }
+    throw cause;
+  }
+}
+
 async function gitRaw(runner: CleanupProofRunner, cwd: string, args: string[], maximumBytes = 16 * 1024 * 1024): Promise<Buffer> {
   if (!runner.runRaw) throw unsafe("scope_unsupported");
   return runner.runRaw("git", ["--no-optional-locks", ...args], { cwd }, maximumBytes);
@@ -674,7 +688,7 @@ export async function withVerifiedHistoricalCleanupProof<T>(
     if (sourceTop !== sourceRoot || worktreeTop !== worktreeRoot || sourceCommon !== commonRoot || worktreeCommon !== commonRoot) {
       throw unsafe("snapshot_changed");
     }
-    const sourceBranch = await git(input.runner, sourceRoot, ["symbolic-ref", "-q", "HEAD"]);
+    const sourceBranch = await readCleanupSourceRef(input.runner, sourceRoot);
     const sourceHead = await git(input.runner, sourceRoot, ["rev-parse", "HEAD"]);
     const worktreeHead = await git(input.runner, worktreeRoot, ["rev-parse", "HEAD"]);
     if (sourceBranch !== manifest.source_ref || sourceHead !== manifest.source_head || worktreeHead !== manifest.worktree_head || history.head_sha !== worktreeHead) {
