@@ -18,6 +18,7 @@ import { ControlError } from "./errors.js";
 import { githubSlugFromCheckout } from "./github-source.js";
 import { ProcessRunner, type ProcessResult, type ProcessRunOptions } from "./process.js";
 import {
+  readCleanupSourceRef,
   withVerifiedHistoricalCleanupBackupOnly,
   withVerifiedHistoricalCleanupProof,
   type SourceTrustPort,
@@ -987,7 +988,7 @@ export class WorktreeManager {
       const last = selected;
       await this.assertUniqueCleanupMapping(lastState, last, root, history.worktree_ref);
       const [sourceRef, sourceHead] = await Promise.all([
-        this.git(["-C", repository.root, "symbolic-ref", "-q", "HEAD"]).then((result) => result.stdout.trim()),
+        readCleanupSourceRef(this.runner, repository.root),
         this.git(["-C", repository.root, "rev-parse", "HEAD"]).then((result) => result.stdout.trim()),
       ]);
       const fast = await this.inspectMappedFull(last, history, root, repository.root);
@@ -1201,7 +1202,7 @@ export class WorktreeManager {
         return this.archiveCleanupBlock(cause, snapshotSha256);
       }
     } else {
-      const sourceRef = (await this.git(["-C", repository.root, "symbolic-ref", "-q", "HEAD"])).stdout.trim();
+      const sourceRef = await readCleanupSourceRef(this.runner, repository.root);
       if (!sourceRef) return { target: "blocked", reason: "integration_untrusted", snapshot_sha256: snapshotSha256 };
       source = { source_ref: sourceRef, source_head: repository.head };
     }
