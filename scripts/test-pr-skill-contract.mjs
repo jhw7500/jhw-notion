@@ -221,6 +221,168 @@ function collectorContractBlock(markdown) {
   return match[1];
 }
 
+// Real git, not the fake, checks the drift gate's pathspecs and single fetch against actual clones (#282).
+async function assertRealGitDriftGate(markdown) {
+  const policy = policyContractBlock(markdown);
+  const extractFunction = (name) => {
+    const match = policy.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}$`, "m"));
+    assert.ok(match, `${name} must be defined in the review-mode contract`);
+    return match[0];
+  };
+  const gateSource = [
+    extractFunction("jhw_pr_validate_context"),
+    extractFunction("jhw_pr_base_workflow_drift_gate"),
+  ].join("\n");
+  const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+  assert.ok(realGit.startsWith("/"), "the real-git drift test needs git on PATH");
+  const root = await mkdtemp(join(tmpdir(), "jhw-pr-real-drift-"));
+  const shimDir = join(root, "shim");
+  const gitLog = join(root, "git.log");
+  // Inherited GIT_* variables are dropped first: git exports an absolute GIT_DIR to rebase -x commands and hooks,
+  // which would point every fixture git call and the gate itself at the caller's repository.
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gc.auto",
+    GIT_CONFIG_VALUE_0: "0",
+    GIT_CONFIG_KEY_1: "maintenance.auto",
+    GIT_CONFIG_VALUE_1: "false",
+    GIT_AUTHOR_NAME: "contract",
+    GIT_AUTHOR_EMAIL: "contract@example.invalid",
+    GIT_COMMITTER_NAME: "contract",
+    GIT_COMMITTER_EMAIL: "contract@example.invalid",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  const git = (cwd, ...args) => execFileAsync(realGit, args, { cwd, env });
+  const commitFile = async (repo, path, content, message) => {
+    await mkdir(dirname(join(repo, path)), { recursive: true });
+    await writeFile(join(repo, path), content);
+    await git(repo, "add", "--", path);
+    await git(repo, "commit", "-q", "-m", message);
+  };
+  try {
+    await mkdir(shimDir);
+    await writeFile(join(shimDir, "git"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "$JHW_TEST_GIT_LOG"\nexec '${realGit.replaceAll("'", "'\\''")}' "$@"\n`);
+    await chmod(join(shimDir, "git"), 0o755);
+    const origin = join(root, "origin.git");
+    const seed = join(root, "seed");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(root, "init", "-q", seed);
+    await git(seed, "checkout", "-q", "-b", "release/v2");
+    await commitFile(seed, ".github/workflows/review.yml", "pin: v0\n", "base workflow");
+    await commitFile(seed, "src/app.txt", "app v0\n", "base app");
+    await git(seed, "remote", "add", "origin", origin);
+    await git(seed, "push", "-q", "origin", "release/v2");
+
+    let scenario = 0;
+    const runScenario = async (basePath, fromSubdir, { config = {}, gateEnv = {} } = {}) => {
+      scenario += 1;
+      const work = join(root, `work-${scenario}`);
+      await git(root, "clone", "-q", "--branch", "release/v2", origin, work);
+      for (const [key, value] of Object.entries(config)) await git(work, "config", key, value);
+      await commitFile(work, "src/feature.txt", `feature ${scenario}\n`, "feature");
+      await commitFile(seed, basePath, `base advance ${scenario}\n`, `base advance ${scenario}`);
+      await git(seed, "push", "-q", "origin", "release/v2");
+      const tip = (await git(seed, "rev-parse", "HEAD")).stdout.trim();
+      await assert.rejects(git(work, "cat-file", "-e", `${tip}^{commit}`),
+        `scenario ${scenario}: the clone must start without the advanced base tip object`);
+      const head = (await git(work, "rev-parse", "HEAD")).stdout.trim();
+      await writeFile(gitLog, "");
+      let code = 0;
+      let stderr = "";
+      try {
+        ({ stderr } = await execFileAsync("bash", ["-c", `${gateSource}\njhw_pr_base_workflow_drift_gate release/v2 ${head}`], {
+          cwd: fromSubdir ? join(work, "src") : work,
+          env: { ...env, ...gateEnv, PATH: `${shimDir}:${process.env.PATH}`, REPO_NWO: "example/repo", JHW_TEST_GIT_LOG: gitLog },
+        }));
+      } catch (error) {
+        code = Number.isInteger(error.code) ? error.code : 1;
+        stderr = error.stderr ?? "";
+      }
+      const fetches = (await readFile(gitLog, "utf8")).split("\n")
+        .filter((line) => line === "fetch --no-tags --quiet origin refs/heads/release/v2").length;
+      return { code, stderr, fetches };
+    };
+
+    const subdirDrift = await runScenario(".github/workflows/review.yml", true);
+    assert.equal(subdirDrift.code, 5, "real git: workflow drift must be caught from a subdirectory");
+    assert.match(subdirDrift.stderr, /\.github\/workflows\/review\.yml/);
+    assert.equal(subdirDrift.fetches, 1, "real git: a missing base tip object must be fetched exactly once");
+    const rootDrift = await runScenario(".github/workflows/review.yml", false);
+    assert.equal(rootDrift.code, 5, "real git: workflow drift must be caught from the repository root");
+    assert.equal(rootDrift.fetches, 1);
+    const subdirNonWorkflow = await runScenario("src/app.txt", true);
+    assert.equal(subdirNonWorkflow.code, 0, "real git: a non-workflow base change must not stop the round");
+    assert.equal(subdirNonWorkflow.fetches, 1);
+    // Settings that empty the porcelain --name-only list from a subdirectory must not hide the drift.
+    const relativeDrift = await runScenario(".github/workflows/review.yml", true, { config: { "diff.relative": "true" } });
+    assert.equal(relativeDrift.code, 5, "real git: diff.relative=true must not hide workflow drift from a subdirectory");
+    assert.match(relativeDrift.stderr, /\.github\/workflows\/review\.yml/);
+    const literalDrift = await runScenario(".github/workflows/review.yml", true, { gateEnv: { GIT_LITERAL_PATHSPECS: "1" } });
+    assert.equal(literalDrift.code, 5, "real git: an inherited GIT_LITERAL_PATHSPECS=1 must not hide workflow drift");
+    assert.match(literalDrift.stderr, /\.github\/workflows\/review\.yml/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// The real-git drift fixture runs with a decoy GIT_DIR, as git exports one to rebase -x commands and hooks
+// in a linked worktree, and must leave that repository untouched (#282).
+async function assertRealGitDriftGateKeepsCallerRepository(markdown) {
+  const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+  const root = await mkdtemp(join(tmpdir(), "jhw-pr-decoy-repo-"));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "decoy",
+    GIT_AUTHOR_EMAIL: "decoy@example.invalid",
+    GIT_COMMITTER_NAME: "decoy",
+    GIT_COMMITTER_EMAIL: "decoy@example.invalid",
+  };
+  const git = async (cwd, ...args) => (await execFileAsync(realGit, args, { cwd, env })).stdout.trim();
+  const victim = join(root, "victim");
+  const linked = join(root, "victim-linked");
+  const savedGitDir = process.env.GIT_DIR;
+  try {
+    await git(root, "init", "-q", "-b", "main", victim);
+    await writeFile(join(victim, "file.txt"), "victim\n");
+    await git(victim, "add", "--", "file.txt");
+    await git(victim, "commit", "-q", "-m", "victim");
+    await git(victim, "worktree", "add", "-q", "-b", "topic", linked);
+    const snapshot = async () => ({
+      mainHead: await git(victim, "symbolic-ref", "HEAD"),
+      linkedHead: await git(linked, "symbolic-ref", "HEAD"),
+      bare: await git(victim, "config", "--get", "core.bare"),
+      commits: await git(victim, "rev-list", "--all", "--count"),
+      remotes: await git(victim, "remote"),
+    });
+    const before = await snapshot();
+    assert.deepEqual(before, {
+      mainHead: "refs/heads/main", linkedHead: "refs/heads/topic", bare: "false", commits: "1", remotes: "",
+    }, "the decoy repository must start with one commit, no remotes and a non-bare config");
+    const gitDir = await git(linked, "rev-parse", "--absolute-git-dir");
+    let scenarioError;
+    try {
+      process.env.GIT_DIR = gitDir;
+      await assertRealGitDriftGate(markdown);
+    } catch (error) {
+      scenarioError = error;
+    } finally {
+      if (savedGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = savedGitDir;
+    }
+    assert.deepEqual(await snapshot(), before,
+      "an inherited GIT_DIR must not let the real-git drift fixture touch the caller's repository");
+    if (scenarioError) throw scenarioError;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 const fakeGhSource = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 ${syncOutputPrelude}
@@ -935,6 +1097,56 @@ if (argv[0] === "push") {
     if (!Array.isArray(state.runOnPush)) delete state.runOnPush;
   }
   save();
+  process.exit(0);
+}
+
+// Base workflow drift gate. Defaults model a head that already contains the base tip (no drift).
+const baseTip = () => state.baseTipOid || state.prBaseOid;
+const baseMergeBase = () => state.baseMergeBase || baseTip();
+
+if (argv[0] === "ls-remote" && argv[1] === "--refs" && argv[2] === "origin" &&
+    argv.length === 4 && argv[3].startsWith("refs/heads/")) {
+  if (state.failBaseTipLookup) process.exit(1);
+  process.stdout.write(baseTip() + "\t" + argv[3] + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "cat-file" && argv[1] === "-e" && argv.length === 3) {
+  if (argv[2] !== baseTip() + "^{commit}") process.exit(2);
+  process.exit(state.baseTipMissing && !state.baseTipFetched ? 1 : 0);
+}
+
+if (argv[0] === "fetch" && argv[1] === "--no-tags" && argv[2] === "--quiet" &&
+    argv[3] === "origin" && argv.length === 5 && argv[4].startsWith("refs/heads/")) {
+  if (state.failBaseFetch) process.exit(1);
+  if (!state.baseFetchLeavesTipMissing) state.baseTipFetched = true;
+  save();
+  process.exit(0);
+}
+
+if (argv[0] === "merge-base" && argv.length === 3) {
+  if (argv[1] !== state.localHead || argv[2] !== baseTip()) process.exit(2);
+  if (state.failBaseMergeBase) process.exit(1);
+  process.stdout.write(baseMergeBase() + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "rev-parse" && argv[1] === "--is-shallow-repository" && argv.length === 2) {
+  process.stdout.write((state.shallowRepository ? "true" : "false") + "\n");
+  process.exit(0);
+}
+
+if (argv[0] === "diff-tree" && argv[1] === "-r" && argv[2] === "--name-only") {
+  const [mergeBase, tip, separator, ...paths] = argv.slice(3);
+  // Only the plumbing diff with top-anchored pathspecs and pathspec magic forced on is accepted:
+  // porcelain git diff honors diff.relative, cwd-relative pathspecs miss drift below the root,
+  // and an inherited GIT_LITERAL_PATHSPECS=1 turns :(top) into a literal path. Each empties the list.
+  if (process.env.GIT_LITERAL_PATHSPECS !== "0" ||
+      mergeBase !== baseMergeBase() || tip !== baseTip() || separator !== "--" ||
+      paths.join(" ") !== ":(top).github/workflows :(top).github/workflow-config.yml") process.exit(2);
+  const changed = (state.baseChangedPaths || []).filter((path) =>
+    path.startsWith(".github/workflows/") || path === ".github/workflow-config.yml");
+  process.stdout.write(changed.map((path) => path + "\n").join(""));
   process.exit(0);
 }
 
@@ -2993,6 +3205,177 @@ async function main() {
       "an existing PR base must be reconciled before synchronize");
     assert.equal(existingPrWithDifferentBase.state.prBase, "release/v2",
       "--base must apply to an already-open PR");
+
+    // #282 (35a): a base tip whose unmerged commits changed shared workflow files stops review rounds.
+    const driftTip = "d".repeat(40);
+    const isBaseTipLookup = (args) => args[0] === "git" && args[1] === "ls-remote" &&
+      args[4] === "refs/heads/main";
+    const isBaseFetch = (args) => args[0] === "git" && args[1] === "fetch" && args[5] === "refs/heads/main";
+    const isBaseWorkflowDiff = (args) => args[0] === "git" && args[1] === "diff-tree" && args[3] === "--name-only";
+    const driftState = (overrides = {}) => baseState({
+      prLabels: ["review:skip"],
+      baseTipOid: driftTip,
+      baseMergeBase: currentBaseOid,
+      baseChangedPaths: [".github/workflows/x.yml", "src/app.ts"],
+      ...overrides,
+    });
+    for (const [name, state, command] of [
+      ["existing request", driftState(), `jhw_pr_apply_existing_pr_policy request ${currentHead}`],
+      ["existing auto=true", driftState(), `jhw_pr_apply_existing_pr_policy auto ${currentHead}`],
+      ["new request", driftState({ prExists: false }), "jhw_pr_apply_new_pr_policy request"],
+    ]) {
+      const drifted = await runResult(state, command);
+      assert.equal(drifted.code, 5, `${name}: base workflow drift must return its distinct status`);
+      assert.deepEqual(mutationCalls(drifted.log), [],
+        `${name}: base workflow drift must stop before label, base, push, ready, and PR mutations`);
+      assert.match(drifted.stderr, /\.github\/workflows\/x\.yml/,
+        `${name}: the drift report must name the changed workflow file`);
+      assert.match(drifted.stderr, /rebase/, `${name}: the drift report must advise a rebase`);
+      assert.equal(drifted.log.filter(isBaseTipLookup).length, 1, `${name}: one base tip lookup`);
+    }
+
+    const nonWorkflowDrift = await run(
+      driftState({ baseChangedPaths: ["src/app.ts"] }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(nonWorkflowDrift.log.filter(isBaseWorkflowDiff).length, 1);
+    assert.equal(nonWorkflowDrift.log.filter(isGitPush).length, 1,
+      "a base that moved only non-workflow files must not block the review round");
+
+    const containedTip = await run(
+      driftState({ baseMergeBase: driftTip }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(containedTip.log.filter(isBaseWorkflowDiff).length, 0,
+      "a head that already contains the base tip needs no workflow diff");
+    requireBefore(containedTip.log, isBaseTipLookup, removeSkip,
+      "the drift gate must run before review-triggering label reconciliation");
+    requireBefore(containedTip.log, isBaseTipLookup, isGitPush,
+      "the drift gate must run before the synchronize push");
+    const containedNewTip = await run(
+      driftState({ prExists: false, baseMergeBase: driftTip }),
+      "jhw_pr_apply_new_pr_policy request",
+    );
+    requireBefore(containedNewTip.log, isBaseTipLookup, isGitPush,
+      "the new-PR drift gate must run before the first push");
+
+    const tipLookupFailure = await runResult(
+      driftState({ failBaseTipLookup: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(tipLookupFailure.code, 1, "a failed base tip lookup must stop with status 1");
+    assert.deepEqual(mutationCalls(tipLookupFailure.log), [],
+      "a failed base tip lookup must stop before any mutation");
+
+    for (const [name, state, command] of [
+      ["existing skip", driftState(), `jhw_pr_apply_existing_pr_policy skip ${currentHead}`],
+      ["new skip", driftState({ prExists: false }), "jhw_pr_apply_new_pr_policy skip"],
+    ]) {
+      const skipped = await run(state, command);
+      assert.equal(skipped.log.some(isBaseTipLookup), false, `${name}: skip mode must not run the drift gate`);
+    }
+    await writeFile(fixtureConfigPath, enabledReviewConfig.replace("  auto: true", "  auto: false"));
+    const autoDisabledNoGate = await runResult(
+      driftState(),
+      `jhw_pr_apply_existing_pr_policy auto ${currentHead}`,
+    );
+    const autoDisabledNewNoGate = await runResult(
+      driftState({ prExists: false }),
+      "jhw_pr_apply_new_pr_policy auto",
+    );
+    await writeFile(fixtureConfigPath, enabledReviewConfig);
+    for (const [name, result] of [["existing", autoDisabledNoGate], ["new", autoDisabledNewNoGate]]) {
+      assert.equal(result.code, 0, `${name}: auto=false must proceed without the drift gate`);
+      assert.equal(result.log.some(isBaseTipLookup), false, `${name}: auto=false must not run the drift gate`);
+    }
+
+    const fetchedTip = await run(
+      driftState({ baseMergeBase: driftTip, baseTipMissing: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(fetchedTip.log.filter(isBaseFetch).length, 1,
+      "a missing base tip object must be fetched exactly once");
+    assert.equal(fetchedTip.log.filter(isGitPush).length, 1);
+    const unfetchableTip = await runResult(
+      driftState({ baseMergeBase: driftTip, baseTipMissing: true, baseFetchLeavesTipMissing: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(unfetchableTip.code, 1, "a base tip still missing after one fetch must stop");
+    assert.equal(unfetchableTip.log.filter(isBaseFetch).length, 1);
+    assert.deepEqual(mutationCalls(unfetchableTip.log), []);
+
+    const autoFixDrift = await runResult(
+      driftState(),
+      [
+        "ROUND_EXPECTED_REVIEWERS=$'codex\\ngemini'; export ROUND_EXPECTED_REVIEWERS",
+        "EFFECTIVE_REVIEW_POLICY=request; export EFFECTIVE_REVIEW_POLICY",
+        "ship_auto_fix_push_ready codex=CLEAN gemini=FEEDBACK",
+      ].join("\n"),
+    );
+    assert.equal(autoFixDrift.code, 5, "the auto-fix push gate must stop on base workflow drift");
+    assert.match(autoFixDrift.stderr, /\.github\/workflows\/x\.yml/);
+    for (const policy of ["skip", "auto=false"]) {
+      const autoFixNoGate = await runResult(
+        driftState(),
+        [
+          "ROUND_EXPECTED_REVIEWERS=$'codex\\ngemini'; export ROUND_EXPECTED_REVIEWERS",
+          `EFFECTIVE_REVIEW_POLICY=${policy}; export EFFECTIVE_REVIEW_POLICY`,
+          "ship_auto_fix_push_ready codex=CLEAN gemini=FEEDBACK",
+        ].join("\n"),
+      );
+      assert.equal(autoFixNoGate.code, 0, `auto-fix ${policy}: the drift gate must be skipped`);
+      assert.equal(autoFixNoGate.log.some(isBaseTipLookup), false, `auto-fix ${policy}: no base tip lookup`);
+    }
+
+    const shallowMergeBase = await runResult(
+      driftState({ failBaseMergeBase: true, shallowRepository: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(shallowMergeBase.code, 1, "a merge-base failure must stop with status 1");
+    assert.match(shallowMergeBase.stderr, /shallow clone[^\n]*fetch --unshallow/,
+      "a shallow clone must get a specific unshallow instruction");
+    assert.deepEqual(mutationCalls(shallowMergeBase.log), []);
+    const fullMergeBase = await runResult(
+      driftState({ failBaseMergeBase: true }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(fullMergeBase.code, 1);
+    assert.doesNotMatch(fullMergeBase.stderr, /shallow/,
+      "a full clone merge-base failure must not claim a shallow clone");
+
+    const isReleaseTipLookup = (args) => args[0] === "git" && args[1] === "ls-remote" &&
+      args[4] === "refs/heads/release/v2";
+    const gateBeforeBaseEdit = await run(
+      driftState({ baseMergeBase: driftTip, prBase: "main" }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+      { JHW_PR_BASE: "release/v2" },
+    );
+    requireBefore(gateBeforeBaseEdit.log, isReleaseTipLookup, editBase,
+      "the drift gate must check the requested base before gh pr edit --base");
+    const gateBeforeRelabel = await run(
+      driftState({
+        baseMergeBase: driftTip,
+        prLabels: ["review:request"],
+        prHead: currentHead,
+        remoteBranchHead: currentHead,
+      }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.equal(gateBeforeRelabel.log.filter(isGitPush).length, 0,
+      "the fixture must take the unchanged ready-head label refresh path");
+    requireBefore(gateBeforeRelabel.log, isBaseTipLookup, removeRequestLabel,
+      "the drift gate must run before the review:request relabel");
+    await assertRealGitDriftGateKeepsCallerRepository(prText);
+    assert.match(prText,
+      /jhw_pr_base_workflow_drift_gate <base> <local head>[^\n]*PR base[^\n]*기본 브랜치가 아니면[^\n]*검사하지 않는다/,
+      "the gate description must state that it checks the PR base, not the default branch");
+    assert.match(prText, /- \*\*실패 처리\*\*[^\n]*rc 5[^\n]*auto-fix[^\n]*수정 전[^\n]*push/,
+      "the failure list must include the drift stop and its auto-fix window");
+    assert.match(prText,
+      /2\. \*\*PR 생성 또는 감지\*\*[\s\S]*?jhw_pr_base_workflow_drift_gate[^\n]*rc 5[^\n]*rebase[^\n]*`--no-review`[\s\S]*?3\. \*\*병렬 게이트 시작\*\*/,
+      "step 2 must explain the drift stop and the user's choices");
+    assert.match(prText, /6\. \*\*\(--auto-fix & FEEDBACK\)\*\*[^\n]*ship_auto_fix_push_ready[^\n]*rc 5/,
+      "step 6 must stop the auto-fix push on the drift status");
 
     await writeFile(
       fixtureConfigPath,
