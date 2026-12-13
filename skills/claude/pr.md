@@ -3052,7 +3052,7 @@ if (state.schema !== 3 || state.reviewer !== "gemini" || String(state.pr) !== pr
     ':(top,glob)**/*.pyw' ':(top,glob)**/*.pyd' ':(top,glob)**/*.so' || return 3
   # A symlink or submodule needs no extension to reach that import path, so any symlink (120000)
   # or submodule (160000) entry on either side, or any type change, also blocks the exclusion.
-  entries="$(git diff --raw --no-relative --no-renames "$ROUND_BASE_OID" "$ROUND_HEAD")" || return 3
+  entries="$(git diff --raw --no-relative --no-renames --ignore-submodules=none "$ROUND_BASE_OID" "$ROUND_HEAD")" || return 3
   ! grep -Eq '^:(120000|160000) |^:[0-7]{6} (120000|160000) |^:[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ T' \
     <<<"$entries" || return 3
   ship_workflow_exclude_unavailable gemini "$run_id" "$run_attempt"

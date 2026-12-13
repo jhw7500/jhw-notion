@@ -1000,8 +1000,9 @@ if (argv[0] === "diff" && argv[1] === "--quiet" && argv[2] === "--no-relative") 
 }
 
 if (argv[0] === "diff" && argv[1] === "--raw") {
-  if (argv.length !== 6 || argv[2] !== "--no-relative" || argv[3] !== "--no-renames" ||
-      argv[4] !== state.reviewedBaseOid || argv[5] !== state.reviewedHead) process.exit(2);
+  if (argv.length !== 7 || argv[2] !== "--no-relative" || argv[3] !== "--no-renames" ||
+      argv[4] !== "--ignore-submodules=none" || argv[5] !== state.reviewedBaseOid ||
+      argv[6] !== state.reviewedHead) process.exit(2);
   process.stdout.write(state.rawDiff || "");
   process.exit(0);
 }
@@ -6402,9 +6403,20 @@ async function main() {
       (await execFileAsync("git", args, { cwd: exclusionRepo, env: gitEnv })).stdout.trim();
     await fixtureGit("init", "-q");
     await fixtureGit("config", "diff.relative", "true");
+    await fixtureGit("config", "diff.ignoreSubmodules", "all");
     await fixtureGit("config", "user.name", "contract");
     await fixtureGit("config", "user.email", "contract@example.invalid");
     await fixtureGit("commit", "--allow-empty", "-qm", "base");
+    const checkExclusion = async (base, head, verdict, label) => {
+      const observed = await geminiCase({
+        comments: [geminiSticky({ head })],
+        env: {
+          JHW_TEST_PROCESS_ENV: gitEnv, JHW_TEST_CWD: nestedCwd, PATH: gitEnv.PATH,
+          ROUND_HEAD: head, ROUND_BASE_OID: base, GIT_LITERAL_PATHSPECS: "1",
+        },
+      });
+      assert.match(observed.stdout, verdict("provider_overloaded"), `subdirectory exclusion for ${label}`);
+    };
     for (const [path, verdict, linkTarget] of [
       [".github/workflows/review.yml", geminiKept],
       ["tools/module.py", geminiKept],
@@ -6422,14 +6434,20 @@ async function main() {
       await fixtureGit("add", "--", path);
       await fixtureGit("commit", "-qm", path);
       const head = await fixtureGit("rev-parse", "HEAD");
-      const observed = await geminiCase({
-        comments: [geminiSticky({ head })],
-        env: {
-          JHW_TEST_PROCESS_ENV: gitEnv, JHW_TEST_CWD: nestedCwd, PATH: gitEnv.PATH,
-          ROUND_HEAD: head, ROUND_BASE_OID: base, GIT_LITERAL_PATHSPECS: "1",
-        },
-      });
-      assert.match(observed.stdout, verdict("provider_overloaded"), `subdirectory exclusion for ${path}`);
+      await checkExclusion(base, head, verdict, path);
+    }
+    // A gitlink records a commit ID. Local fixture commits suffice without a submodule checkout.
+    const firstTarget = await fixtureGit("rev-parse", "HEAD^");
+    const secondTarget = await fixtureGit("rev-parse", "HEAD");
+    for (const [change, indexArgs] of [
+      ["add", ["--add", "--cacheinfo", "160000", firstTarget, "component"]],
+      ["update", ["--cacheinfo", "160000", secondTarget, "component"]],
+      ["delete", ["--force-remove", "--", "component"]],
+    ]) {
+      const base = await fixtureGit("rev-parse", "HEAD");
+      await fixtureGit("update-index", ...indexArgs);
+      await fixtureGit("commit", "-qm", `${change} gitlink`);
+      await checkExclusion(base, await fixtureGit("rev-parse", "HEAD"), geminiKept, `${change} gitlink`);
     }
     for (const [reason, text] of Object.entries(geminiErrors)) {
       assert.match((await geminiCase({ text })).stdout, geminiExcluded(reason),
