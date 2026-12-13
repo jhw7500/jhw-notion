@@ -231,7 +231,8 @@ shared fingerprint와 bootstrap을 확인해 확실한 미게시/게시 상태�
   등록하기 직전에 같은 namespace에서 회수한다. 세션 기록은 공용 세션 namespace, invocation
   기록은 그 entry가 쓰는 bootstrap 세대의 namespace가 대상이다. 평소에는 250ms 안에 후보를
   최대 4개 확인해 2개까지 회수하고, 기록이 960개(한도 1024개보다 64개 적은 값)를 넘으면
-  1.5초 동안 960개까지 회수한다. 같은 부팅에서 시작 시각이 일치하는 owner가 있거나 lease를
+  1.5초 안에서 남은 기록이 960개가 될 때까지 회수한다. 한도까지 쌓였어도 한 번에 회수하는
+  양은 최대 64개다. 같은 부팅에서 시작 시각이 일치하는 owner가 있거나 lease를
   쥔 프로세스가 남은 기록, 버려졌음을 증명하지 못한 생성 중 잔여물, 확인이 불확실한 기록은
   증거로 남긴다. 회수가 실패해도 entry는 실패하지 않으며, 등록 시 한도 검사가 그대로 판정한다.
 - 이미 쌓인 끝난 기록은 다음 경로로 정리한다. 현재 세대의 기록은 위 entry 회수가 호출마다
@@ -239,6 +240,11 @@ shared fingerprint와 bootstrap을 확인해 확실한 미게시/게시 상태�
   벗어난 뒤 `--prune --apply`로 정리한다. 첫 실행은 그 세대의 끝난 기록만 회수하고 세대는
   남기며, 끝난 기록이 남지 않은 다음 실행에서 세대를 제거한다. entry 회수가 없는 이전
   release로 rollback하면 현재 세대의 자동 회수도 함께 멈춘다.
+- 위 정리 경로에는 전제가 있다. 생성이나 retire 도중 끊겨 버려졌음을 증명하지 못한 잔여물
+  (`.creating.*`·`.retired.*`)이 어느 v2 namespace에든 하나라도 남아 있으면 `--prune`
+  (`--apply` 포함)과 `--activate-compatible`이 `DEPLOY_SESSION_INVALID`로 거부되고, entry
+  회수도 그 항목을 지우지 않는다. 이 잔여물을 정리하는 지원 명령은 없으므로 항목을 지우지
+  말고 보존한 채 수동으로 검토한다.
 
 v1에서 stable router를 처음 도입하는 운영 순서는 다음과 같다. 각 mutation 명령은 별도
 maintenance gate를 통과하며, Codex 설정 이행이 끝나지 않으면 bootstrap 이행을 거부한다.
