@@ -238,8 +238,10 @@ async function assertRealGitDriftGate(markdown) {
   const root = await mkdtemp(join(tmpdir(), "jhw-pr-real-drift-"));
   const shimDir = join(root, "shim");
   const gitLog = join(root, "git.log");
+  // Inherited GIT_* variables are dropped first: git exports an absolute GIT_DIR to rebase -x commands and hooks,
+  // which would point every fixture git call and the gate itself at the caller's repository.
   const env = {
-    ...process.env,
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_COUNT: "2",
@@ -276,10 +278,11 @@ async function assertRealGitDriftGate(markdown) {
     await git(seed, "push", "-q", "origin", "release/v2");
 
     let scenario = 0;
-    const runScenario = async (basePath, fromSubdir) => {
+    const runScenario = async (basePath, fromSubdir, { config = {}, gateEnv = {} } = {}) => {
       scenario += 1;
       const work = join(root, `work-${scenario}`);
       await git(root, "clone", "-q", "--branch", "release/v2", origin, work);
+      for (const [key, value] of Object.entries(config)) await git(work, "config", key, value);
       await commitFile(work, "src/feature.txt", `feature ${scenario}\n`, "feature");
       await commitFile(seed, basePath, `base advance ${scenario}\n`, `base advance ${scenario}`);
       await git(seed, "push", "-q", "origin", "release/v2");
@@ -293,7 +296,7 @@ async function assertRealGitDriftGate(markdown) {
       try {
         ({ stderr } = await execFileAsync("bash", ["-c", `${gateSource}\njhw_pr_base_workflow_drift_gate release/v2 ${head}`], {
           cwd: fromSubdir ? join(work, "src") : work,
-          env: { ...env, PATH: `${shimDir}:${process.env.PATH}`, REPO_NWO: "example/repo", JHW_TEST_GIT_LOG: gitLog },
+          env: { ...env, ...gateEnv, PATH: `${shimDir}:${process.env.PATH}`, REPO_NWO: "example/repo", JHW_TEST_GIT_LOG: gitLog },
         }));
       } catch (error) {
         code = Number.isInteger(error.code) ? error.code : 1;
@@ -314,6 +317,67 @@ async function assertRealGitDriftGate(markdown) {
     const subdirNonWorkflow = await runScenario("src/app.txt", true);
     assert.equal(subdirNonWorkflow.code, 0, "real git: a non-workflow base change must not stop the round");
     assert.equal(subdirNonWorkflow.fetches, 1);
+    // Settings that empty the porcelain --name-only list from a subdirectory must not hide the drift.
+    const relativeDrift = await runScenario(".github/workflows/review.yml", true, { config: { "diff.relative": "true" } });
+    assert.equal(relativeDrift.code, 5, "real git: diff.relative=true must not hide workflow drift from a subdirectory");
+    assert.match(relativeDrift.stderr, /\.github\/workflows\/review\.yml/);
+    const literalDrift = await runScenario(".github/workflows/review.yml", true, { gateEnv: { GIT_LITERAL_PATHSPECS: "1" } });
+    assert.equal(literalDrift.code, 5, "real git: an inherited GIT_LITERAL_PATHSPECS=1 must not hide workflow drift");
+    assert.match(literalDrift.stderr, /\.github\/workflows\/review\.yml/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// The real-git drift fixture runs with a decoy GIT_DIR, as git exports one to rebase -x commands and hooks
+// in a linked worktree, and must leave that repository untouched (#282).
+async function assertRealGitDriftGateKeepsCallerRepository(markdown) {
+  const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+  const root = await mkdtemp(join(tmpdir(), "jhw-pr-decoy-repo-"));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "decoy",
+    GIT_AUTHOR_EMAIL: "decoy@example.invalid",
+    GIT_COMMITTER_NAME: "decoy",
+    GIT_COMMITTER_EMAIL: "decoy@example.invalid",
+  };
+  const git = async (cwd, ...args) => (await execFileAsync(realGit, args, { cwd, env })).stdout.trim();
+  const victim = join(root, "victim");
+  const linked = join(root, "victim-linked");
+  const savedGitDir = process.env.GIT_DIR;
+  try {
+    await git(root, "init", "-q", "-b", "main", victim);
+    await writeFile(join(victim, "file.txt"), "victim\n");
+    await git(victim, "add", "--", "file.txt");
+    await git(victim, "commit", "-q", "-m", "victim");
+    await git(victim, "worktree", "add", "-q", "-b", "topic", linked);
+    const snapshot = async () => ({
+      mainHead: await git(victim, "symbolic-ref", "HEAD"),
+      linkedHead: await git(linked, "symbolic-ref", "HEAD"),
+      bare: await git(victim, "config", "--get", "core.bare"),
+      commits: await git(victim, "rev-list", "--all", "--count"),
+      remotes: await git(victim, "remote"),
+    });
+    const before = await snapshot();
+    assert.deepEqual(before, {
+      mainHead: "refs/heads/main", linkedHead: "refs/heads/topic", bare: "false", commits: "1", remotes: "",
+    }, "the decoy repository must start with one commit, no remotes and a non-bare config");
+    const gitDir = await git(linked, "rev-parse", "--absolute-git-dir");
+    let scenarioError;
+    try {
+      process.env.GIT_DIR = gitDir;
+      await assertRealGitDriftGate(markdown);
+    } catch (error) {
+      scenarioError = error;
+    } finally {
+      if (savedGitDir === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = savedGitDir;
+    }
+    assert.deepEqual(await snapshot(), before,
+      "an inherited GIT_DIR must not let the real-git drift fixture touch the caller's repository");
+    if (scenarioError) throw scenarioError;
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1072,10 +1136,13 @@ if (argv[0] === "rev-parse" && argv[1] === "--is-shallow-repository" && argv.len
   process.exit(0);
 }
 
-if (argv[0] === "diff" && argv[1] === "--name-only") {
-  const [mergeBase, tip, separator, ...paths] = argv.slice(2);
-  // Only top-anchored pathspecs are accepted: cwd-relative ones miss drift below the repository root.
-  if (mergeBase !== baseMergeBase() || tip !== baseTip() || separator !== "--" ||
+if (argv[0] === "diff-tree" && argv[1] === "-r" && argv[2] === "--name-only") {
+  const [mergeBase, tip, separator, ...paths] = argv.slice(3);
+  // Only the plumbing diff with top-anchored pathspecs and pathspec magic forced on is accepted:
+  // porcelain git diff honors diff.relative, cwd-relative pathspecs miss drift below the root,
+  // and an inherited GIT_LITERAL_PATHSPECS=1 turns :(top) into a literal path. Each empties the list.
+  if (process.env.GIT_LITERAL_PATHSPECS !== "0" ||
+      mergeBase !== baseMergeBase() || tip !== baseTip() || separator !== "--" ||
       paths.join(" ") !== ":(top).github/workflows :(top).github/workflow-config.yml") process.exit(2);
   const changed = (state.baseChangedPaths || []).filter((path) =>
     path.startsWith(".github/workflows/") || path === ".github/workflow-config.yml");
@@ -3144,7 +3211,7 @@ async function main() {
     const isBaseTipLookup = (args) => args[0] === "git" && args[1] === "ls-remote" &&
       args[4] === "refs/heads/main";
     const isBaseFetch = (args) => args[0] === "git" && args[1] === "fetch" && args[5] === "refs/heads/main";
-    const isBaseWorkflowDiff = (args) => args[0] === "git" && args[1] === "diff" && args[2] === "--name-only";
+    const isBaseWorkflowDiff = (args) => args[0] === "git" && args[1] === "diff-tree" && args[3] === "--name-only";
     const driftState = (overrides = {}) => baseState({
       prLabels: ["review:skip"],
       baseTipOid: driftTip,
@@ -3298,7 +3365,7 @@ async function main() {
       "the fixture must take the unchanged ready-head label refresh path");
     requireBefore(gateBeforeRelabel.log, isBaseTipLookup, removeRequestLabel,
       "the drift gate must run before the review:request relabel");
-    await assertRealGitDriftGate(prText);
+    await assertRealGitDriftGateKeepsCallerRepository(prText);
     assert.match(prText,
       /jhw_pr_base_workflow_drift_gate <base> <local head>[^\n]*PR base[^\n]*기본 브랜치가 아니면[^\n]*검사하지 않는다/,
       "the gate description must state that it checks the PR base, not the default branch");

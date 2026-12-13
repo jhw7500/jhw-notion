@@ -1585,7 +1585,9 @@ jhw_pr_base_workflow_drift_gate() {
   [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || { echo "base merge-base lookup failed" >&2; return 1; }
   [[ "$merge_base" != "$tip" ]] || return 0
   # :(top) anchors the pathspecs at the work tree root so a run from a subdirectory still sees the workflow files.
-  changed="$(git diff --name-only "$merge_base" "$tip" -- ':(top).github/workflows' ':(top).github/workflow-config.yml')" || {
+  # Plumbing diff-tree ignores porcelain diff config such as diff.relative, and GIT_LITERAL_PATHSPECS=0 keeps an
+  # inherited literal-pathspec setting from turning :(top) into a literal path; either would empty the list.
+  changed="$(GIT_LITERAL_PATHSPECS=0 git diff-tree -r --name-only "$merge_base" "$tip" -- ':(top).github/workflows' ':(top).github/workflow-config.yml')" || {
     echo "base workflow diff failed" >&2
     return 1
   }
