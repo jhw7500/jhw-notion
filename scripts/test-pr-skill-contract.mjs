@@ -1000,8 +1000,8 @@ if (argv[0] === "diff" && argv[1] === "--quiet" && argv[2] === "--no-relative") 
 }
 
 if (argv[0] === "diff" && argv[1] === "--raw") {
-  if (argv.length !== 5 || argv[2] !== "--no-renames" || argv[3] !== state.reviewedBaseOid ||
-      argv[4] !== state.reviewedHead) process.exit(2);
+  if (argv.length !== 6 || argv[2] !== "--no-relative" || argv[3] !== "--no-renames" ||
+      argv[4] !== state.reviewedBaseOid || argv[5] !== state.reviewedHead) process.exit(2);
   process.stdout.write(state.rawDiff || "");
   process.exit(0);
 }
@@ -6405,15 +6405,20 @@ async function main() {
     await fixtureGit("config", "user.name", "contract");
     await fixtureGit("config", "user.email", "contract@example.invalid");
     await fixtureGit("commit", "--allow-empty", "-qm", "base");
-    for (const [path, verdict] of [
+    for (const [path, verdict, linkTarget] of [
       [".github/workflows/review.yml", geminiKept],
       ["tools/module.py", geminiKept],
       ["docs/note.md", geminiExcluded],
+      ["docs/note-link", geminiKept, "note.md"],
     ]) {
       const base = await fixtureGit("rev-parse", "HEAD");
       const file = join(exclusionRepo, path);
       await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, "fixture\n");
+      if (linkTarget) {
+        await symlink(linkTarget, file);
+      } else {
+        await writeFile(file, "fixture\n");
+      }
       await fixtureGit("add", "--", path);
       await fixtureGit("commit", "-qm", path);
       const head = await fixtureGit("rev-parse", "HEAD");
