@@ -236,6 +236,127 @@ test('v2 activate-compatible rejects incompatible candidate without consumers',a
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
 });
 
+test('v2 activate publishes an incompatible candidate only while stopped and rollback restores its predecessor',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="detached-source";');
+  const candidate=await f.prepare();
+  assert.notEqual(releaseCompatibility({repositoryRoot:f.root,releaseId:candidate.releaseId}),before.compatibilityDigest);
+
+  const activated=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}});
+  assert.equal(activated.code,'DEPLOY_ACTIVATED');
+  assert.equal(activated.previousReleaseId,before.releaseId);
+  assert.equal(activated.releaseId,candidate.releaseId);
+  assert.equal(activated.inventory.before.clear,true);
+  assert.equal(activated.inventory.after.clear,true);
+  const selected=readActivation({repositoryRoot:f.root});
+  assert.equal(selected.version,2);
+  assert.equal(selected.releaseId,candidate.releaseId);
+  assert.equal(selected.predecessorActivationId,before.activationId);
+  const repeated=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}});
+  assert.equal(repeated.unchanged,true);
+  assert.equal(repeated.releaseId,candidate.releaseId);
+  const unchanged=readActivation({repositoryRoot:f.root});
+  assert.equal(unchanged.activationId,selected.activationId);
+  assert.equal(unchanged.predecessorActivationId,before.activationId);
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status']});
+  assert.equal(status.releaseId,candidate.releaseId);
+  assert.equal(status.recoveryPending,0);
+  assert.equal(status.inventory.clear,true);
+
+  const safetyUrl=new URL('./runtime-safety.mjs',import.meta.url).href;
+  const holderSource='import {acquireLease} from '+JSON.stringify(safetyUrl)+';const lease=acquireLease(process.argv[1],{shared:true});process.stdout.write("ready\\n");process.stdin.resume();process.stdin.on("end",()=>lease.close());';
+  const holder=spawn(process.execPath,['--input-type=module','-e',holderSource,
+    path.join(f.root,'.jhw-runtime/v2/bootstraps',selected.bootstrapId,'lease')],{stdio:['pipe','pipe','pipe']});
+  t.after(()=>{if(holder.exitCode===null)holder.kill('SIGKILL');});
+  assert.equal(String((await once(holder.stdout,'data'))[0]),'ready\n');
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--rollback'],phaseRunner:async()=>{}}),
+    {code:'DEPLOY_CONSUMERS_ACTIVE',reason:'orphan_generation_lease'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),selected);
+  holder.stdin.end();await once(holder,'exit');
+
+  const rolled=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--rollback'],phaseRunner:async()=>{}});
+  assert.equal(rolled.code,'DEPLOY_ROLLED_BACK');
+  assert.equal(rolled.releaseId,before.releaseId);
+  assert.equal((await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status']})).recoveryPending,0);
+});
+test('v2 stopped activation preserves current when a consumer is active or inventory is uncertain',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="detached-source";');
+  const candidate=await f.prepare();
+  const client=startClient(t,f);await client.ready();snapshotConsumer(f,client.child.pid);
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}}),{code:'DEPLOY_CONSUMERS_ACTIVE'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  client.child.stdin.end();await client.done;
+  fs.rmSync(path.join(f.procRoot,String(client.child.pid)),{recursive:true});
+
+  const uncertain=path.join(f.procRoot,'999');fs.mkdirSync(uncertain,{mode:0o700});
+  write(uncertain,'stat','999 (fixture) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n',0o600);
+  write(uncertain,'cmdline','jhw-control\0',0o600);
+  write(uncertain,'environ','',0o600);
+  fs.symlinkSync(f.root,path.join(uncertain,'cwd'));
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}}),{code:'DEPLOY_INVENTORY_UNCERTAIN'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status']});
+  assert.equal(status.releaseId,before.releaseId);
+  assert.equal(status.recoveryPending,0);
+});
+
+test('v2 candidate status classifies compatible and stopped releases without changing runtime state',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-status-compatible";');
+  const compatibleCandidate=await f.prepare();
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="v2-status-stopped";');
+  const stoppedCandidate=await f.prepare();
+  const currentPath=path.join(f.root,'.jhw-runtime/current');
+  const pointerBefore=fs.readlinkSync(currentPath);
+  const journalsRoot=path.join(f.root,'.jhw-runtime/v2/journals');
+  const journalsBefore=fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).sort():[];
+
+  const compatibleStatus=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',compatibleCandidate.releaseId]});
+  assert.deepEqual(compatibleStatus.candidate,{releaseId:compatibleCandidate.releaseId,activationMode:'compatible'});
+  const stoppedStatus=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',stoppedCandidate.releaseId]});
+  assert.deepEqual(stoppedStatus.candidate,{releaseId:stoppedCandidate.releaseId,activationMode:'stopped'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  assert.equal(fs.readlinkSync(currentPath),pointerBefore);
+  assert.deepEqual(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).sort():[],journalsBefore);
+});
+
+test('v2 candidate status rejects a stable router change without changing runtime state',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  const currentPath=path.join(f.root,'.jhw-runtime/current');const pointerBefore=fs.readlinkSync(currentPath);
+  fs.appendFileSync(path.join(f.root,'scripts/install-wiring.sh'),'\n# stable router changed\n');
+  const candidate=await f.prepare();
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]}),{code:'DEPLOY_COMPATIBILITY_MISMATCH',reason:'stopped_migration_required'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  assert.equal(fs.readlinkSync(currentPath),pointerBefore);
+  const journalsRoot=path.join(f.root,'.jhw-runtime/v2/journals');
+  assert.equal(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).filter(name=>name.startsWith('d-')).length:0,0);
+});
+
+test('v2 status and stopped activation reject a changed runtime entry router hash',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  const currentPath=path.join(f.root,'.jhw-runtime/current');const pointerBefore=fs.readlinkSync(currentPath);
+  fs.appendFileSync(path.join(f.root,'scripts/jhw-runtime-entry'),'\n# runtime entry changed\n');
+  const candidate=await f.prepare();
+  for(const argv of [['--status',candidate.releaseId],['--activate',candidate.releaseId]])
+    await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv,phaseRunner:async()=>{}}),
+      {code:'DEPLOY_COMPATIBILITY_MISMATCH',reason:'bootstrap_refresh_required'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  assert.equal(fs.readlinkSync(currentPath),pointerBefore);
+  const journalsRoot=path.join(f.root,'.jhw-runtime/v2/journals');
+  assert.equal(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).filter(name=>name.startsWith('d-')).length:0,0);
+});
+
 test('v2 publication EX performs no retained release payload reads',async t=>{
   const f=await v2Fixture(t);const a=startClient(t,f);await a.ready();snapshotConsumer(f,a.child.pid);
   write(f.root,'mcp-server/src/index.ts','export const generation="v2-no-ex-read";');const candidate=await f.prepare();
@@ -439,6 +560,46 @@ async function interruptedV2Pair(t,phase) {
   assert.equal(JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8')).status,'pending');
   return {f,candidate,journalDirectory,options};
 }
+async function interruptedStoppedV2Activation(t,phase) {
+  const f=await v2Fixture(t);const origin=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy='+JSON.stringify(phase)+';');
+  const candidate=await f.prepare();
+  const moduleUrl=new URL('./runtime-deploy.mjs',import.meta.url).href;
+  const childSource='import {runDeployment} from '+JSON.stringify(moduleUrl)+';const phase=async()=>{};phase.observe=value=>{if(value.phase===process.argv[1])process.exit(37)};await runDeployment({...JSON.parse(process.argv[2]),phaseRunner:phase});';
+  const options={repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate',candidate.releaseId]};
+  const result=spawnSync(process.execPath,['--input-type=module','-e',childSource,phase,JSON.stringify(options)],{encoding:'utf8',timeout:15000});
+  assert.equal(result.status,37,result.stderr);
+  const journals=fs.readdirSync(path.join(f.root,'.jhw-runtime/v2/journals')).filter(name=>name.startsWith('d-'));
+  assert.equal(journals.length,1);
+  const journalDirectory=path.join(f.root,'.jhw-runtime/v2/journals',journals[0]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8')).status,'pending');
+  return {f,candidate,journalDirectory,options,origin};
+}
+for(const phase of ['pointer_intent','pointer_renamed'])test(`stopped v2 activation recovers crash at ${phase}`,async t=>{
+  const interrupted=await interruptedStoppedV2Activation(t,phase);
+  const recovered=await runDeployment({...interrupted.options,phaseRunner:async()=>{}});
+  assert.equal(recovered.recovery.outcome,phase==='pointer_intent'?'pointer_not_published':'pointer_published');
+  assert.equal(recovered.previousReleaseId,interrupted.origin.releaseId);
+  const selected=readActivation({repositoryRoot:interrupted.f.root});
+  assert.equal(selected.releaseId,interrupted.candidate.releaseId);
+  assert.equal(selected.predecessorActivationId,interrupted.origin.activationId);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(interrupted.journalDirectory,'state.json'),'utf8')).status,'complete');
+  const status=await runDeployment({...interrupted.options,argv:['--status']});
+  assert.equal(status.recoveryPending,0);
+  assert.equal(status.inventory.clear,true);
+});
+test('stopped v2 activation refuses recovery with a different candidate and preserves the pending transition',async t=>{
+  const interrupted=await interruptedStoppedV2Activation(t,'pointer_intent');
+  write(interrupted.f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="different-candidate";');
+  const other=await interrupted.f.prepare();
+  await assert.rejects(runDeployment({...interrupted.options,argv:['--activate',other.releaseId],phaseRunner:async()=>{}}),
+    {code:'DEPLOY_RECOVERY_REQUIRED',reason:'pair_journal_target_mismatch'});
+  assert.deepEqual(readActivation({repositoryRoot:interrupted.f.root}),interrupted.origin);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(interrupted.journalDirectory,'state.json'),'utf8')).status,'pending');
+  const status=await runDeployment({...interrupted.options,argv:['--status']});
+  assert.equal(status.releaseId,interrupted.origin.releaseId);
+  assert.equal(status.recoveryPending,1);
+});
 for(const phase of ['pointer_intent','pointer_renamed'])test(`v2 pair journal recovers crash at ${phase}`,async t=>{
   const interrupted=await interruptedV2Pair(t,phase);
   const recovered=await runDeployment({...interrupted.options,phaseRunner:async()=>{}});

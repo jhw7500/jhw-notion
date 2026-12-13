@@ -21,6 +21,7 @@ function parse(argv) {
  if(!Array.isArray(argv)||argv.some(v=>typeof v!=='string'))fail('DEPLOY_ARGUMENTS_INVALID');
  if(argv.length===0)return {operation:'default'};
  if(argv.length===1&&['--prepare','--status','--rollback','--uninstall','--refresh-bootstrap','--migrate-codex-config','--help','-h'].includes(argv[0]))return {operation:argv[0].replace(/^--?/,'')};
+ if(argv.length===2&&argv[0]==='--status'&&RELEASE.test(argv[1]))return {operation:'status',releaseId:argv[1]};
  if(argv.length===1&&argv[0]==='--prune')return {operation:'prune',apply:false};
  if(argv.length===2&&argv[0]==='--prune'&&argv[1]==='--apply')return {operation:'prune',apply:true};
  if(argv.length===2&&argv[0]==='--activate-compatible'&&RELEASE.test(argv[1]))return {operation:'activate-compatible',releaseId:argv[1]};
@@ -571,14 +572,27 @@ function compatibleInventory({repositoryRoot,procRoot,fingerprint}) {
   if(!inventory.clear) throw Object.assign(new DeploymentError('DEPLOY_CONSUMERS_ACTIVE'),{inventory});
   return inventory;
 }
-function requireBootstrapGeneration({repositoryRoot,releaseId}) {
+function requireBootstrapGeneration({repositoryRoot,releaseId,version}) {
   const bootstrap=validateBootstrap({repositoryRoot});
+  if(version!==undefined&&bootstrap.version!==version)fail('DEPLOY_BOOTSTRAP_INVALID');
   const manifest=privateRead(path.join(repositoryRoot,'.jhw-runtime/releases',releaseId,'manifest.json'),{limit:32*1024*1024});
   for(const helper of bootstrap.files) {
     const entry=manifest.entries.find(item=>item.path==='scripts/'+helper.name);
     if(entry?.type!=='file'||entry.sha256!==helper.sha256||entry.mode!==helper.mode)
       fail('DEPLOY_COMPATIBILITY_MISMATCH','bootstrap_refresh_required');
   }
+}
+// Stopping sessions allows a new control implementation, but does not migrate
+// persisted records, reinstall the stable router, or rewrite HOME wiring.
+function verifyStoppedCandidate({repositoryRoot,home,origin,releaseId}) {
+  requireBootstrapGeneration({repositoryRoot,releaseId,version:2});
+  requireCompatibleWiringTopology({repositoryRoot,home,previous:origin,command:{operation:'activate',releaseId}});
+  const fixedPaths=new Set(['mcp-server/src/control/runtime-compatibility.json',
+    'scripts/install-wiring.sh','scripts/install-config.mjs','scripts/jhw-control-hook']);
+  const contracts=id=>privateRead(path.join(repositoryRoot,'.jhw-runtime/releases',id,'manifest.json'),
+    {limit:32*1024*1024}).entries.filter(entry=>fixedPaths.has(entry.path));
+  if(!sameJson(contracts(origin.releaseId),contracts(releaseId)))
+    fail('DEPLOY_COMPATIBILITY_MISMATCH','stopped_migration_required');
 }
 // Validate the typed Tool surface without importing mutable SDK files at runtime.
 function validMcpTool(tool) {
@@ -1032,13 +1046,20 @@ export function reconcilePairJournal({repositoryRoot,journalDirectory}) {
   fail('DEPLOY_RECOVERY_REQUIRED','pair_journal_identity_changed');
 }
 
-function reconcilePairJournals(repositoryRoot) {
+function reconcilePairJournals(repositoryRoot, requestedReleaseId) {
   const journals=pairJournalRoot(repositoryRoot);
   const names=fs.readdirSync(journals).filter(name=>/^d-[a-f0-9]{32}$/.test(name)).sort();
   const pending=[];
   for(const name of names){const directory=path.join(journals,name);let parsed;try{parsed=readRuntimeJournalV2({repositoryRoot,journalDirectory:directory});}catch{fail('DEPLOY_RECOVERY_REQUIRED','pair_journal_unverified');}if(parsed.state.status==='pending')pending.push(directory);}
   if(pending.length>1)fail('DEPLOY_RECOVERY_REQUIRED','multiple_pair_journals');
-  return pending.length?reconcilePairJournal({repositoryRoot,journalDirectory:pending[0]}):null;
+  if(!pending.length)return null;
+  if(requestedReleaseId){
+    const {state}=readRuntimeJournalV2({repositoryRoot,journalDirectory:pending[0]});
+    if(state.operation!=='activate'||state.candidate?.releaseId!==requestedReleaseId)
+      fail('DEPLOY_RECOVERY_REQUIRED','pair_journal_target_mismatch');
+    return {...reconcilePairJournal({repositoryRoot,journalDirectory:pending[0]}),previousReleaseId:state.origin.releaseId};
+  }
+  return reconcilePairJournal({repositoryRoot,journalDirectory:pending[0]});
 }
 function pendingRuntimeJournals(repositoryRoot) {
   const journals=path.join(repositoryRoot,'.jhw-runtime/v2/journals');if(!exists(journals))return [];
@@ -1054,7 +1075,7 @@ function hasManagedInvocationStore(repositoryRoot) {
   return exists(path.join(repositoryRoot,'.jhw-runtime/v2/managed-invocations'));
 }
 
-export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,managedScope=null}) {
+export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,stopped=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,managedScope=null}) {
   const runtime=path.join(repositoryRoot,'.jhw-runtime');
   let writer;let admission;let publication;let evidence;let publicationEvidence;let directory;let logFd;let state;let journalCandidate;let validationDirectory;
   try {
@@ -1062,9 +1083,24 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     if(managedScope!==null)requireManagedScope(managedScope,repositoryRoot);
     else if(hasManagedInvocationStore(repositoryRoot))fail('DEPLOY_MANAGED_MODE_REQUIRED');
     if(pending(runtime).length)fail('DEPLOY_RECOVERY_REQUIRED','deployment_journal_pending');
-    const recovery=reconcilePairJournals(repositoryRoot);
+    let quietBefore;
+    if(stopped){
+      if(rollback||managedScope!==null)fail('DEPLOY_ARGUMENTS_INVALID');
+      requireStoppedTransition(repositoryRoot,procRoot);
+      admission=acquireLease(path.join(runtime,'admission.lock'),{create:true});
+      quietBefore=requireStoppedTransition(repositoryRoot,procRoot);
+    }
+    const recovery=reconcilePairJournals(repositoryRoot,stopped?releaseId:undefined);
     const origin=readActivation({repositoryRoot});
     if(origin?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
+    if(stopped){
+      validateRelease({repositoryRoot,releaseId});
+      verifyStoppedCandidate({repositoryRoot,home,origin,releaseId});
+      if(origin.releaseId===releaseId){
+        return {code:'DEPLOY_ACTIVATED',releaseId,previousReleaseId:recovery?.previousReleaseId??origin.releaseId,unchanged:true,
+          predecessorAvailable:origin.predecessorActivationId!==null,inventory:{before:quietBefore,after:quietBefore},recovery};
+      }
+    }
     let candidate;
     if(rollback)candidate=selectPairRollbackTarget({repositoryRoot,current:origin,deployLease:writer}).pair;
     else {
@@ -1082,7 +1118,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const compatible=candidate.compatibilityDigest===origin.compatibilityDigest;
     if(managedScope!==null&&!compatible)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
     if(active&&!compatible)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
-    if(!compatible&&!rollback)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
+    if(!compatible&&!rollback&&!stopped)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
     state={version:2,kind:'pair',status:'pending',operation:rollback?'rollback':'activate',phase:'prepared',origin,
       candidate,destination:null,witness:null,outcome:null};
     journalCandidate=createPairJournalCandidate(repositoryRoot,state);directory=journalCandidate.staging;
@@ -1099,11 +1135,17 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     if(managedScope!==null&&!contractCompatible)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
     if(active&&!contractCompatible)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
     if(!contractCompatible&&!rollback)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
+    const stoppedRollback=rollback&&(!compatible||!contractCompatible);
+    if(stoppedRollback){
+      requireStoppedTransition(repositoryRoot,procRoot);
+      admission=acquireLease(path.join(runtime,'admission.lock'),{create:true});
+      requireStoppedTransition(repositoryRoot,procRoot);
+    }
     const prepared=preparePairActivation({repositoryRoot,pair:candidate,expectedCurrent:origin,rollback,deployLease:writer});
     directory=publishPairJournal(journalCandidate);
     const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,managedScope});
     publicationEvidence=before.prepared;
-    if(managedScope===null&&rollback&&(!active||!compatible||!contractCompatible)){
+    if(managedScope===null&&rollback&&!stoppedRollback&&!active){
       admission=acquireLease(path.join(runtime,'admission.lock'),{create:true});
       const quiet=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
       if(pairRows(repositoryRoot).roots.length)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
@@ -1111,12 +1153,14 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     }
     let started;let current;let processes;let roots;
     publication=acquireLease(path.join(runtime,'publication.lock'),{create:true});
+    let quietAtPublication;
     try {
       started=process.hrtime.bigint();
       phaseRunner.observe?.({phase:'publication_acquired',exclusive:true,elapsedNs:'0'});
       processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope});
       try{roots=requirePreparedRootMembership(before.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared:publicationEvidence,observer:phaseRunner.observe}));}
       catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
+      if(stopped||stoppedRollback)quietAtPublication=requireStoppedTransition(repositoryRoot,procRoot);
       current=publishPreparedActivation({repositoryRoot,destination:prepared,expectedCurrent:origin,evidence,publicationLease:publication,journalDirectory:directory,publicationStartedNs:started,
         onPointerIntent:(destination,intent)=>{
           if(!intent?.witness)fail('DEPLOY_RECOVERY_REQUIRED','pointer_identity_unavailable');
@@ -1138,6 +1182,8 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     if(logFd!==undefined){fs.fsyncSync(logFd);fs.closeSync(logFd);logFd=undefined;}
     phaseRunner.observe?.({phase:'log_fsync_complete',exclusive:false,elapsedNs:String(process.hrtime.bigint()-started)});
     recordDeploymentRetention({repositoryRoot,journalDirectory:directory});
+    if(stopped)return {code:'DEPLOY_ACTIVATED',releaseId:current.releaseId,previousReleaseId:origin.releaseId,
+      predecessorAvailable:true,inventory:{before:quietBefore,after:quietAtPublication},recovery};
     return {code:rollback?'DEPLOY_ROLLED_BACK':'DEPLOY_COMPATIBLE_ACTIVATED',releaseId:current.releaseId,
       previousReleaseId:origin.releaseId,predecessorAvailable:current.predecessorActivationId!==null,
       inventory:{before:{...before,processes},after:{roots,processes}},existingSessionsPreserved:true,recovery};
@@ -1354,7 +1400,7 @@ function transitionEqual(a,b) {
  return JSON.stringify(ordered(a))===JSON.stringify(ordered(b));
 }
 function requireStoppedTransition(repositoryRoot,procRoot) {
- requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
+ const inventory=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
  if(inspectSessionBindings({repositoryRoot}).some(row=>row.live)||inspectSessionBindingsV2({repositoryRoot}).some(row=>row.live))
   fail('DEPLOY_CONSUMERS_ACTIVE','stopped_transition_required');
  const generations=path.join(repositoryRoot,'.jhw-runtime/v2/bootstraps');
@@ -1368,6 +1414,7 @@ function requireStoppedTransition(repositoryRoot,procRoot) {
    }parent.verify();
   }finally{parent.close();}
  }
+ return inventory;
 }
 function transitionObserver(phaseRunner,phase) {
  const result=phaseRunner.observe?.({phase,exclusive:true});if(result?.then)fail('DEPLOY_ARGUMENTS_INVALID');
@@ -1664,7 +1711,7 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
    requireManagedScope(managedScope,repositoryRoot);
    return {code:'DEPLOY_USAGE',commands:['--prepare','--status','--activate-compatible RELEASE_ID','--rollback','--prune','--prune --apply']};
   }
-  return {code:'DEPLOY_USAGE',commands:['--prepare','--status','--activate-compatible RELEASE_ID','--activate RELEASE_ID','--activate RELEASE_ID --adopt-from LEGACY_CHECKOUT','--activate RELEASE_ID --guard-observe','--rollback','--uninstall','--refresh-bootstrap','--migrate-codex-config','--prune','--prune --apply']};
+  return {code:'DEPLOY_USAGE',commands:['--prepare','--status','--status RELEASE_ID','--activate-compatible RELEASE_ID','--activate RELEASE_ID','--activate RELEASE_ID --adopt-from LEGACY_CHECKOUT','--activate RELEASE_ID --guard-observe','--rollback','--uninstall','--refresh-bootstrap','--migrate-codex-config','--prune','--prune --apply']};
  }
  if(typeof repositoryRoot!=='string'||!path.isAbsolute(repositoryRoot)||typeof home!=='string'||!path.isAbsolute(home))fail('DEPLOY_ARGUMENTS_INVALID');
  const inventoryOptions={repositoryRoot,procRoot,excludePids:[process.pid]};
@@ -1680,7 +1727,7 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
  if(exists(runtime)&&!['status','migrate-codex-config','prune'].includes(command.operation)) {
   const pendingV2=pendingRuntimeJournals(repositoryRoot);
   if(command.operation==='activate'&&pendingV2.length===1&&pendingV2[0].kind==='initial-install')return recoverInitialInstallation({repositoryRoot,home,procRoot,environment,phaseRunner,phaseTimeoutMs},command.releaseId);
-  const pairRecoveryOwner=['activate-compatible','rollback'].includes(command.operation)&&pendingV2.length>0&&pendingV2.every(item=>item.kind==='pair');
+  const pairRecoveryOwner=['activate','activate-compatible','rollback'].includes(command.operation)&&pendingV2.length>0&&pendingV2.every(item=>item.kind==='pair');
   const bootstrapRecoveryOwner=managedScope===null&&['refresh-bootstrap','rollback'].includes(command.operation)&&pendingV2.length===1&&pendingV2[0].kind==='bootstrap-migration';
   if(bootstrapRecoveryOwner)return recoverBootstrapTransition({repositoryRoot,home,procRoot,environment,phaseRunner,phaseTimeoutMs},command.operation==='refresh-bootstrap'?'upgrade':'legacy-rollback');
   if(pendingV2.length&&!pairRecoveryOwner&&!bootstrapRecoveryOwner)fail('DEPLOY_RECOVERY_REQUIRED','pair_journal_pending');
@@ -1734,6 +1781,11 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
    return {...result,inventory:{before,after}};
   } finally {prunePublication?.close();pruneAdmission?.close();pruneWriter?.close();evidence?.close();}
  }
+ if(command.operation==='activate'&&exists(runtime)&&readActivation({repositoryRoot})?.version===2){
+  if(command.adoptFrom)fail('DEPLOY_ARGUMENTS_INVALID','adopt_requires_first_activation');
+  if(command.guardObserve)fail('DEPLOY_ARGUMENTS_INVALID','stopped_pair_guard_transition_unsupported');
+  return runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId:command.releaseId,stopped:true,phaseRunner,phaseTimeoutMs,managedScope});
+ }
  if(command.operation==='activate-compatible') {
   const current=exists(runtime)?readActivation({repositoryRoot}):null;
   if(current?.version===2)return runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId:command.releaseId,rollback:false,phaseRunner,phaseTimeoutMs,managedScope});
@@ -1743,7 +1795,15 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
   const inventory=managedScope===null?inspectConsumers(inventoryOptions):
    deploymentProcessInventory({repositoryRoot,roots:pairRows(repositoryRoot).roots,managedScope});
   const current=exists(runtime)?readActivation({repositoryRoot}):null;
-  return {code:'DEPLOY_STATUS',advisory:true,releaseId:current?.releaseId??null,predecessorAvailable:current?.predecessorActivationId!==null&&current!==null,recoveryPending:pending(runtime).length+pendingPairJournalCount(repositoryRoot),inventory};
+  let candidate;
+  if(command.releaseId){
+   if(managedScope!==null||hasManagedInvocationStore(repositoryRoot))fail('DEPLOY_MANAGED_MODE_REQUIRED');
+   if(current?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
+   const digest=releaseCompatibility({repositoryRoot,releaseId:command.releaseId});
+   verifyStoppedCandidate({repositoryRoot,home,origin:current,releaseId:command.releaseId});
+   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped'};
+  }
+  return {code:'DEPLOY_STATUS',advisory:true,...(candidate?{candidate}:{}),releaseId:current?.releaseId??null,predecessorAvailable:current?.predecessorActivationId!==null&&current!==null,recoveryPending:pending(runtime).length+pendingPairJournalCount(repositoryRoot),inventory};
  }
  if(command.operation==='default'&&existingInstallation(repositoryRoot,home))return {code:'DEPLOY_EXPLICIT_ACTIVATION_REQUIRED',next:['--prepare','--activate RELEASE_ID']};
  if(command.operation==='prepare')return {code:'DEPLOY_PREPARED',...await prepareRelease({repositoryRoot,build})};

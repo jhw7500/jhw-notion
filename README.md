@@ -59,11 +59,12 @@ control/hook link 또는 지원 TUI 설정 파일이 하나라도 있으면 buil
 |---|---|
 | `./install.sh --prepare` | private stage에서 `npm ci`와 build를 수행하고 immutable release를 검증·보존한다. live pointer와 HOME은 그대로다. source 입력(`skills`, `mcp-server/src`, `mcp-server/scripts` 등) 아래에 git이 무시하는 파일이 있으면 `DEPLOY_SOURCE_INVALID` / `ignored_source_files`로 거부한다. 검사는 복사·build 전에 하고 build 뒤에 다시 한다(`.git`·`.ai`·`.superpowers`·`node_modules`·`dist` 아래는 release에서 빠지므로 대상이 아니다). 추적되지 않았지만 무시되지 않은 파일은 release에 복사되고 `dirty: true`로 보고된다. git은 빈 무시 디렉터리를 나열하지 않으므로, 비어 있거나 내용이 모두 제외 이름(`node_modules` 등) 아래에 있는 무시 디렉터리는 거부되지 않고 `dirty`에도 반영되지 않은 채 빈 디렉터리로 release에 복사된다. 인자 없는 첫 설치도 같은 staged build를 거치므로 같은 검사를 받는다. |
 | `./install.sh --status` | 선택된 release, predecessor 유무, pending recovery 수와 `tui`·`app_server`·`legacy`·`managed` 집계만 반환하는 advisory 조회다. |
+| `./install.sh --status RELEASE_ID` | 기존 v2 설치에서 보존된 후보의 지문과 정지 전환의 정적 조건을 검사하고 `candidate.activationMode`를 반환한다. |
 | `./install.sh --activate-compatible RELEASE_ID` | v2에서는 release와 bootstrap 세대의 검증된 pair를 게시한다. 기존 bound root는 원래 pair를 유지하며, 신규 root만 새 pair를 선택한다. 후보 검증 뒤 publication exclusive 구간에서는 봉인한 root/process 증거와 pointer만 다시 확인한다. |
-| `./install.sh --activate RELEASE_ID` | 두 번의 consumer inventory와 exclusive admission을 통과한 정확한 retained release만 활성화한다. |
-| `./install.sh --activate RELEASE_ID --guard-observe` | 기존 managed 설치를 명시적 host 관찰 모드로 전환한다. 현재 배선을 먼저 검증하고 Claude·Codex 네 이벤트를 배선한 뒤 private policy를 마지막에 게시한다. 첫 설치와 `--adopt-from` 조합은 거부한다. 이미 관찰 모드면 일반 activate와 같다. |
+| `./install.sh --activate RELEASE_ID` | consumer가 없음을 확인하고 exclusive admission을 유지한 채 지정한 retained release를 활성화한다. |
+| `./install.sh --activate RELEASE_ID --guard-observe` | 기존 managed v1 설치를 명시적 host 관찰 모드로 전환한다. 현재 배선을 먼저 검증하고 Claude·Codex 네 이벤트를 배선한 뒤 private policy를 마지막에 게시한다. 첫 설치와 `--adopt-from` 조합은 거부한다. 이미 관찰 모드면 일반 activate와 같다. |
 | `./install.sh --activate RELEASE_ID --adopt-from LEGACY_CHECKOUT` | 첫 managed activation 전용. 같은 저장소의 다른 checkout(정규 절대경로, 같은 git common dir)이 남긴 legacy 설치를 넘겨받는다. 그 checkout을 정확히 가리키는 legacy 링크와 `node <LEGACY_CHECKOUT>/mcp-server/dist/index.js` MCP 항목만 adopt하며 env 키는 보존하고, 이 release에 없는 이름의 legacy Codex 링크는 제거한다(실패 시 preimage로 복원). 두 checkout 모두 consumer가 없어야 한다. 보존된 기본값 외 env는 이후 `--uninstall`에서 항목과 함께 사라지므로 재설치 뒤 다시 입력해야 한다. |
-| `./install.sh --rollback` | v2의 검증된 predecessor pair를 게시한다. 호환되는 live bound root는 계속 원래 pair를 사용한다. 최초 v1→v2 이행을 되돌리는 경우에만 consumer가 없는 정지 상태에서 migration anchor의 v1 current와 원래 bootstrap을 함께 복원한다. |
+| `./install.sh --rollback` | v2의 검증된 predecessor pair를 게시한다. 호환되는 live bound root는 계속 원래 pair를 사용한다. 비호환 predecessor로 돌아가거나 최초 v1→v2 이행을 되돌릴 때는 소비자를 정지한다. 최초 이행의 rollback은 migration anchor의 v1 current와 원래 bootstrap을 함께 복원한다. |
 | `./install.sh --uninstall` | 확인된 installer-owned HOME wiring만 제거한다. release, activation, `current`, bootstrap, recovery evidence는 보존한다. 결과의 `envDropped`는 제거된 jhw-notion MCP 항목에 사용자 env가 있던 adapter 이름만 나열한다(값·경로 없음). Codex의 기본 `JHW_RUNTIME_SESSION_BINDING` 전달만 제거된 경우는 사용자 env 손실로 보고하지 않는다. 선택된 release의 wiring 라이브러리가 이 구분보다 오래되어 제거 여부를 알 수 없으면 `envDropped`는 `null`이다. |
 | `./install.sh --refresh-bootstrap` | v1 managed 설치에서 현재 release가 runtime generation 2를 선언할 때 consumer가 없는 정지 상태로 stable router와 첫 bootstrap 세대를 설치한다. 이미 v2이고 current pair가 정확하면 `unchanged: true`인 검증 no-op이다. |
 | `./install.sh --migrate-codex-config` | 기존 managed Codex 항목 하나에 `JHW_RUNTIME_SESSION_BINDING` 전달을 추가한다. 사용자 `env_vars`와 env child table은 보존하며 중복·금지 loader 변수·모호한 TOML은 변경 전에 거부한다. |
@@ -168,6 +169,20 @@ Markdown의 내용 변경을 허용한다. 파일 경로·종류·권한과 모�
 default와 세션 binding은 유지한다. 비호환 변경은 그 변경에 별도로 지원되는 정지 이행
 경로가 있을 때만 해당 절차를 따르며, 지원 경로가 없으면 활성화하지 않는다.
 
+### 기존 v2 설치에서 정지 배포하기
+
+기존 릴리스가 보관된 관리 checkout에서 실행한다. 설치기의 `./install.sh --help` 출력에 `--status RELEASE_ID`가 있어야 한다.
+
+1. `./install.sh --prepare`의 `releaseId` 전체를 기록한다. 이미 준비한 후보를 배포할 때는 그 ID를 그대로 사용한다.
+2. 세션 종료 전에 `./install.sh --status RELEASE_ID`를 실행하고 현재 `releaseId`도 기록한다. `candidate.activationMode`가 `compatible`이면 `--activate-compatible RELEASE_ID`를 사용할 수 있다. `stopped`이면 아래 정지 절차를 따른다. 이 조회는 설치된 stable router, Codex 링크 구성, wiring 스크립트 및 영속 계약 선언을 확인한다. 실제 MCP 초기화와 도구 계약 검사는 활성화 시 수행한다.
+3. 유지보수 시간에 소비자 세션을 종료하고 `./install.sh --status`에서 `inventory.clear: true`, `inventory.uncertain: 0`, `recoveryPending: 0`을 확인한다.
+4. `./install.sh --activate RELEASE_ID`에 1단계의 전체 ID를 전달한다. 설치기는 exclusive admission을 유지하고 게시 직전에 소비자를 다시 확인한다. `DEPLOY_ACTIVATED` 뒤 `./install.sh --status`의 `releaseId`가 후보와 같고 `predecessorAvailable: true`, `recoveryPending: 0`인지 확인한다.
+5. 이전 버전으로 복원하려면 같은 정지 상태에서 `./install.sh --rollback`을 실행한다. `DEPLOY_ROLLED_BACK` 뒤 `--status`의 `releaseId`가 2단계에서 기록한 ID와 같고 `recoveryPending: 0`인지 확인한 뒤 세션을 재개한다.
+
+정지 활성화 도중 중단됐으면 세션을 정지한 상태에서 같은 후보 ID로 `--activate`를 다시 실행한다. 설치기가 해당 v2 게시 기록과 포인터의 일치를 확인해 복구한다. 다른 후보의 기록이나 검증할 수 없는 기록으로 `DEPLOY_RECOVERY_REQUIRED`가 나오면 유지보수 상태와 기록을 보존한다. 같은 release가 이미 선택됐으면 기존 predecessor를 유지한다.
+
+### 세대와 MCP 계약 검증
+
 선언이 없거나 generation 1인 release는 기존 지문 계산을 유지하며 generation 2 release와
 공존 전환하지 않는다. 이미 managed v1 설치가 generation 2 release를 처음 선택하는 경우에는
 consumer를 정지한 뒤 일반 `--activate`, `--migrate-codex-config`, `--refresh-bootstrap`
@@ -267,7 +282,8 @@ maintenance gate를 통과하며, Codex 설정 이행이 끝나지 않으면 boo
 | managed v1 → generation 2 최초 이행 | `--activate` → `--migrate-codex-config` → `--refresh-bootstrap` | 정지 필수 |
 | generation 2 세대 helper 내용 변경, compatibility/MCP 계약 동일 | `--activate-compatible RELEASE_ID` | 허용. 기존 root는 원래 pair 유지 |
 | compatibility/MCP 계약이 같은 v2 predecessor | `--rollback` | 허용. 기존 root는 원래 pair 유지 |
-| 공유 영속 계약, stable router, wiring, deploy, dependency 변경 | 호환 전환 거부. 해당 변경의 별도 정지 이행 경로가 있을 때만 적용 | 허용하지 않음 |
+| 지문이 다르고 정지 전환의 router·wiring·영속 계약 및 MCP 검사를 통과한 v2 후보 | `--activate RELEASE_ID`, 복원은 `--rollback` | 정지 필수 |
+| 공유 영속 계약 선언, stable router, host wiring 변경 | 별도 이행 절차 필요 | 정지 배포 대상에서 제외 |
 | 최초 v2 pair → migration anchor의 v1 복원 | `--rollback` | 정지 필수 |
 
 bootstrap 세대는 current, 즉시 predecessor, live root/invocation, pending journal, 최초 이행
