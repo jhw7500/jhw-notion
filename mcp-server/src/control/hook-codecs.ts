@@ -64,6 +64,14 @@ const claudeMcpServer = z.object({
   source: coordinate(64),
 }).strict().optional();
 
+// Observed on both sides of a Claude Code 2.1.346 tool call.
+const claudeToolModelMetadata = {
+  model: coordinate(255).optional(),
+  context_window: z.object({
+    context_window_size: z.number().int().positive().safe(),
+  }).strict().optional(),
+};
+
 // Keep the two native schema sets distinct. Task 2 can refine one adapter from
 // recorded fixtures without silently widening the other adapter's parser.
 // Claude Code 2.1.246 documents these optional common hook fields. Agent
@@ -82,6 +90,7 @@ const ClaudeUserPromptSubmitSchema = z.object({
 const ClaudePreToolUseSchema = z.object({
   session_id: coordinate(255),
   ...claudeCommonMetadata,
+  ...claudeToolModelMetadata,
   transcript_path: transcriptPath.optional(),
   cwd,
   hook_event_name: z.literal("PreToolUse"),
@@ -93,6 +102,7 @@ const ClaudePreToolUseSchema = z.object({
 const ClaudePostToolUseSchema = z.object({
   session_id: coordinate(255),
   ...claudeCommonMetadata,
+  ...claudeToolModelMetadata,
   transcript_path: transcriptPath.optional(),
   cwd,
   hook_event_name: z.literal("PostToolUse"),

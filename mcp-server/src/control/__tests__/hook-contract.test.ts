@@ -154,6 +154,29 @@ describe("recorded native hook contracts", () => {
     }
   });
 
+  it("accepts Claude Code 2.1.346 tool model and context window metadata without changing the Guard event", async () => {
+    const { claudeHookCodec, codexHookCodec } = await loadCodecs();
+    const model = "claude-opus-5-5";
+    const context_window = { context_window_size: 1_000_000 };
+    for (const event of ["PreToolUse", "PostToolUse"] as const) {
+      const fixture = event === "PreToolUse" ? "pre-tool-edit" : "post-tool-edit";
+      const native = fixtureJson("claude", fixture);
+      const expected = claudeHookCodec.decode(event, native);
+      for (const metadata of [{ model }, { context_window }, { model, context_window }]) {
+        expect(claudeHookCodec.decode(event, { ...native, ...metadata })).toEqual(expected);
+      }
+      for (const metadata of [
+        { model: 1 }, { model: "" }, { context_window: {} },
+        { context_window: { context_window_size: -1 } },
+        { context_window: { context_window_size: 1.5 } },
+        { context_window: { ...context_window, unknown: true } },
+      ]) {
+        expect(() => claudeHookCodec.decode(event, { ...native, ...metadata })).toThrow();
+      }
+      expect(() => codexHookCodec.decode(event, { ...fixtureJson("codex", fixture), context_window })).toThrow();
+    }
+  });
+
   it("catches Claude MCP server metadata rejection without treating it as Guard authority", async () => {
     const codecs = await loadCodecs();
     const recorded = fixtureJson("claude", "pre-tool-mcp");
