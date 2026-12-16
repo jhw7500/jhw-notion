@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -121,6 +121,45 @@ test('prepared skill directories are sealed against runtime state creation witho
   assert.equal(fs.existsSync(path.join(skillRoot, 'codex/jhw-task/.omx')), false);
   assert.deepEqual(store.validateRelease({ repositoryRoot: root, releaseId: result.releaseId }), result);
   assert.equal(fs.statSync(path.join(root, 'skills/codex/jhw-task')).mode & 0o777, 0o755);
+});
+
+test('installed OMX hooks keep automatic state outside the release', {
+  skip: process.env.RUN_OMX_HOOK_TEST !== '1' && 'requires installed oh-my-codex',
+}, async t => {
+  assert.notEqual(process.getuid(), 0, 'run the hook test as a non-root user');
+  const root = fixture(t);
+  const release = await prepare(root);
+  const hook = path.join(command(root, 'npm', ['root', '-g']), 'oh-my-codex/dist/scripts/codex-native-hook.js');
+  assert.ok(fs.statSync(hook).isFile());
+  const home = path.join(root, 'home');
+  const codex = path.join(home, '.codex');
+  const skills = path.join(codex, 'skills');
+  fs.mkdirSync(skills, {recursive: true});
+  const link = path.join(skills, 'jhw-task');
+  fs.symlinkSync(path.join(releasePath(root, release), 'skills/codex/jhw-task'), link);
+  for (const event of ['PreToolUse', 'SessionStart']) {
+    const project = path.join(root, event);
+    fs.mkdirSync(project);
+    for (const cwd of [project, link]) {
+      const details = event === 'PreToolUse'
+        ? {tool_name: 'Read', tool_input: {file_path: path.join(link, 'SKILL.md')}}
+        : {source: 'startup'};
+      const result = spawnSync(process.execPath, [hook], {
+        cwd, env: {HOME: home, CODEX_HOME: codex, PATH: process.env.PATH},
+        input: JSON.stringify({session_id: randomUUID(), cwd, hook_event_name: event, ...details}),
+        encoding: 'utf8', timeout: 20000,
+      });
+      if (result.error) throw result.error;
+      assert.equal(result.signal, null);
+      if (cwd === project) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.ok(fs.statSync(path.join(project, '.omx/state')).isDirectory());
+      } else {
+        assert.equal(fs.existsSync(path.join(link, '.omx')), false);
+        assert.deepEqual(store.validateRelease({repositoryRoot: root, releaseId: release.releaseId}), release);
+      }
+    }
+  }
 });
 
 test('validation remains compatible with retained releases whose skill directories predate sealing', async t => {
