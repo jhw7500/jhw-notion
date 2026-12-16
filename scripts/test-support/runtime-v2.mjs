@@ -7,6 +7,7 @@ import {randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 
 import {inspectSessionBindingsV2, prepareRelease, releaseCompatibility} from '../runtime-store.mjs';
+import {removeRuntimeFixture} from './runtime-fixture-cleanup.mjs';
 
 const scriptsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = process.env.JHW_RUNTIME_TEST_SOURCE_ROOT ?? path.dirname(scriptsRoot);
@@ -40,7 +41,7 @@ export async function createRuntimeFixture(t, {realDependencies = false, legacyR
       child.kill('SIGTERM');
     }
     await Promise.allSettled(closing);
-    fs.rmSync(root, {recursive:true, force:true});
+    removeRuntimeFixture(root);
   });
 
   const write = (relative, bytes, mode = 0o644) => {

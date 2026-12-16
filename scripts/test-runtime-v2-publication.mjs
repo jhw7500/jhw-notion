@@ -70,7 +70,7 @@ test('v2 publication rejects mutation after complete validation', async t => {
       fs.renameSync(replacement,file);
     }],
     ['directory replacement', ({f,pair}) => {
-      const directory=path.join(f.root,`.jhw-runtime/releases/${pair.releaseId}/skills`);
+      const directory=path.join(f.root,`.jhw-runtime/releases/${pair.releaseId}/scripts`);
       fs.renameSync(directory,`${directory}.old`);
       fs.mkdirSync(directory,{mode:0o755});
     }],
