@@ -400,6 +400,9 @@ function walk(directory, { source = false, repositoryRoot, destination = null } 
       const relative = prefix ? `${prefix}/${name}` : name;
       if (source && !allowedSource(relative)) continue;
       if (source && EXCLUDED_SOURCE_NAMES.includes(name)) continue;
+      if (source && relative.startsWith('skills/') && relative.split('/').includes('.omx')) {
+        fail('DEPLOY_SOURCE_INVALID');
+      }
       if (!source && relative === 'manifest.json') continue;
       if (!source && !['mcp-server', 'scripts', 'skills'].includes(relative.split('/')[0])) fail('DEPLOY_RELEASE_INVALID');
       if (entries.length >= MAX_ENTRIES) fail();
@@ -1207,6 +1210,60 @@ function sourceIdentity(root) {
   if (ignored.length) throw new DeploymentError('DEPLOY_SOURCE_INVALID', 'ignored_source_files');
   return { sourceRevision, dirty: git(root, ['status', '--porcelain=v1', '--untracked-files=all', '--', ...SOURCE_INPUTS, ...exclusions]) !== '' };
 }
+const setStagedSkillDirectoryWriteAccess = (stage, writable) => {
+  const changeMode = (directory, next) => {
+    directory.verify();
+    const before = directory.stat;
+    if ((Number(before.mode) & 0o7777) !== next) fs.fchmodSync(directory.fd, next);
+    const after = fs.fstatSync(directory.fd, { bigint: true });
+    if (!['dev', 'ino', 'uid', 'gid', 'nlink', 'size'].every(key => before[key] === after[key]) ||
+        (Number(after.mode) & 0o7777) !== next) fail('DEPLOY_SOURCE_CHANGED');
+    directory.stat = after;
+    safeStat(directory.stat, 'directory');
+    directory.verify();
+  };
+  const visit = directory => {
+    if (writable) {
+      const mode = Number(directory.stat.mode) & 0o7777;
+      changeMode(directory, mode | 0o200);
+    }
+    const before = names(directory);
+    for (const name of before) {
+      if (name === '.omx') {
+        if (!writable) fail('DEPLOY_BUILD_FAILED');
+        continue;
+      }
+      const stat = fs.lstatSync(directory.at(name), { bigint: true });
+      if (!stat.isDirectory()) continue;
+      safeStat(stat, 'directory');
+      const child = directory.child(name);
+      try { visit(child); }
+      finally { child.close(); }
+      const after = fs.lstatSync(directory.at(name), { bigint: true });
+      const expectedMode = writable ? Number(stat.mode) | 0o200 : Number(stat.mode) & ~0o222;
+      if (!['dev', 'ino', 'uid', 'gid', 'nlink'].every(key => stat[key] === after[key]) ||
+          (Number(after.mode) & 0o7777) !== (expectedMode & 0o7777)) fail('DEPLOY_SOURCE_CHANGED');
+    }
+    if (canonical(before) !== canonical(names(directory))) fail('DEPLOY_SOURCE_CHANGED');
+    directory.verify();
+    if (!writable) {
+      const mode = Number(directory.stat.mode) & 0o7777;
+      changeMode(directory, mode & ~0o222);
+    }
+  };
+  const skills = stage.child('skills');
+  try { visit(skills); }
+  finally { skills.close(); }
+};
+
+function requireSealedSkillEntries(entries) {
+  for (const entry of entries) {
+    if (entry.path !== 'skills' && !entry.path.startsWith('skills/')) continue;
+    if (entry.path.split('/').includes('.omx') ||
+        entry.type === 'directory' && (entry.mode & 0o222)) fail('DEPLOY_BUILD_FAILED');
+  }
+}
+
 async function run(command, args, cwd, env) {
   await new Promise((resolve, reject) => {
     // Apply umask only to the build process tree, never to the caller's process.
@@ -1254,7 +1311,7 @@ async function defaultBuild({ stagingRoot }) {
  * and the bound-session inventory/compatibility gate; maintenance still requires
  * exclusive admission. build({stagingRoot}) is a module seam, never a CLI option. */
 export async function prepareRelease({ repositoryRoot, build = defaultBuild }) {
-  let root; let runtime; let releases; let stage; let lease; let stageName;
+  let root; let runtime; let releases; let stage; let lease; let stageName; let skillDirectoriesSealed = false;
   try {
     root = new Directory(repositoryRoot);
     runtime = root.child('.jhw-runtime', true, true);
@@ -1275,7 +1332,10 @@ export async function prepareRelease({ repositoryRoot, build = defaultBuild }) {
     const mcp = stage.child('mcp-server');
     try { fs.symlinkSync(path.join(repositoryRoot, 'mcp-server/.env'), mcp.at('.env')); fs.fsyncSync(mcp.fd); }
     finally { mcp.close(); }
+    skillDirectoriesSealed = true;
+    setStagedSkillDirectoryWriteAccess(stage, false);
     const entries = walk(stage, { repositoryRoot });
+    requireSealedSkillEntries(entries);
     requiredArtifacts(entries);
     const manifest = { version: 1, releaseId: '', ...identity, sourceDigest, contentDigest: '', createdAt: new Date().toISOString(), entries };
     manifest.contentDigest = contentDigest(manifest);
@@ -1297,7 +1357,11 @@ export async function prepareRelease({ repositoryRoot, build = defaultBuild }) {
   finally {
     // Never traverse a replacement stage during cleanup; retain uncertainty instead.
     if (stage) {
-      try { stage.verify(); fs.rmSync(runtime.at(stageName), { recursive: true }); }
+      try {
+        stage.verify();
+        if (skillDirectoriesSealed) setStagedSkillDirectoryWriteAccess(stage, true);
+        fs.rmSync(runtime.at(stageName), { recursive: true });
+      }
       catch { /* A changed/untrusted stage is preserved for explicit inspection. */ }
       stage.close();
     }

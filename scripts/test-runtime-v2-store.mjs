@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import * as store from './runtime-store.mjs';
 import {acquireLease} from './runtime-safety.mjs';
 import {createRuntimeFixture} from './test-support/runtime-v2.mjs';
+import {makeRuntimeFixtureRemovable, removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
 const contracts = JSON.parse(fs.readFileSync(new URL('./__fixtures__/runtime-v2/contracts.json', import.meta.url), 'utf8'));
 
@@ -40,7 +41,7 @@ function git(root, ...args) {
 async function releaseFixture(t, generation = 2) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jhw-runtime-v2-'));
   fs.chmodSync(root, 0o700);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeRuntimeFixture(root));
   const sources = {
     '.gitignore': '.jhw-runtime/\n',
     'mcp-server/package.json': '{"type":"module"}',
@@ -324,6 +325,7 @@ test('v2 generation reuse preserves catalog source', async t => {
   const restored = store.restoreBootstrapGeneration({repositoryRoot:f.root,bootstrapId:original.bootstrapId,deployLease});
   assert.equal(restored.sourceReleaseId, releaseA.releaseId);
   assert.deepEqual(restored, {bootstrapId:original.bootstrapId,sourceReleaseId:releaseA.releaseId,runtimeContract:2});
+  makeRuntimeFixtureRemovable(f.root);
   fs.rmSync(path.join(f.root, `.jhw-runtime/releases/${releaseA.releaseId}`), {recursive:true});
   fs.rmSync(path.join(f.root, `.jhw-runtime/v2/bootstraps/${original.bootstrapId}`), {recursive:true});
   assert.throws(() => store.restoreBootstrapGeneration({repositoryRoot:f.root,bootstrapId:original.bootstrapId,deployLease}),

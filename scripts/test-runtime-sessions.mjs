@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import * as store from './runtime-store.mjs';
 import { acquireLease } from './runtime-safety.mjs';
 import { installBootstrap } from './runtime-entry.mjs';
+import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
 const moduleUrl = pathToFileURL(new URL('./runtime-store.mjs', import.meta.url).pathname).href;
 function api() {
@@ -32,7 +33,7 @@ async function fixture(t) {
   api();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jhw-session-test-'));
   fs.chmodSync(root, 0o700);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeRuntimeFixture(root));
   for (const [name, text] of Object.entries({
     '.gitignore': '.jhw-runtime/\n',
     'mcp-server/package.json': '{"type":"module"}',
@@ -87,7 +88,7 @@ async function fixture(t) {
     write(stagingRoot, 'mcp-server/node_modules/example/index.js', '// ' + dependencyVersion);
     write(stagingRoot, 'mcp-server/node_modules/example/README.md', '# dependency ' + dependencyMarkdownVersion);
   };
-  const prepare = () => store.prepareRelease({ repositoryRoot: root, build });
+  const prepare = (writer = store.prepareRelease) => writer({ repositoryRoot: root, build });
   const release = await prepare();
   return { root, release, prepare, mcp(value) { mcpVersion = value; }, control(value) { controlVersion = value; }, hook(value) { hookVersion = value; }, dependency(value) { dependencyVersion = value; }, dependencyMarkdown(value) { dependencyMarkdownVersion = value; } };
 }
@@ -324,13 +325,24 @@ test('compatibility rejects a declaration symlink instead of treating it as lega
 test('legacy releases retain their v1 digest and do not match declared releases', async t => {
   const f = await fixture(t);
   fs.unlinkSync(path.join(f.root, 'mcp-server/src/control/runtime-compatibility.json'));
-  const legacy = await f.prepare();
+  // Use the actual pre-sealing writer for this historical digest.
+  const modules = fs.mkdtempSync(path.join(f.root, 'old-writer-'));
+  for (const name of ['runtime-store.mjs', 'runtime-safety.mjs']) {
+    const bytes = spawnSync('git', ['show', '9df15f304ace5c977217c2f3b58a379b0f9d186e:scripts/' + name],
+      { cwd: new URL('..', import.meta.url) });
+    assert.equal(bytes.status, 0, bytes.stderr.toString());
+    fs.writeFileSync(path.join(modules, name), bytes.stdout);
+  }
+  const oldStore = await import(pathToFileURL(path.join(modules, 'runtime-store.mjs')).href);
+  const legacy = await f.prepare(oldStore.prepareRelease);
+  assert.equal(fs.statSync(path.join(f.root, '.jhw-runtime/releases', legacy.releaseId, 'skills')).mode & 0o200, 0o200);
+  assert.deepEqual(store.validateRelease({repositoryRoot: f.root, releaseId: legacy.releaseId}), legacy);
   const legacyDigest = store.releaseCompatibility({ repositoryRoot: f.root, releaseId: legacy.releaseId });
   assert.equal(legacyDigest, '01127deb376782c08d951e12c2e6009cef9e882ec8e7e61beff8cf53b7a5a93c');
   assert.notEqual(legacyDigest, store.releaseCompatibility({ repositoryRoot: f.root, releaseId: f.release.releaseId }));
   f.mcp('legacy-B');
   write(f.root, 'mcp-server/src/index.ts', 'export const version = "legacy-B";');
-  const nextLegacy = await f.prepare();
+  const nextLegacy = await f.prepare(oldStore.prepareRelease);
   assert.equal(store.releaseCompatibility({ repositoryRoot: f.root, releaseId: nextLegacy.releaseId }), legacyDigest);
 });
 
@@ -789,7 +801,7 @@ const entryHelpers = ['runtime-entry.mjs', 'runtime-safety.mjs', 'runtime-store.
 async function entryFixture(t, sentinel = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jhw-session-entry-test-'));
   fs.chmodSync(root, 0o700);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeRuntimeFixture(root));
   for (const [name, text] of Object.entries({
     '.gitignore': '.jhw-runtime/\n', 'mcp-server/package.json': '{"type":"module"}',
     'mcp-server/package-lock.json': '{"lockfileVersion":3}', 'mcp-server/tsconfig.json': '{}',

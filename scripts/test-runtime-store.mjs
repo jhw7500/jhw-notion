@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { acquireLease } from './runtime-safety.mjs';
+import { removeRuntimeFixture } from './test-support/runtime-fixture-cleanup.mjs';
 
 // A missing implementation is an explicit behavioral failure, not an import error.
 const store = await import('./runtime-store.mjs').catch(error => {
@@ -27,7 +29,7 @@ function command(cwd, name, args) {
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jhw-store-test-'));
   fs.chmodSync(root, 0o700);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeRuntimeFixture(root));
   write(root, '.gitignore', '.jhw-runtime/\n.env\nnode_modules/\ndist/\n');
   write(root, 'mcp-server/package.json', '{"type":"module"}\n');
   write(root, 'mcp-server/package-lock.json', '{"lockfileVersion":3}\n');
@@ -100,6 +102,91 @@ test('preparation publishes complete private releases without changing legacy ar
   assert.equal(manifest.includes('NEVER_COPY_THIS_SECRET'), false);
   assert.equal(fs.statSync(path.join(releasePath(root, result), 'manifest.json')).mode & 0o777, 0o600);
   unchanged(root);
+});
+
+test('prepared skill directories are sealed against runtime state creation without changing files or links', async t => {
+  const root = fixture(t);
+  const result = await prepare(root);
+  const published = releasePath(root, result);
+  const skillRoot = path.join(published, 'skills');
+  const nested = path.join(skillRoot, 'codex/jhw-task/references');
+  for (const directory of [skillRoot, path.join(skillRoot, 'codex'), path.join(skillRoot, 'codex/jhw-task'), nested]) {
+    assert.equal(fs.statSync(directory).mode & 0o222, 0, directory);
+  }
+  assert.equal(fs.readFileSync(path.join(skillRoot, 'codex/jhw-task/SKILL.md'), 'utf8'), 'fixture\n');
+  assert.equal(fs.readlinkSync(path.join(nested, 'task.md')), '../../../claude/task.md');
+  if (process.getuid() !== 0) {
+    assert.throws(() => fs.mkdirSync(path.join(skillRoot, 'codex/jhw-task/.omx')), {code: 'EACCES'});
+  }
+  assert.equal(fs.existsSync(path.join(skillRoot, 'codex/jhw-task/.omx')), false);
+  assert.deepEqual(store.validateRelease({ repositoryRoot: root, releaseId: result.releaseId }), result);
+  assert.equal(fs.statSync(path.join(root, 'skills/codex/jhw-task')).mode & 0o777, 0o755);
+});
+
+test('validation remains compatible with retained releases whose skill directories predate sealing', async t => {
+  const root = fixture(t);
+  const prepared = await prepare(root);
+  const oldPath = releasePath(root, prepared);
+  const manifestFile = path.join(oldPath, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  for (const entry of manifest.entries) {
+    if (entry.type !== 'directory' || entry.path !== 'skills' && !entry.path.startsWith('skills/')) continue;
+    entry.mode |= 0o200;
+    fs.chmodSync(path.join(oldPath, entry.path), entry.mode);
+  }
+  const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` :
+    value !== null && typeof value === 'object'
+      ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
+      : JSON.stringify(value);
+  manifest.contentDigest = createHash('sha256').update(canonical({
+    sourceRevision: manifest.sourceRevision,
+    sourceDigest: manifest.sourceDigest,
+    dirty: manifest.dirty,
+    entries: manifest.entries,
+  })).digest('hex');
+  manifest.releaseId = `r-${manifest.sourceRevision}-${manifest.contentDigest}`;
+  fs.writeFileSync(manifestFile, `${canonical(manifest)}\n`, { mode: 0o600 });
+  fs.chmodSync(manifestFile, 0o600);
+  const legacyPath = path.join(root, '.jhw-runtime/releases', manifest.releaseId);
+  fs.renameSync(oldPath, legacyPath);
+  assert.deepEqual(store.validateRelease({ repositoryRoot: root, releaseId: manifest.releaseId }), {
+    releaseId: manifest.releaseId,
+    sourceRevision: manifest.sourceRevision,
+    sourceDigest: manifest.sourceDigest,
+    contentDigest: manifest.contentDigest,
+    dirty: manifest.dirty,
+  });
+});
+
+for (const [kind, create] of [
+  ['directory', root => fs.mkdirSync(path.join(root, 'skills/codex/jhw-task/.omx'), { mode: 0o755 })],
+  ['symlink', root => fs.symlinkSync('../../../claude', path.join(root, 'skills/codex/jhw-task/.omx'))],
+]) {
+  test(`source skill .omx ${kind} is rejected before build or staging publication`, async t => {
+    const root = fixture(t);
+    create(root);
+    await assert.rejects(prepare(root, () => assert.fail('build must not run')), code('DEPLOY_SOURCE_INVALID'));
+    assert.equal(fs.readdirSync(path.join(root, '.jhw-runtime')).some(name => name.startsWith('.stage.')), false);
+  });
+}
+
+test('post-seal validation failure restores stage write access and removes only that stage', async t => {
+  const root = fixture(t);
+  await assert.rejects(prepare(root, async options => {
+    await build(options);
+    fs.symlinkSync('/etc/passwd', path.join(options.stagingRoot, 'skills/codex/jhw-task/references/absolute'));
+  }), code('DEPLOY_UNTRUSTED_PATH'));
+  assert.equal(fs.readdirSync(path.join(root, '.jhw-runtime')).some(name => name.startsWith('.stage.')), false);
+});
+
+test('generated skill .omx state is rejected and its private stage is removed', async t => {
+  const root = fixture(t);
+  await assert.rejects(prepare(root, async options => {
+    await build(options);
+    fs.mkdirSync(path.join(options.stagingRoot, 'skills/codex/jhw-task/.omx/state'),
+      { recursive: true, mode: 0o775 });
+  }), code('DEPLOY_BUILD_FAILED'));
+  assert.equal(fs.readdirSync(path.join(root, '.jhw-runtime')).some(name => name.startsWith('.stage.')), false);
 });
 
 test('skill runner bytes and modes are manifest-bound without requiring them in retained releases', async t => {

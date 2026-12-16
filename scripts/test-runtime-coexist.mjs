@@ -13,6 +13,7 @@ import {installRouterV2} from './runtime-entry.mjs';
 import { runDeployment, wiringPhase, reconcilePairJournal } from './runtime-deploy.mjs';
 import {recordDeploymentRetention} from './runtime-prune.mjs';
 import {assertNoBindingRecords} from './test-support/runtime-v2.mjs';
+import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
 const source = path.dirname(fileURLToPath(import.meta.url));
 const helpers = ['runtime-entry.mjs','runtime-safety.mjs','runtime-store.mjs','runtime-deploy.mjs','install-wiring.sh','install-config.mjs','jhw-runtime-entry','jhw-runtime-control','jhw-runtime-hook','jhw-control-hook'];
@@ -27,7 +28,7 @@ function addPruneRecent(root,count=32,oldFirst=false) {
 }
 async function fixture(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'jhw-coexist-test-')); fs.chmodSync(root,0o700);
-  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  t.after(()=>removeRuntimeFixture(root));
   const home=path.join(root,'home'); const procRoot=path.join(root,'proc');
   fs.mkdirSync(home,{mode:0o700}); fs.mkdirSync(procRoot,{mode:0o700});
   for(const [name,value] of Object.entries({

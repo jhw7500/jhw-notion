@@ -43,6 +43,11 @@ cd jhw-notion
 않는다. 출력 JSON의 `releaseId` 전체를 그대로 보관하고 별도 maintenance window에서만
 그 정확한 ID를 활성화한다.
 
+`--prepare`는 릴리스의 `skills/`와 그 아래 디렉터리에서 쓰기 권한을 제거한 뒤 권한을 매니페스트에 기록한다.
+설치된 스킬 링크에서 OMX를 시작하면 일반 사용자 프로세스는 그곳에 `.omx/state`를 만들 수 없다.
+OMX 세션은 작업할 프로젝트 디렉터리에서 시작하고, 스킬 문서는 설치 링크로 읽는다.
+기존 릴리스에 이 보호를 적용하려면 새 후보를 준비하고 활성화한다. 기존 디렉터리를 직접 `chmod`하면 매니페스트 검증이 실패한다.
+
 ```bash
 ./install.sh --prepare
 ./install.sh --status

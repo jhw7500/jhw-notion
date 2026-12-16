@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { acquireLease } from './runtime-safety.mjs';
 import { prepareRelease, publishActivation } from './runtime-store.mjs';
+import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
 const entry = await import('./runtime-entry.mjs').catch(error => {
   if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
@@ -31,7 +32,7 @@ async function fixture(t, body = "process.stdin.pipe(process.stdout); process.st
   assert.equal(typeof entry.installBootstrap, 'function', 'complete validated bootstrap installation must exist');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jhw-entry-test-'));
   fs.chmodSync(root, 0o700);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => removeRuntimeFixture(root));
   for (const [name, bytes] of Object.entries({ '.gitignore':'.jhw-runtime/\n', 'mcp-server/package.json':'{"type":"module"}', 'mcp-server/package-lock.json':'{"lockfileVersion":3}', 'mcp-server/tsconfig.json':'{}', 'mcp-server/src/index.ts':'export {};', 'mcp-server/scripts/clean-dist.mjs':'', 'scripts/sync-codex-skills.mjs':'', 'skills/claude/task.md':'fixture' })) write(root, name, bytes);
   for (const name of [...helpers, 'runtime-prune.mjs', 'jhw-control-hook']) {
     const original=fs.readFileSync(path.join(source,name));
