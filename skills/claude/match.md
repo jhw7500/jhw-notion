@@ -42,7 +42,7 @@ argument-hint: "[--from-review] [--db <db>] [--report <report>] [내용 또는 �
    - **가드는 건수와 무관하다**: `searchIncomplete:true`면 엔진이 검색을 포기한 것으로, **결과가 N건 와도** 쿼리와 무관한 최근순 폴백일 수 있다 — 그 쿼리를 "매칭 없음"의 근거로 쓰지 않는다(있는 매칭의 참고는 가능). `truncated:true`(잔여 있음)인 0건도 NEW 확정 금지. 두 경우 모두 단일 토큰으로 좁혀 재검색하거나 SIMILAR(불확실)로 보수 처리한다.
 
 4. **2단계 — 본문 fetch** (병렬)
-   - ≥1건 매칭된 후보들에 대해 top-5 페이지 본문을 `mcp__jhw-notion__jhw_fetch`로 **한 메시지 안에서 모두 병렬** 호출한다 (`pageId=<검색 결과 URL 또는 UUID>`).
+   - 제목에서 저장소와 이슈·PR 번호 등 고유 식별자가 명확히 다른 단일 대상을 가리키면 제외하고 카드 사유에 비교한 식별자를 남긴다. 제목이 모호하거나 여러 대상을 다루면 후보로 유지한다. 관련 가능성이 남은 후보 중 top-5 페이지 본문을 `mcp__jhw-notion__jhw_fetch`로 **한 메시지 안에서 모두 병렬** 호출한다 (`pageId=<검색 결과 URL 또는 UUID>`).
    - 응답의 `truncated:true`면 본문이 완전하지 않으므로 DUPLICATE/AUGMENT를 확정하지 않는다. 더 큰 `maxCharacters`로 다시 조회하거나 SIMILAR(불확실)로 보수 처리한다.
    - 동일 URL이 여러 후보의 매칭에 등장하면 한 번만 fetch (중복 호출 방지).
 

@@ -1283,8 +1283,28 @@ async function assertInvalidRepeatableTemporaryInputs(taskPath) {
   }
 }
 
+function assertIssue274TaskGuidance(label, markdown) {
+  const required = [
+    ["coordinate-less checkpoint disposition", /Task 좌표가 없는 세션 체크포인트[^\n]*재개할 Claim이 없[^\n]*새 Task start 승인/],
+    ["conditional submodule preparation", /git submodule status[^\n]*git-ignored[^\n]*기준선[\s\S]*실제로 필요할 때만 초기화/],
+    ["start base disclosure", /start 승인 질문[^\n]*remote default branch[^\n]*checkout HEAD[^\n]*실제 commit/],
+    ["bounded related evidence", /Related ADR and Evidence[^\n]*검색하거나 주변 링크로 확장하지 않고 건별/],
+    ["operator handoff detail", /사용자 수행 단계[^\n]*주체[^\n]*정확한 명령[^\n]*만료 조건/],
+    ["number-only issue resolution", /이슈 번호만 주면[^\n]*gh issue view <number> --repo <owner>\/<repo>[^\n]*OPEN/],
+    ["sensitive rejection recovery", /SENSITIVE_DATA_REJECTED[^\n]*보호된 secret 값[^\n]*operational path[^\n]*보호 경로[\s\S]*긴 hex 식별자나 셸 문법을 일반 거부 규칙으로 추측하지 않는다/],
+    ["validation byte boundaries", /각 `--integration-validation`[^\n]*각 `--validation`[^\n]*UTF-8 512 bytes 이하[\s\S]*sensitive-data 판정이 아니라 completion\/finish schema 오류/],
+    ["post-finish branch deletion", /순서는 머지, completion-ready, finish 또는 승인된 exact cleanup, 원격 브랜치 삭제/],
+    ["no manual forced cleanup", /git worktree remove --force[^\n]*실행하거나 Registry cleanup을 우회하지 않는다/],
+    ["required-check qualifier preservation", /필수 검사가 구성되지 않은 결과는 `필수 검사 없음`[^\n]*비필수 검사[\s\S]*`필수 CI 통과`로 바꾸어 쓰지 않는다/],
+  ];
+  for (const [name, pattern] of required) {
+    assert.match(markdown, pattern, `${label}: missing #274 guidance for ${name}`);
+  }
+}
+
 async function assertConsumerContract(label, taskPath) {
   const markdown = await readFile(taskPath, "utf8");
+  assertIssue274TaskGuidance(label, markdown);
   assertCoordinateLessResumeContract(label, markdown);
   assertStaticRecoveryDiscoveryContract(label, markdown);
   assertHostOnlyLifecycleContract(label, markdown);

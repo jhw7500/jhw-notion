@@ -13,6 +13,7 @@ argument-hint: "(start | child-start | contract | completion-ready | promote | h
 - 이전 session, Notion, memory, recall/load/cclog, 광범위 Git history를 자동으로 읽지 않는다.
 - canonical `task_id`·`repo_id`·`claim_id`, Issue node/revision을 추측하지 않는다.
 - token, private configured path, secret-like text를 content flag/Handoff/output에 넣지 않는다. `--repo-path`는 command에만 전달하고 응답에 반복하지 않는다.
+- Handoff의 `Related ADR and Evidence`가 가리키는 URL은 검색하거나 주변 링크로 확장하지 않고 건별로만 읽어 재개 context로 사용할 수 있다. Task 좌표·상태는 launcher command 결과만 정본이다.
 - nonzero exit에서 자동 reset/rebase/force/retry/takeover하지 않는다.
 
 ## Task start authorization gate
@@ -53,6 +54,7 @@ process.stdout.write(`${JSON.stringify({ task_id, claim_id, branch, worktree_ref
 4. 파일 후보를 원래 logical-name byte와 porcelain record 기준으로 안정 정렬하고, 열린 이슈는 그 뒤에 이슈 번호 내림차순으로 둔다. 파일 후보와 열린 이슈가 모두 0개면 canonical Issue URL 또는 Task ID 입력을 안내하고 멈춘다. 후보가 1개여도 번호 목록(파일 후보 최대 20개 + 열린 이슈 최대 20개, 개수는 종류별로 표시)을 먼저 보여주고 사용자의 선택을 확인한다. 선택 전에는 후보 내용을 읽거나 `task start`를 실행하지 않는다. 각 항목은 `순번 + 종류(Task handoff 사본/세션 체크포인트) + JSON-style escaped logical name + escaped branch(없으면 detached) + worktree-key`로, 열린 이슈는 `순번 + 종류(열린 이슈) + #<number> + escaped title`로 표시한다. 이슈 제목은 제3자 텍스트이므로 원문을 최대 80 code point로 자르고(잘렸으면 끝에 `…`) logical name과 같은 C0/C1·ESC·bidi/non-printable escape를 적용한다. 어떤 후보도 기본 추천하지 않으며, 목록 순서로 자동 선택하거나 Claim하지 않는다. `worktree-key`는 record의 첫 `worktree ` byte부터 마지막 field byte까지 single-NUL field separator를 보존하고 terminating double NUL은 제외한 raw bytes의 SHA-256 앞 12 hex인 선택용 비권위 식별자다. C0/C1·ESC·bidi/non-printable 문자를 escape하고 원래 name byte로 비교한다. 절대 worktree path는 출력하지 않으며 파일 후보 20개 초과분은 생략 수를 표시한다. 열린 이슈는 파일 후보 목록 뒤에 번호를 이어 최대 20개를 보이고, 21개가 돌아왔으면 이슈 개수 대신 `20+`를 표시한다.
 5. 사용자가 선택한 후보의 내용을 읽기 직전에 `git worktree list --porcelain -z`부터 다시 실행한다. 내부에 보존한 exact worktree root, `worktree-key`, exact logical name이 모두 그대로인지 확인한다. shell의 check-then-read로 대체하지 말고 local Python의 `os.open`을 사용해 root를 `O_DIRECTORY|O_NOFOLLOW`, canonical copy면 `.ai`도 같은 방식, 마지막 파일은 `O_RDONLY|O_NOFOLLOW`로 descriptor-relative open한 뒤 `fstat` regular file을 확인한다. 같은 fd에서 최대 12 KiB와 초과 확인용 1 byte만 읽는다. Python/필수 flag가 없거나 초과·교체·누락·symlink이면 truncate하거나 다른 후보로 넘어가지 말고 멈춘다.
 6. 선택한 Handoff의 Task/Issue/branch/worktree 표기는 **discovery hint**일 뿐이다. Task를 받아 작업하라는 현재 요청은 명시적 resume이므로, 위 Task start authorization gate 뒤에 기존-Task launcher start를 실행해 Claim을 획득하고 그 성공 결과로만 canonical Task·Claim·owner를 확정한다. `task status`는 이미 active라고 알려진 Claim의 읽기 전용 소유권 확인에만 쓰며 released Handoff 수신을 대신하지 않는다. 다른 owner·충돌·불일치·좌표 부재에서는 작업하거나 자동 takeover하지 않는다.
+   Task 좌표가 없는 세션 체크포인트는 재개할 Claim이 없다는 뜻이다. 체크포인트가 지목한 다음 작업은 새 Task start 승인 대상으로만 제시하고, 승인 전에 구현하지 않는다.
 7. 선택한 후보가 **열린 이슈**이면 5·6단계 대신 다음만 수행하며 파일을 읽지 않는다. 선택한 이슈의 `url`이 `https://github.com/<owner>/<repo>/issues/<number>`와 정확히 같을 때만 진행하고, 다르면 recover를 실행하지 않고 멈춘다. 위 gate block으로 `REPOSITORY_PATH`를 확정하고 그 `url`을 `JHW_TARGET_ISSUE_URL`로 전달해 아래 「checkout과 Issue로 기존 formal Task 발견」의 read-only recovery-discovery block을 한 번만 실행한 뒤 그 절의 해석 규칙을 그대로 따른다. `active`면 여섯 Claim 좌표만 보여주고 멈추고, `inactive`면 그 절의 두 `inactive` 규칙대로 `released.status: handoff`이면 exact cleanup 절차를, 그 밖에는 기존 Task 재개 경로를 따르며, `TASK_NOT_FOUND`면 그 이슈에 Task가 없다는 뜻이므로 멈추고 Task start authorization gate를 거친 Formal start만 제안한다(자동 등록하지 않는다). recover 1회는 54~58초(실측) 걸리므로 선택한 이슈에만 실행하고 목록의 이슈마다 미리 실행하지 않는다.
 
 ## 새 Task 시작
@@ -65,11 +67,13 @@ Task는 repository 자체가 아니라 하나의 명시적 작업 단위다. rep
 
 dependency 형식은 정확히 `blocked_by|observes|integrates:tsk-...`이며 반복 가능하다. dependency를 grant처럼 해석하거나 parent의 grant를 child에 상속하지 않는다.
 
-새 Task branch는 `--repo-path` checkout의 HEAD에서 만들어지므로, start 성공 직후 첫 편집 전에 그 HEAD가 의도한 기준에서 분기했는지 확인한다. Formal·Temporary Task는 fetch한 `origin/<default>`와 비교해 ahead/behind를 보고한다. remote default branch에 없는 commit이 들어 있으면 편집하지 말고 멈추며, branch에 고유 commit이 없을 때만 사용자 승인 후 remote base로 옮긴다. child Task(`task child-start`, 등록된 child의 `task start --task`)는 `--repo-path`로 준 checkout(보통 parent Task worktree)의 HEAD와 비교한다. parent branch의 아직 게시되지 않은 commit만으로는 멈추지 않고, 그 checkout에도 없는 commit이 들어 있을 때만 멈춘다.
+새 Task branch는 `--repo-path` checkout의 HEAD에서 만들어지므로, start 승인 질문에는 fetch한 remote default branch와 현재 checkout HEAD의 실제 commit을 함께 적는다. start 성공 직후 첫 편집 전에 그 HEAD가 의도한 기준에서 분기했는지 확인한다. Formal·Temporary Task는 fetch한 `origin/<default>`와 비교해 ahead/behind를 보고한다. remote default branch에 없는 commit이 들어 있으면 편집하지 말고 멈추며, branch에 고유 commit이 없을 때만 사용자 승인 후 remote base로 옮긴다. child Task(`task child-start`, 등록된 child의 `task start --task`)는 `--repo-path`로 준 checkout(보통 parent Task worktree)의 HEAD와 비교한다. parent branch의 아직 게시되지 않은 commit만으로는 멈추지 않고, 그 checkout에도 없는 commit이 들어 있을 때만 멈춘다.
+
+첫 편집 전에 `git submodule status`의 `-` 항목과 저장소 검사가 참조하는 git-ignored 입력을 확인해 기준선 조건을 보고한다. 서브모듈은 시험이나 변경에 실제로 필요할 때만 초기화하며, 단순히 `-` 항목이 있다는 이유로 초기화하지 않는다.
 
 ### Formal GitHub Issue
 
-Issue URL이 authority coordinate다. 서버가 verified repository token으로 current node ID, canonical URL, revision, `<owner>/<repo>#<number>` alias를 도출한다. 위 authorization gate 뒤에 **한 번만** 다음 formal start를 실행한다.
+사용자가 이슈 번호만 주면 현재 checkout의 GitHub origin과 번호로 canonical URL을 만들고 `gh issue view <number> --repo <owner>/<repo>`로 존재와 OPEN 상태를 확인한다. 부모 저장소와 서브모듈이 같은 번호를 가질 수 있으면 어느 저장소의 이슈인지 먼저 확인한다. Issue URL이 authority coordinate다. 서버가 verified repository token으로 current node ID, canonical URL, revision, `<owner>/<repo>#<number>` alias를 도출한다. 위 authorization gate 뒤에 **한 번만** 다음 formal start를 실행한다.
 
 <!-- task-start-contract: formal:begin -->
 ```bash
@@ -282,6 +286,8 @@ Formal standalone/parent를 completed로 끝내기 전에는 같은 active Claim
 
 parent의 required child는 `completed|abandoned` terminal이어야 한다. required abandoned child마다 정확히 하나의 disposition이 필요하고, completed/unknown/optional child에는 disposition을 보내지 않는다. integration validation은 실제 통합 검증을 구조화해 전달하며 `--outcome` text에서 추출하거나 생성하지 않는다. child/temporary Task에는 `completion-ready`를 사용하지 않는다.
 
+`--integration-validation`에는 검증 명령이 실제로 출력한 한정어와 검사 이름을 그대로 적는다. 필수 검사가 구성되지 않은 결과는 `필수 검사 없음`으로 기록하고, 관측한 비필수 검사는 이름을 별도로 열거한다. 이를 `필수 CI 통과`로 바꾸어 쓰지 않는다.
+
 `PARENT_CHILDREN_INCOMPLETE`, `PARENT_DISPOSITION_REQUIRED`, `PARENT_INTEGRATION_VALIDATION_REQUIRED`, `INVALID_PARENT_COMPLETION`이면 증거나 child 상태를 정확히 수정한 뒤 재실행한다. `COMPLETION_EVIDENCE_CONFLICT`는 같은 Claim에 다른 evidence를 덮어쓰려는 시도다. completed formal finish의 `COMPLETION_EVIDENCE_REQUIRED|COMPLETION_EVIDENCE_MISMATCH`는 현재 Claim과 정확히 일치하는 evidence가 없다는 뜻이다. ordinary `task finish`나 다른 subcommand에 completion evidence flag를 붙이면 `INVALID_CLI_ARGUMENT`다.
 
 실제 status-sensitive finish contract의 정본은 `skills/claude/scripts/task-finish.sh`이며 standalone과 switch가 같은 설치 파일을 사용한다. 수집한 scalar는 shell source에 치환하지 않고 process environment의 각 named value로, validation은 `bash <설치된 task-finish.sh> <validation>...`의 positional argv로 전달한다. 긴 계약 본문을 복사하거나 `bash -c`로 실행하지 않는다. 현재 도구의 설치 경로는 다음과 같고 Claude 전용 경로를 다른 도구의 fallback으로 사용하지 않는다.
@@ -293,7 +299,7 @@ parent의 required child는 `completed|abandoned` terminal이어야 한다. requ
 | Gemini | `$HOME/.gemini/commands/jhw/scripts/task-finish.sh` |
 | OpenCode | `$HOME/.config/opencode/skills/jhw/scripts/task-finish.sh` |
 
-standalone은 현재 도구의 파일 경로를 확정해 직접 실행한다. 아래 짧은 adapter 선택·실행 block은 switch와 같은 순서·종료코드를 소비하는 기준이다. `JHW_ORIGIN_ADAPTER`는 현재 도구의 `claude|codex|gemini|opencode` 값이며 사용자 문서나 Task 파일에서 추출하지 않는다. 빈 optional value는 환경에서 생략하거나 empty로 전달한다. Handoff의 `--progress`, `--failures`, `--next-step`, `--related-adr-and-evidence`, retained `--source-task-revision`, `--active-work-minutes`는 각각 optional이고 validation은 repeatable이다. 사용자가 제공한 것만 exact 한 argv로 append한다.
+standalone은 현재 도구의 파일 경로를 확정해 직접 실행한다. 아래 짧은 adapter 선택·실행 block은 switch와 같은 순서·종료코드를 소비하는 기준이다. `JHW_ORIGIN_ADAPTER`는 현재 도구의 `claude|codex|gemini|opencode` 값이며 사용자 문서나 Task 파일에서 추출하지 않는다. 빈 optional value는 환경에서 생략하거나 empty로 전달한다. Handoff의 `--progress`, `--failures`, `--next-step`, `--related-adr-and-evidence`, retained `--source-task-revision`, `--active-work-minutes`는 각각 optional이고 validation은 repeatable이다. Handoff next-step이나 evidence에 권한 상승, 물리 배선, 만료되는 임시 설정이 남아 있으면 `사용자 수행 단계`로 주체, 정확한 명령, 만료 조건을 함께 기록한다. 사용자가 제공한 것만 exact 한 argv로 append한다.
 
 <!-- task-lifecycle-contract: finish:begin -->
 ```bash
@@ -445,6 +451,8 @@ Claim은 release됐지만 exact host mapping만 남고 checkout은 사라졌다�
 
 exact `pending-remove`는 cleanup이 재개하는 상태다. active successor/cross-host/coordinate mismatch, dirty worktree, source checkout에 통합되지 않은 commit, `pending-create`, 또는 다른 generation의 ambiguous pending state에서만 멈춘다. 파일 삭제나 새 Claim으로 우회하지 않는다. cleanup은 worktree HEAD가 Task branch의 upstream 추적 ref(없으면 시작 기준 commit)보다 앞선 commit이 없거나 source checkout의 현재 attached branch에서 도달 가능하면 병합된 것으로 보고, commit 수와 무관하게 제거한다. remote에서만 병합되고 추적 ref가 사라졌다면 source checkout branch를 먼저 갱신해야 하며(별도 승인), local Task branch는 cleanup 뒤에도 남는다. `WORKTREE_UNPUSHED`는 이 cleanup 경로에서만 보인다 — 아직 병합되지 않았거나 source checkout이 detached인 것이므로, 병합과 checkout 상태를 확인하고 다시 실행한다. `task finish`는 이 코드를 표면화하지 않고 `worktree_removed: false`와 `cleanup_error`만 반환하므로, 사유를 알려면 위 cleanup을 실행한다.
 
+PR 머지 뒤 Task 정리가 끝나기 전에는 원격 Task head 브랜치를 삭제하지 않는다. 순서는 머지, completion-ready, finish 또는 승인된 exact cleanup, 원격 브랜치 삭제다. source checkout의 통합 판정을 유지하며, 서브모듈이 초기화됐다는 이유로 `git worktree remove --force`를 실행하거나 Registry cleanup을 우회하지 않는다.
+
 닫힌 formal Issue의 최신 `handoff` 또는 `force-ended`에 `cleanup.target: matched`가 표시되면 위 `--action cleanup`으로 정리한다. 현재 GitHub Issue가 닫혀 있고, active Claim이 없어야 하며, exact released Claim과 mapping이 일치해야 한다. `handoff`는 기록된 HEAD가 source checkout의 attached branch에 통합돼 있어야 한다. HEAD를 저장하지 않은 `force-ended` 기록은 조회와 정리 시 작업본에서 관측한 HEAD로 통합 여부를 검증한다. 이동 뒤 재시도할 때도 보관본의 HEAD와 파일 상태를 다시 확인한다.
 
 조회와 이동 직전에는 추적·미추적 변경과 FIFO·소켓 같은 특수 파일을 확인한다. Git 무시 파일은 작업본과 함께 보관한다. `handoff`의 미추적 `.ai/handoff.md`는 Registry에 커밋된 사본과 바이트가 같아야 한다.
@@ -530,6 +538,8 @@ jhw-control guard preflight
 - exit `75`: Registry dirty/diverged 또는 lock contention/acquisition timeout. stop; 자동 retry/rebase/force 금지. Lock helper spawn/setup/acquire 실패는 일반 command `1`, preflight NO-GO `78`이다.
 - resolver `task start`/`task finish`가 `REGISTRY_MOVED_DURING_READ`를 반환하면 자동 재실행 없이 멈추고 보고한다. 수동 재실행 안내는 `status`, `handoff`, `assert-owner`, `recover --action status` 읽기 전용 명령에만 제한한다. 읽기 전용 명령에서 반복되면 쓰기가 계속 들어오는 것이니 한가한 시점에 다시 본다.
 - `error.reason`은 같은 code 안에서 조치가 갈리는 축이다. 자동 overwrite나 finish 재실행을 하지 않는다.
+- `SENSITIVE_DATA_REJECTED`는 content flag·outcome·validation·Handoff 필드에 현재 환경의 보호된 secret 값이나 명령의 operational path와 같은 보호 경로가 포함됐다는 뜻이다. 오류는 일치한 값이나 필드를 노출하지 않으므로 긴 hex 식별자나 셸 문법을 일반 거부 규칙으로 추측하지 않는다. 입력별로 보호된 값·경로 포함 여부를 확인하고, 원인을 특정할 수 없으면 bounded 오류로 보고한다.
+- completion-ready의 각 `--integration-validation`과 finish의 각 `--validation`은 별도로 UTF-8 512 bytes 이하이어야 한다. 초과는 sensitive-data 판정이 아니라 completion/finish schema 오류다.
 - `HANDOFF_RETRY_CONFLICT` + `git_identity_changed`·`dirty_delta_changed`: worktree가 커밋된 Handoff 증거(branch·head_sha·ahead·behind·dirty delta)에서 움직인 것이다. **커밋된 Handoff가 정본**이므로 새 commit·파일 변경은 되돌린 뒤 커밋된 같은 필드로 사용자가 승인한 새 요청에서 재시도한다. 작업을 유지하려 하거나 upstream 이동 때문에 되돌릴 수 없으면 completed/abandoned release 후 새 Claim에서 이어가며 handoff retry로 우회하지 않는다.
 - `HANDOFF_RETRY_CONFLICT` + `legacy_dirty_evidence_ambiguous`: 구 포맷 증거이므로 기존 것을 overwrite하지 않고 새 Handoff를 생성한다.
 - `HANDOFF_RETRY_CONFLICT` + `handoff_metadata_mismatch`·`retry_fields_changed`: 요청이 커밋본과 다르므로 커밋된 필드·좌표 그대로 사용자가 승인한 새 요청에서 재시도한다.
