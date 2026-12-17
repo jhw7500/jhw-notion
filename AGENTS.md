@@ -81,6 +81,10 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
 
 ## 배포
 
+이 빌드 서버에서 `jhw7500/jhw-notion`의 운영 배포를 실행하거나 명령을 안내할 때는 작업 세션을 유지한 채 별도 일반 SSH 터미널에서 `~/jhw-deploy.sh --to origin/main`으로 시작한다. 이미 준비된 특정 후보를 지정할 때는 `~/jhw-deploy.sh --release <전체-ID>`를 사용한다.
+후보 검사와 배포 방식 판정은 스크립트에 맡긴다. `compatible`이면 기존 세션을 유지하고, `stopped`이면 스크립트가 표시하는 종료 대상과 y/n 승인 절차를 따른다. 사전 세션 종료를 요청하거나 개별 프로세스 종료·직접 활성화 명령으로 우회하지 않는다.
+스크립트 부재나 gate 실패 시 해당 단계·오류와 live 상태를 보고한다. 완료 보고 전 활성 release, 복구 대기, 서비스 복원 결과와 마지막 재개 판정을 확인한다.
+
 절차와 결과 코드는 `README.md`가 정본이다. 반복된 함정만 적는다.
 
 - 순서는 `--prepare` → `--status`(`clear: true`, `uncertain: 0`) → `--activate <release>`이다. 첫

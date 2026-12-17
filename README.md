@@ -185,6 +185,16 @@ default와 세션 binding은 유지한다. 비호환 변경은 그 변경에 별
 
 ### 기존 v2 설치에서 정지 배포하기
 
+빌드 서버에서는 저장소의 `scripts/jhw-deploy.sh`를 `install -m 700 scripts/jhw-deploy.sh ~/jhw-deploy.sh`로 설치한다. 평소 배포는 작업 세션을 열어 둔 채 **별도 일반 SSH 터미널**에서 다음 명령 하나로 시작한다.
+
+```bash
+~/jhw-deploy.sh --to origin/main
+```
+
+스크립트는 목표 커밋이 이미 live이면 종료한다. 그 외에는 checkout 이동과 후보 준비를 확인받고, 전체 release ID로 후보 상태를 조회한다. 후보가 하나면 ID를 자동 선택하고, 여러 개면 세션 종료 전에 목록을 표시한다. `compatible`이면 기존 세션과 서비스를 유지한 채 활성화 승인을 받는다. `stopped`일 때만 종료 대상과 y/n을 표시하고, 소비자와 복구 상태를 확인한 뒤 활성화·bootstrap 갱신을 진행한다. 이미 준비한 특정 후보는 `~/jhw-deploy.sh --release <전체-ID>`로 지정한다. 마지막 로그에서 활성 release, 링크, 중지한 서비스의 복원 결과를 확인한다. 후보 상태 조회는 정적 검사이므로 게시 시점의 소비자 경합이나 MCP 검증 오류는 실제 활성화 단계에서 발생할 수 있다.
+
+정지 배포의 종료 목록에는 설치기가 현재 소비자로 확인한 프로세스와 검증된 활성 lease를 실제로 열고 있는 프로세스가 들어간다. 세션 기록의 owner만 일치하면 참고용으로 표시한다. TERM과 KILL은 각각 승인할 때 PID와 종류를 표시한다. 스크립트는 표시 전에 Linux pidfd를 확보하고 승인 직후 소비자 목록을 다시 확인한다. 대상이 바뀌면 목록을 다시 조회하며, pidfd를 사용할 수 없으면 신호를 보내기 전에 중단한다.
+
 기존 릴리스가 보관된 관리 checkout에서 실행한다. 설치기의 `./install.sh --help` 출력에 `--status RELEASE_ID`가 있어야 한다.
 
 1. `./install.sh --prepare`의 `releaseId` 전체를 기록한다. 이미 준비한 후보를 배포할 때는 그 ID를 그대로 사용한다.
@@ -879,6 +889,35 @@ source checkout의 `npm run build`나 skill file 변경은 live runtime에 즉�
 MCP와 skill은 activation이 선택한 immutable generation에서 함께 제공된다. 첫 live rollout의
 재부팅 전 준비, 재부팅 후 ordinary SSH shell 활성화, 검증·복구 절차는
 [Phase 1A runbook](docs/project-control/phase1a-runbook.md)의 Issue #153 절을 따른다.
+
+### 배포 절차의 격리 시험
+
+Linux에서 저장소 루트를 기준으로 실행한다.
+
+```bash
+bash scripts/test-deploy-window.sh
+python3 scripts/test-deploy-window-sessions.py -v
+```
+
+첫 시험은 배포 방식 선택과 실패 시 서비스 복원을 검사한다. 두 번째 시험은 임시 세션 디렉터리와 시험용 자식 프로세스로 PID 시작 시각 대조, 재조회한 owner, 열린 lease, 격리 후보 선정을 확인한다. 승인 후에는 런타임 등록에 쓰는 인덱스 잠금을 획득하고 디렉터리·lease의 식별 정보와 내용을 다시 확인한다. 사용 중이거나 바뀐 항목은 보존한다. 시험은 세션과 invocation의 실제 격리 이동, 승인 대기 중 항목 교체, lease 사용, manifest 생성, 인덱스 잠금 충돌을 임시 디렉터리에서 확인한다.
+
+실제 설치기까지 검증하려면 빌드 서버에서 `bash scripts/test-deploy-candidate-integration.sh`를 실행한다. Docker 이미지 `jhw-notion-261-qa:node24`와 npm 레지스트리 접근이 필요하다. 시험은 `git archive HEAD`로 전달한 커밋을 사용하며 컨테이너 안에 임시 HOME, 배포 checkout, 로컬 bare origin을 만든다. 각 후보에 대해 운영 진입점의 `--to origin/main`을 실행하고 checkout 이동, prepare, 활성화 결과, 링크 및 최종 상태를 확인한다. 컨테이너에는 호스트의 Docker 소켓이나 운영 HOME을 마운트하지 않는다.
+
+### 독립 작업 트리에서 타입 검사 재현
+
+리뷰 대상 커밋의 저장소 루트에서 아래 블록을 실행한다. 빌드 서버의 npm 캐시에 잠금 파일의 패키지가 있어야 한다. 임시 디렉터리에 커밋된 소스와 의존성을 준비하므로 리뷰 작업 트리에 `node_modules`를 만들지 않는다.
+
+```bash
+(
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  git archive HEAD mcp-server | tar -x -C "$scratch"
+  cd "$scratch/mcp-server"
+  npm ci --offline --ignore-scripts --no-audit --no-fund
+  npm run typecheck
+)
+```
 
 ## 현재 Notion DB 스키마
 
