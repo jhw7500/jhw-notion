@@ -3,6 +3,10 @@ from contextlib import ExitStack
 import fcntl
 import json
 import os
+import pty
+import select
+import signal
+import termios
 from pathlib import Path
 import stat
 import subprocess
@@ -49,8 +53,12 @@ class DeploymentSessions(unittest.TestCase):
             stdout=subprocess.PIPE, check=True,
         ).stdout
 
-    def collect(self):
-        rows = self.helper("collect", self.invocations, self.sessions)
+    @staticmethod
+    def start_time(child):
+        return Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+    def collect(self, rows=""):
+        rows = self.helper("collect", rows=rows)
         return {int(pid): category for pid, _, category, *_ in
                 (row.split("\t") for row in rows.splitlines())}
 
@@ -80,7 +88,7 @@ class DeploymentSessions(unittest.TestCase):
     def test_consumer_output_contains_only_identity_and_category(self):
         child = self.child()
         start = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        rows = self.helper("collect", self.invocations, self.sessions,
+        rows = self.helper("collect",
                            rows=f"{child.pid}\tmanaged\t{start}\n")
         self.assertEqual(rows.splitlines(), [f"{child.pid}\t{start}\tmanaged"])
 
@@ -91,28 +99,107 @@ class DeploymentSessions(unittest.TestCase):
         stale = f"{child.pid}\t{start + 1}\tmanaged\n"
         self.assertEqual(self.helper("alive", rows=row), row)
         self.assertEqual(self.helper("alive", rows=stale), "")
-        self.assertEqual(self.helper("kill", "TERM", rows=stale), "")
+        command = self.observer(f"{child.pid}\tmanaged\t{start}\n")
+        result = subprocess.run(command, input=stale, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 5, result.stderr)
         self.assertIsNone(child.poll())
 
-    def test_registration_rescan(self):
+    def observer(self, observations):
+        script = "import fs from 'node:fs'; process.stdout.write(fs.readFileSync(process.argv[1] + '/observations'));"
+        (self.checkout / "observations").write_text(observations)
+        return [sys.executable, "-c", HELPER, "signal", "TERM", str(self.checkout), script]
+
+    def signal_with_approval(self, command, rows, on_prompt=None):
+        # Only the children owned by this test may appear in either observation.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        def terminal():
+            os.setsid()
+            fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+        try:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=slave,
+                                  preexec_fn=terminal) as runner:
+                try:
+                    runner.stdin.write(rows.encode())
+                    runner.stdin.close()
+                    prompt = b""
+                    deadline = time.monotonic() + 10
+                    while b"[y/N]" not in prompt:
+                        ready, _, _ = select.select([master], [], [], max(0, deadline - time.monotonic()))
+                        self.assertTrue(ready, "signal approval prompt timed out")
+                        prompt += os.read(master, 2048)
+                    if on_prompt:
+                        on_prompt()
+                    os.write(master, b"y\n")
+                    return runner.wait(timeout=10)
+                finally:
+                    if runner.poll() is None:
+                        runner.kill()
+        finally:
+            os.close(slave)
+
+    def test_owner_record_is_diagnostic_only(self):
         child = self.child()
+        start = self.start_time(child)
         record = self.group / ("i-" + "1" * 32) / "manifest.json"
         record.parent.mkdir()
-        start = int(Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
-        owner = dict(pid=child.pid, uid=os.getuid(), startTime=str(start + 1))
-        record.write_text(json.dumps({"owner": owner}))
-        self.assertNotIn(child.pid, self.collect())
-        owner["startTime"] = str(start)
-        record.write_text(json.dumps({"owner": owner}))
-        self.assertEqual(self.collect().get(child.pid), "v2-owner")
+        for contents in ('{"owner":', json.dumps({"owner": {"pid": child.pid, "uid": os.getuid(),
+                                                           "bootId": "older-boot", "startTime": start}})):
+            record.write_text(contents)
+            self.assertNotIn(child.pid, self.collect())
+        owner = f"owner\t{child.pid}\t{start}\n"
+        self.assertEqual(self.collect(owner)[child.pid], "owner-info")
+        command = self.observer(owner)
+        for category in ("owner-info", "managed", "lease"):
+            result = subprocess.run(command, input=f"{child.pid}\t{start}\t{category}\n",
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 5, result.stderr)
+            self.assertIsNone(child.poll())
 
     def test_open_session_lease(self):
-        directory = self.sessions / ("s-" + "2" * 32)
-        directory.mkdir()
-        lease = directory / "lease"
+        lease = self.sessions / ("s-" + "2" * 32) / "lease"
+        lease.parent.mkdir()
         lease.touch()
         child = self.child(lease)
-        self.assertEqual(self.collect().get(child.pid), "lease")
+        info = lease.stat()
+        evidence = f"lease\t{info.st_dev}\t{info.st_ino}\t{lease}\n"
+        self.assertEqual(self.collect(evidence)[child.pid], "lease")
+        self.assertNotIn(child.pid, self.collect(evidence.replace(str(lease), str(lease) + ".old")))
+        rows = f"{child.pid}\t{self.start_time(child)}\tlease\n"
+        result = self.signal_with_approval(self.observer(evidence), rows)
+        self.assertEqual(result, 0)
+        self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+
+    def test_lost_evidence_after_approval_preserves_child(self):
+        child = self.child()
+        start = self.start_time(child)
+        current = f"{child.pid}\tmanaged\t{start}\n"
+        rows = f"{child.pid}\t{start}\tmanaged\n"
+        command = self.observer(current)
+        def withdraw():
+            (self.checkout / "observations").write_text("")
+        self.assertEqual(self.signal_with_approval(command, rows, withdraw), 5)
+        self.assertIsNone(child.poll())
+
+    def test_observer_uses_only_confirmed_runtime_records(self):
+        scripts = self.checkout / "scripts"
+        (scripts / "runtime-safety.mjs").write_text("""
+export function inspectSessionConsumers(_, verify) {
+  verify({pid: 101, startTime: '10', category: 'managed'});
+  verify({pid: 102, startTime: '20', category: 'legacy'});
+  return {counts: {managed: 1, legacy: 0}};
+}
+""")
+        (scripts / "runtime-store.mjs").write_text("""
+export function inspectSessionBindingsV2() {
+  return [{live: true, kind: 'session', id: 's-123', owner: {pid: 103, startTime: '30'},
+           lease: {dev: '1', ino: '2'}}];
+}
+""")
+        source = DRIVER.split("read -r -d '' INSTALLER_JS <<'JS'\n", 1)[1].split("\nJS\n", 1)[0]
+        output = subprocess.check_output(["node", "--input-type=module", "-e", source, self.checkout], text=True)
+        self.assertEqual(output.splitlines(), ["101\tmanaged\t10",
+                         f"lease\t1\t2\t{self.sessions}/s-123/lease", "owner\t103\t30"])
 
     def test_quarantine_candidates(self):
         def creating(index):

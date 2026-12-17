@@ -83,176 +83,174 @@ trap 'exit 129' HUP
 trap 'exit 143' TERM
 trap 'exit 141' PIPE  # tee가 죽은 뒤 쓰기로 받는 SIGPIPE도 restore를 거쳐 끝나게
 
-# ---- Python helper: collect(lease·v2 owner 합치기) / kill / alive -------------------------------
+# ---- Python helper: 소비자·진단 목록 / pidfd 신호 / 생존 확인 -------------------------------
 read -r -d '' HELPER <<'PY'
-import glob, json, os, signal, sys
+import glob, os, signal, subprocess, sys
+from contextlib import ExitStack
 
-def start_of(pid):
-    try:
-        s = open(f"/proc/{pid}/stat").read()
-        return s[s.rindex(")") + 2:].split()[19]
-    except Exception:
-        return None
+INSTALLER_CATEGORIES = {"tui", "app_server", "legacy", "managed"}
+SIGNAL_CATEGORIES = INSTALLER_CATEGORIES | {"lease"}
 
-def parent_of(pid):
+def proc_stat(pid):
     try:
-        s = open(f"/proc/{pid}/stat").read()
-        return int(s[s.rindex(")") + 2:].split()[1])
-    except Exception:
+        with open(f"/proc/{pid}/stat") as stream:
+            fields = stream.read().rsplit(")", 1)[1].split()
+        return int(fields[1]), fields[19]
+    except (OSError, IndexError, ValueError):
+        return 0, None
+
+def observations(lines):
+    consumers, owners, leases = {}, {}, {}
+    for line in lines.splitlines():
+        fields = line.split("\t")
+        if len(fields) == 4 and fields[0] == "lease":
+            _, dev, ino, path = fields
+            if dev.isdigit() and ino.isdigit() and os.path.isabs(path):
+                leases[int(dev), int(ino)] = path
+            continue
+        if len(fields) != 3:
+            continue
+        key, value, start = fields
+        if key == "owner" and value.isdigit() and start.isdigit():
+            owners[int(value)] = (start, "owner-info")
+        elif key.isdigit() and value in INSTALLER_CATEGORIES and start.isdigit():
+            consumers[int(key)] = (start, value)
+    if leases:
+        for directory in glob.glob("/proc/[0-9]*"):
+            pid = int(os.path.basename(directory))
+            if pid in consumers:
+                continue
+            before = proc_stat(pid)[1]
+            try:
+                if before is None or os.stat(directory).st_uid != os.getuid():
+                    continue
+                for fd in os.listdir(directory + "/fd"):
+                    try:
+                        descriptor = f"{directory}/fd/{fd}"
+                        st = os.stat(descriptor)
+                        expected = leases.get((st.st_dev, st.st_ino))
+                        if expected is None or os.readlink(descriptor) != expected:
+                            continue
+                    except OSError:
+                        continue
+                    consumers[pid] = (before, "lease")
+                    break
+            except OSError:
+                continue
+
+    ancestors, pid = set(), os.getpid()
+    while pid > 1 and pid not in ancestors:
+        ancestors.add(pid)
+        pid = proc_stat(pid)[0]
+    result = {}
+    owners.update(consumers)
+    for pid, (start, category) in owners.items():
+        try:
+            if pid <= 1 or os.stat(f"/proc/{pid}").st_uid != os.getuid() or proc_stat(pid)[1] != start:
+                continue
+            if pid in ancestors:
+                category = "ancestor:" + category
+            elif os.getpgid(pid) == os.getpgrp():
+                continue
+            result[pid] = (start, category)
+        except OSError:
+            continue
+    return result
+
+def signal_window(sig, repo, observer, rows):
+    def current():
+        data = subprocess.run(["node", "--input-type=module", "-e", observer, repo],
+                              capture_output=True, text=True, check=True)
+        return observations(data.stdout)
+
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        sys.exit("이 호스트에서는 pidfd 종료 확인을 지원하지 않습니다.")
+    with ExitStack() as stack:
+        pinned = {}
+        for pid, start, category in rows:
+            if category not in SIGNAL_CATEGORIES or pid <= 1:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            stack.callback(os.close, fd)
+            if proc_stat(pid)[1] == start:
+                pinned[pid] = (fd, start, category)
+        seen = current()
+        approved = {pid: row for pid, row in pinned.items() if seen.get(pid) == row[1:]}
+        if not approved or len(approved) != len(rows):
+            return 5
+        print(f"  {sig.name} 승인 대상 (PID / 종류):", flush=True)
+        for pid, (_, _, category) in approved.items():
+            print(f"  {pid}  {category}", flush=True)
+        with open("/dev/tty", "r") as tty:
+            print(f"위 {len(approved)}개 프로세스에 {sig.name} 신호를 보낼까요? [y/N] ", file=sys.stderr, end="", flush=True)
+            if tty.readline().strip().lower() not in ("y", "yes"):
+                return 3
+        seen = current()
+        if any(seen.get(pid) != row[1:] for pid, row in approved.items()):
+            return 5
+        for pid, (fd, _, _) in approved.items():
+            try:
+                signal.pidfd_send_signal(fd, sig)
+                print(f"  {sig.name} -> {pid}")
+            except ProcessLookupError:
+                continue
         return 0
 
-def rows(stdin):
-    for line in stdin.read().splitlines():
-        f = line.split("\t")
-        if len(f) >= 2 and f[0].isdigit():
-            yield int(f[0]), f[1], line
-
 mode = sys.argv[1]
+data = sys.stdin.read()
 if mode == "collect":
-    inv, sess = sys.argv[2], sys.argv[3]
-    uid = os.getuid()
-    anc, p = set(), os.getpid()
-    while p > 1:  # 이 스크립트와 그 조상(터미널 셸)
-        anc.add(p)
-        p = parent_of(p)
-    try:
-        mypg = os.getpgid(0)  # 이 스크립트의 프로세스 그룹(tee·helper 등)은 대상에서 뺀다
-    except Exception:
-        mypg = None
-    found = {}
-    seen_start = {}
-    # stdin: installer(inspectConsumers)가 세는 consumer "pid<TAB>category<TAB>starttime"
-    for line in sys.stdin.read().splitlines():
-        f = line.split("\t")
-        if len(f) == 3 and f[0].isdigit():
-            found.setdefault(int(f[0]), f[1])
-            seen_start[int(f[0])] = f[2]
-    # 살아 있는 owner를 가진 v2 invocation 기록: installer inventory는 세지 않지만 호환 활성화를 막는다
-    for m in glob.glob(os.path.join(inv, "*", "i-*", "manifest.json")):
-        try:
-            o = json.load(open(m)).get("owner") or {}
-            pid, st = int(o["pid"]), str(o["startTime"])
-        except Exception:
-            continue
-        if o.get("uid") == uid and start_of(pid) == st:
-            found.setdefault(pid, "v2-owner")
-    # lease를 연 프로세스: owner가 죽은 뒤 init 밑에 남은 MCP 로더(node -e)처럼 위 두 목록에 안 잡히는 경우
-    leases = set()
-    for lf in glob.glob(os.path.join(inv, "*", "i-*", "lease")) + glob.glob(os.path.join(sess, "s-*", "lease")):
-        try:
-            st = os.stat(lf)
-            leases.add((st.st_dev, st.st_ino))
-        except Exception:
-            pass
-    if leases:
-        for pd in glob.glob("/proc/[0-9]*"):
-            try:
-                if os.stat(pd).st_uid != uid:
-                    continue
-                pid = int(os.path.basename(pd))
-                for fd in os.listdir(pd + "/fd"):
-                    try:
-                        st = os.stat(f"{pd}/fd/{fd}")
-                    except Exception:
-                        continue
-                    if (st.st_dev, st.st_ino) in leases:
-                        found.setdefault(pid, "lease")
-                        break
-            except Exception:
-                continue
-    for pid in sorted(found):
-        st = start_of(pid)
-        if st is None:
-            continue
-        if pid in seen_start and seen_start[pid] != st:
-            continue  # 확인한 뒤에 PID가 다른 프로세스로 재사용됐다
-        try:
-            if mypg is not None and pid not in anc and os.getpgid(pid) == mypg:
-                continue
-        except Exception:
-            continue
-        try:
-            if os.stat(f"/proc/{pid}").st_uid != uid:
-                continue
-        except Exception:
-            continue
-        cat = ("ancestor:" if pid in anc else "") + found[pid]
-        print("\t".join([str(pid), st, cat]))
-elif mode == "kill":
-    sig = getattr(signal, "SIG" + sys.argv[2])
-    for pid, st, _ in rows(sys.stdin):
-        if start_of(pid) == st:  # PID 재사용을 피하려고 시작 시각이 같을 때만 보낸다
-            try:
-                os.kill(pid, sig)
-                print(f"  {sys.argv[2]} -> {pid}")
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                print(f"  {pid}: 권한 없음")
-elif mode == "alive":
-    for pid, st, line in rows(sys.stdin):
-        if start_of(pid) == st:
-            print(line)
+    for pid, (start, category) in sorted(observations(data).items()):
+        print(f"{pid}\t{start}\t{category}")
+else:
+    rows = [(int(pid), start, category) for pid, start, category in
+            (line.split("\t") for line in data.splitlines() if line) if pid.isdigit()]
+    if mode == "alive":
+        for pid, start, category in rows:
+            if proc_stat(pid)[1] == start:
+                print(f"{pid}\t{start}\t{category}")
+    elif mode == "signal":
+        sys.exit(signal_window({"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}[sys.argv[2]],
+                               sys.argv[3], sys.argv[4], rows))
+    else:
+        sys.exit("unknown helper operation")
 PY
 
-# ---- installer가 세는 consumer를 PID별로 찾는다 ------------------------------------------------
-# installer의 inspectConsumers는 집계만 돌려준다. 분류 규칙을 복제하면 installer가 바뀔 때 어긋나므로,
-# excludePids로 후보를 반씩 빼며 집계가 줄어드는 PID를 찾는다(스캔 1회 ~20ms, consumer 16개에 ~100회).
 read -r -d '' INSTALLER_JS <<'JS'
-import fs from 'node:fs';
-const [safetyPath, repo] = process.argv.slice(1);
-let s;
-try { s = await import(safetyPath); } catch { console.log('ERR import'); process.exit(0); }
-if (typeof s.inspectConsumers !== 'function') { console.log('ERR api'); process.exit(0); }
-const uid = process.getuid();
-const pool = [];
-for (const n of fs.readdirSync('/proc')) {
-  if (!/^\d+$/.test(n)) continue;
-  try { if (fs.statSync('/proc/' + n).uid === uid) pool.push(Number(n)); } catch {}
+const repo = process.argv[1];
+const safety = await import(repo + '/scripts/runtime-safety.mjs');
+const candidates = [];
+// A callback fires before the final process identity checks. Only publish a
+// category when every observed candidate in it passed those checks.
+const inventory = safety.inspectSessionConsumers({repositoryRoot: repo}, ({pid, category, startTime}) => {
+  candidates.push({pid, category, startTime});
+  return false;
+});
+for (const [category, count] of Object.entries(inventory.counts)) {
+  const group = candidates.filter(row => row.category === category);
+  if (group.length !== count) continue;
+  for (const {pid, startTime} of group) console.log([pid, category, startTime].join('\t'));
 }
-const keys = ['tui', 'app_server', 'legacy', 'managed'];
-const scan = ex => s.inspectConsumers({ repositoryRoot: repo, excludePids: ex });
-const total = r => keys.reduce((a, k) => a + (r.counts?.[k] ?? 0), 0);
-function attempt() {
-  const base = scan(pool);  // pool 밖(목록을 만든 뒤 생긴) consumer
-  const found = new Map();
-  const search = S => {
-    const set = new Set(S);
-    const r = scan(pool.filter(p => !set.has(p)));
-    if (total(r) - total(base) <= 0) return;
-    if (S.length === 1) {
-      found.set(S[0], keys.find(k => (r.counts[k] ?? 0) > (base.counts[k] ?? 0)) ?? 'unknown');
-      return;
-    }
-    const mid = S.length >> 1;
-    search(S.slice(0, mid));
-    search(S.slice(mid));
-  };
-  search(pool);
-  return { base, found, after: scan(pool) };
-}
-let res = attempt();
-if (total(res.after) !== total(res.base)) res = attempt();  // 찾는 동안 consumer가 생기거나 없어지면 한 번 더
-// 확인: 탐색 중 잠깐 있던 consumer(hook 등)가 무관한 PID를 consumer로 보이게 할 수 있다.
-// 후보 하나만 남긴 스캔과 후보까지 뺀 스캔의 차이가 정확히 1이고 같은 종류인 것을 연속 두 번 확인한 것만 인정한다.
-const startOf = pid => { try { const t = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return t.slice(t.lastIndexOf(')') + 2).split(' ')[19]; } catch { return null; } };
-let dropped = 0;
-for (const [pid, cat] of res.found) {
-  const st = startOf(pid);
-  let ok = st !== null;
-  for (let i = 0; ok && i < 2; i++) {
-    const others = pool.filter(p => p !== pid);
-    const withIt = scan(others), without = scan(pool);
-    ok = total(withIt) - total(without) === 1 && (withIt.counts[cat] ?? 0) - (without.counts[cat] ?? 0) === 1;
+try {
+  const store = await import(repo + '/scripts/runtime-store.mjs');
+  for (const record of store.inspectSessionBindingsV2({repositoryRoot: repo})) {
+    if (!record.live) continue;
+    const namespace = record.kind === 'session' ? 'sessions' : 'invocations/' + record.bootstrapId;
+    const lease = repo + '/.jhw-runtime/v2/' + namespace + '/' + record.id + '/lease';
+    if (/[\t\r\n]/.test(lease)) throw new Error('invalid lease path');
+    console.log(['lease', record.lease.dev, record.lease.ino, lease].join('\t'));
+    console.log(['owner', record.owner.pid, record.owner.startTime].join('\t'));
   }
-  if (ok && startOf(pid) === st) console.log(`${pid}\t${cat}\t${st}`);
-  else dropped++;
+} catch {
+  // An incomplete registration has no verified lease. session_step handles it.
+  console.error('검증된 v2 lease 목록을 읽을 수 없습니다.');
 }
-if (total(res.after) !== total(res.base) || dropped) console.log('WARN churn');
 JS
 
 helper() { python3 -c "$HELPER" "$@"; }
-installer_consumers() { node --input-type=module -e "$INSTALLER_JS" "$A/scripts/runtime-safety.mjs" "$A" 2>/dev/null || echo "ERR node"; }
+installer_consumers() { node --input-type=module -e "$INSTALLER_JS" "$A"; }
 show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %s\n", $1, $3}'; }
 header() { printf '  %-8s %s\n' PID 종류; }
 ask() { local a; read -r -p "$1 [y/N] " a </dev/tty || return 1; [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]; }
@@ -516,16 +514,13 @@ fi
 
 # ---- 1·2단계: consumer 정리와 v2 세션 검사. 2단계에서 새로 생긴 세션이 보이면 1단계를 한 번 더 한다 ----
 consumer_step() {
-  local round=0 INST LIST ANC LEFT n
+  local round=0 INST LIST ANC LEFT
   while :; do
-    INST=$(installer_consumers)
-    # 찾는 동안 consumer가 생기거나 없어졌으면(hook 등) 1초 뒤 한 번 더 찾는다. 남은 후보는 개별 확인을 통과한 것뿐이다.
-    if grep -q '^WARN churn' <<<"$INST"; then sleep 1; INST=$(installer_consumers); fi
-    case "$INST" in ERR*) echo "  (installer 집계를 PID별로 나누지 못했습니다: ${INST%%$'\n'*}. lease·v2 기록만 보이며, 최종 판정은 4단계 status gate가 합니다.)" ;; esac
-    grep -q '^WARN churn' <<<"$INST" && echo "  (목록을 만드는 동안 consumer가 생기거나 없어졌습니다. 종료 뒤 다시 확인합니다.)"
-    LIST=$(printf '%s\n' "$INST" | helper collect "$A/.jhw-runtime/v2/invocations" "$A/.jhw-runtime/v2/sessions")
-    ANC=$(printf '%s\n' "$LIST" | awk -F'\t' '$3 ~ /^ancestor:/')
-    LIST=$(printf '%s\n' "$LIST" | awk -F'\t' 'NF && $3 !~ /^ancestor:/')
+    INST=$(installer_consumers) || stop "소비자 확인 실패: 자동 종료를 중단합니다." 3
+    LIST=$(printf '%s\n' "$INST" | helper collect) || stop "소비자 목록을 읽을 수 없습니다." 3
+    printf '%s\n' "$LIST" | awk -F'\t' '$3 ~ /owner-info$/ {print "  세션 owner 참고(종료 대상 제외):", $1}'
+    ANC=$(printf '%s\n' "$LIST" | awk -F'\t' '$3 ~ /^ancestor:/ && $3 !~ /owner-info$/')
+    LIST=$(printf '%s\n' "$LIST" | awk -F'\t' 'NF && $3 !~ /^ancestor:/ && $3 != "owner-info"')
     if [ -n "$ANC" ]; then
       echo "  이 스크립트를 실행한 프로세스 자신이 consumer입니다:"
       show "$ANC"
@@ -543,8 +538,12 @@ consumer_step() {
     echo "  Claude 세션(tui)은 종료돼도 나중에 claude --resume 으로 이어집니다. 진행 중인 작업이 없는지 먼저 확인하세요."
     echo "  Codex app_server가 있으면 Codex daemon도 멈춥니다(끝나면 다시 시작). PC의 Codex 앱이 켜져 있으면 다시 살아납니다."
     echo "  claude-mem worker도 멈춥니다(observer용 headless claude를 다시 띄우므로, 끝나면 다시 시작)."
-    n=$(printf '%s\n' "$LIST" | wc -l)
-    ask "위 ${n}개 프로세스를 종료할까요?" || stop "종료하지 않았습니다. 직접 정리한 뒤 다시 실행하세요." 3
+    printf '%s\n' "$LIST" | helper signal TERM "$A" "$INSTALLER_JS"
+    case $? in
+      0) ;;
+      5) continue ;;
+      *) stop "종료 승인을 받지 못했거나 소비자 확인에 실패했습니다." 3 ;;
+    esac
     if (( ! MEM_STOPPED )); then
       local mem_pid
       mem_pid=$(pgrep -u "$(id -u)" -f "$MEMWORKER_PATTERN --daemon" | head -n 1)
@@ -558,7 +557,6 @@ consumer_step() {
       echo "--- Codex app-server daemon 정지"
       "$CODEX" app-server daemon stop && DAEMON_STOPPED=1
     fi
-    printf '%s\n' "$LIST" | helper kill TERM
     LEFT=""
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       LEFT=$(printf '%s\n' "$LIST" | helper alive)
@@ -568,7 +566,12 @@ consumer_step() {
     if [ -n "$LEFT" ]; then
       echo "  TERM 뒤 10초가 지나도 남은 프로세스:"
       show "$LEFT"
-      if ask "강제 종료(KILL)할까요?"; then printf '%s\n' "$LEFT" | helper kill KILL; sleep 1; fi
+      printf '%s\n' "$LEFT" | helper signal KILL "$A" "$INSTALLER_JS"
+      case $? in
+        0) sleep 1 ;;
+        5) ;;
+        *) stop "강제 종료를 중단했습니다." 3 ;;
+      esac
     fi
     echo "  3초 뒤 다시 확인합니다(되살아나는 프로세스 확인)."
     sleep 3
