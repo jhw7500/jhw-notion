@@ -37,8 +37,8 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
 3. **노션 이벤트 조회 (MCP — bash 파이프 불가)**
    - 노션 소스가 활성일 때 `jhw_search(db="projects", query=<키워드>)`로 후보를 찾는다. 저장소명과 현재 요청에서 확인된 별칭을 각각 조회하고 페이지 ID로 중복을 제거한다.
    - 제목 검색만으로 현재 저장소에 연결된 프로젝트를 식별할 수 없으면 빈 검색어로 projects DB 후보를 최대 50개 조회한다. 후보의 프로젝트 페이지에서 현재 저장소 URL 등 연결 근거를 확인한다.
-   - 페이지 ID로 중복을 제거한 전체 검색 후보에서 제목을 대소문자 구분 없이 대조한다. 서로 다른 ID가 같은 제목이면 그 제목의 `jhw_history` 조회를 건너뛰고 후보 URL을 각각 표시한다. 나머지 후보 중 현재 저장소와 관계가 확인된 프로젝트만 정확한 제목으로 조회한다.
-   - 검색 도구를 사용할 수 없으면 기존 `project = PROJECT` 조회를 시도하고 반환된 프로젝트 제목을 표시한다. 검색의 `truncated` 또는 `searchIncomplete`가 참이면 후보 목록이 불완전하다고 표시한다.
+   - 저장소와의 연결을 확인한 각 프로젝트 페이지의 ID로 `jhw_history(project_id=<페이지 ID>)`를 호출한다. 동명 후보도 각 페이지의 연결 근거를 따로 확인하며, 식별할 수 없는 후보는 URL만 표시한다.
+   - 검색을 사용할 수 없거나 실패하면 노션 조회를 건너뛰고 사유를 표시한다. `truncated` 또는 `searchIncomplete`이면 검색이 불완전하다고 표시하고, 이미 연결을 확인한 ID만 조회한다. 확인된 ID가 없으면 노션 조회를 건너뛴다. 두 경우 모두 선택된 세션·깃 결과는 계속 출력한다.
    - 프로젝트별 반환 JSON의 `timeline[]` (각 `{date, type, title, status?, url?}`)을 합치고 같은 페이지 URL의 중복을 제거한다. 결과에 프로젝트 제목과 이벤트 URL을 함께 표시한다
    - 노션 이벤트는 **날짜 단위(date-only)** — 시각이 없으므로 해당 날짜 `00:00`(그 날짜 블록 맨 앞)에 배치
    - `--since` / `--last` 가 있으면 `date >= SINCE`로 필터한 뒤 최근 N개로 절단 (깃과 동일 순서)
@@ -105,7 +105,7 @@ emit_session() {
 
 ```
 jhw_search(db="projects", query="<저장소명 또는 확인된 별칭>")
-jhw_history(project="<연관성이 확인된 프로젝트의 정확한 제목>")
+jhw_history(project_id="<현재 저장소와의 연결을 확인한 프로젝트 페이지 ID>")
 → { project, totalEvents, timeline: [ {date, type:"project|decision", title, status?, url?} ] }
 ```
 
