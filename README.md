@@ -171,6 +171,14 @@ default와 세션 binding은 유지한다. 비호환 변경은 그 변경에 별
 
 ### 기존 v2 설치에서 정지 배포하기
 
+빌드 서버에서는 저장소의 `scripts/jhw-deploy.sh`를 `install -m 700 scripts/jhw-deploy.sh ~/jhw-deploy.sh`로 설치한다. 평소 배포는 작업 세션을 열어 둔 채 **별도 일반 SSH 터미널**에서 다음 명령 하나로 시작한다.
+
+```bash
+~/jhw-deploy.sh --to origin/main
+```
+
+스크립트는 목표 커밋이 이미 live이면 종료한다. 그 외에는 checkout 이동과 후보 준비를 확인받고, 전체 release ID로 후보 상태를 조회한다. 후보가 하나면 ID를 자동 선택하고, 여러 개면 세션 종료 전에 목록을 표시한다. `compatible`이면 기존 세션과 서비스를 유지한 채 활성화 승인을 받는다. `stopped`일 때만 종료 대상과 y/n을 표시하고, 소비자와 복구 상태를 확인한 뒤 활성화·bootstrap 갱신을 진행한다. 이미 준비한 특정 후보는 `~/jhw-deploy.sh --release <전체-ID>`로 지정한다. 마지막 로그에서 활성 release, 링크, 중지한 서비스의 복원 결과를 확인한다. 후보 상태 조회는 정적 검사이므로 게시 시점의 소비자 경합이나 MCP 검증 오류는 실제 활성화 단계에서 발생할 수 있다.
+
 기존 릴리스가 보관된 관리 checkout에서 실행한다. 설치기의 `./install.sh --help` 출력에 `--status RELEASE_ID`가 있어야 한다.
 
 1. `./install.sh --prepare`의 `releaseId` 전체를 기록한다. 이미 준비한 후보를 배포할 때는 그 ID를 그대로 사용한다.

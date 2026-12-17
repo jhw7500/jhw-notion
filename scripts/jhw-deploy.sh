@@ -1,0 +1,717 @@
+#!/usr/bin/env bash
+# jhw-notion 고정 배포 스크립트. 배포마다 새로 쓰지 않는다: release·checkout·consumer·컨테이너를 실행할 때 찾는다.
+# SSH로 연 일반 터미널에서 실행한다. Claude·Codex 세션 안에서는 거부한다(그 세션 자체가 consumer다).
+#
+#   ~/jhw-deploy.sh [옵션]
+#     --to REF          checkout을 REF(예: origin/main)로 옮긴 뒤 배포한다(origin/<branch>면 fetch, detached, y/n)
+#     --release ID      배포할 release(기본: checkout HEAD로 준비된 release, 없으면 y/n으로 --prepare)
+#     기본 방식은 --status RELEASE_ID 결과로 자동 선택한다. compatible이면 세션을 유지한다.
+#     --stopped         명시적 정지 배포(--activate 뒤 --refresh-bootstrap). 호환 전환이 거부되고 그 변경에
+#                       정지 이행 경로가 있을 때만 쓴다(README 「배포」의 변경/상태 표)
+#                       managed v1→v2 최초 이행(--migrate-codex-config 포함)은 이 스크립트 범위 밖이다
+#     --checkout PATH   활성화 checkout(기본: ~/.claude/commands/jhw 링크에서 찾음)
+#     --note TEXT       완료 줄 뒤에 붙일 안내(예: 이어 갈 세션의 resume 명령)
+#   CHECK_ONLY=1 ~/jhw-deploy.sh ...   목록과 gate만 보여 주고 checkout·프로세스·컨테이너·release를 바꾸지 않는다
+#
+# 단계: 0 사전 확인(+checkout 이동·prepare) → 1 consumer 목록·y/n 종료 → 2 v2 세션 검사·잔여물 격리
+#       → 3 healthcheck 컨테이너 정지(y/n) → 4 status gate → 5 활성화(y/n)·검증.
+# 끝나면 멈춘 서비스를 다시 시작하고, 마지막 줄(===)에 다른 세션을 재개해도 되는지 적는다.
+# 반영한 함정은 Claude memory의 deploy-quiescence-traps.md·deploy-script-yn-terminate.md에 있다.
+set -u -o pipefail
+
+CHECKOUT="" RELEASE="" MODE=auto TO="" NOTE=""
+need() { [ "$2" -ge 2 ] || { echo "$1 뒤에 값이 필요합니다. --help 참고"; exit 2; }; }
+while (( $# )); do
+  case "$1" in
+    --to) need "$1" $#; TO="$2"; shift 2 ;;
+    --release) need "$1" $#; RELEASE="$2"; shift 2 ;;
+    --stopped) MODE=stopped; shift ;;
+    --checkout) need "$1" $#; CHECKOUT="$2"; shift 2 ;;
+    --note) need "$1" $#; NOTE="$2"; shift 2 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0"; exit 0 ;;  # 맨 위 주석 블록
+    *) echo "알 수 없는 인자: $1 (--help 참고)"; exit 2 ;;
+  esac
+done
+
+CHECK_ONLY="${CHECK_ONLY:-0}"
+CODEX="$HOME/.codex/packages/standalone/current/bin/codex"
+# claude-mem은 자동 업데이트되므로 버전을 고정하지 않고 실행 중인 worker의 스크립트 경로를 찾는다.
+MEMWORKER_PATTERN='claude-mem/[^/]+/scripts/worker-service\.cjs'
+STAMP=$(date +%Y%m%d%H%M%S)
+LOGDIR="$HOME/jhw-deploy-logs"
+mkdir -p "$LOGDIR"
+LOG="$LOGDIR/deploy-$STAMP.log"
+QDIR="$HOME/jhw-deploy-quarantine/$STAMP"  # 중단된 등록 잔여물을 지우지 않고 옮겨 두는 곳
+TMP=$(mktemp -d)
+# tee -i: Ctrl-C에 tee가 같이 죽으면 restore의 출력이 끊긴 파이프에 막혀 재시작이 중간에 멈춘다.
+exec > >(tee -ia "$LOG") 2>&1
+
+DAEMON_STOPPED=0
+MEM_STOPPED=0
+MEMWORKER=""
+STOPPED_CONTAINERS=()
+MOVED_FROM=""
+A=""
+ACTIVATING=0   # 5단계 활성화를 시작했는지. 그 전에는 live를 바꾸는 명령이 없다.
+VERDICT="=== 배포 안 함(스크립트가 활성화 전에 끝남): live는 이전 release 그대로이므로 다른 세션 재개 가능. 이 출력을 작업 세션에 붙여 주세요."
+# 신호로 끝나도 EXIT trap(restore)이 돌게 한다.
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+trap 'exit 141' PIPE  # tee가 죽은 뒤 쓰기로 받는 SIGPIPE도 restore를 거쳐 끝나게
+
+# ---- Python helper: collect(lease·v2 owner 합치기) / kill / alive -------------------------------
+read -r -d '' HELPER <<'PY'
+import glob, json, os, signal, subprocess, sys
+
+def start_of(pid):
+    try:
+        s = open(f"/proc/{pid}/stat").read()
+        return s[s.rindex(")") + 2:].split()[19]
+    except Exception:
+        return None
+
+def parent_of(pid):
+    try:
+        s = open(f"/proc/{pid}/stat").read()
+        return int(s[s.rindex(")") + 2:].split()[1])
+    except Exception:
+        return 0
+
+def rows(stdin):
+    for line in stdin.read().splitlines():
+        f = line.split("\t")
+        if len(f) >= 2 and f[0].isdigit():
+            yield int(f[0]), f[1], line
+
+mode = sys.argv[1]
+home = os.path.expanduser("~")
+if mode == "collect":
+    inv, sess = sys.argv[2], sys.argv[3]
+    uid = os.getuid()
+    anc, p = set(), os.getpid()
+    while p > 1:  # 이 스크립트와 그 조상(터미널 셸)
+        anc.add(p)
+        p = parent_of(p)
+    try:
+        mypg = os.getpgid(0)  # 이 스크립트의 프로세스 그룹(tee·helper 등)은 대상에서 뺀다
+    except Exception:
+        mypg = None
+    found = {}
+    seen_start = {}
+    # stdin: installer(inspectConsumers)가 세는 consumer "pid<TAB>category<TAB>starttime"
+    for line in sys.stdin.read().splitlines():
+        f = line.split("\t")
+        if len(f) == 3 and f[0].isdigit():
+            found.setdefault(int(f[0]), f[1])
+            seen_start[int(f[0])] = f[2]
+    # 살아 있는 owner를 가진 v2 invocation 기록: installer inventory는 세지 않지만 호환 활성화를 막는다
+    for m in glob.glob(os.path.join(inv, "*", "i-*", "manifest.json")):
+        try:
+            o = json.load(open(m)).get("owner") or {}
+            pid, st = int(o["pid"]), str(o["startTime"])
+        except Exception:
+            continue
+        if o.get("uid") == uid and start_of(pid) == st:
+            found.setdefault(pid, "v2-owner")
+    # lease를 연 프로세스: owner가 죽은 뒤 init 밑에 남은 MCP 로더(node -e)처럼 위 두 목록에 안 잡히는 경우
+    leases = set()
+    for lf in glob.glob(os.path.join(inv, "*", "i-*", "lease")) + glob.glob(os.path.join(sess, "s-*", "lease")):
+        try:
+            st = os.stat(lf)
+            leases.add((st.st_dev, st.st_ino))
+        except Exception:
+            pass
+    if leases:
+        for pd in glob.glob("/proc/[0-9]*"):
+            try:
+                if os.stat(pd).st_uid != uid:
+                    continue
+                pid = int(os.path.basename(pd))
+                for fd in os.listdir(pd + "/fd"):
+                    try:
+                        st = os.stat(f"{pd}/fd/{fd}")
+                    except Exception:
+                        continue
+                    if (st.st_dev, st.st_ino) in leases:
+                        found.setdefault(pid, "lease")
+                        break
+            except Exception:
+                continue
+    for pid in sorted(found):
+        st = start_of(pid)
+        if st is None:
+            continue
+        if pid in seen_start and seen_start[pid] != st:
+            continue  # 확인한 뒤에 PID가 다른 프로세스로 재사용됐다
+        try:
+            if mypg is not None and pid not in anc and os.getpgid(pid) == mypg:
+                continue
+        except Exception:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+        except Exception:
+            continue
+        cat = ("ancestor:" if pid in anc else "") + found[pid]
+        tty = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True).stdout.strip() or "-"
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd").replace(home, "~")
+        except Exception:
+            cwd = "-"
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except Exception:
+            cmd = "-"
+        cmd = " ".join(cmd.replace(home, "~").split())[:90]  # node -e 스크립트의 줄바꿈·탭이 표를 깨지 않게
+        print("\t".join([str(pid), st, cat, tty, cwd, cmd]))
+elif mode == "kill":
+    sig = getattr(signal, "SIG" + sys.argv[2])
+    for pid, st, _ in rows(sys.stdin):
+        if start_of(pid) == st:  # PID 재사용을 피하려고 시작 시각이 같을 때만 보낸다
+            try:
+                os.kill(pid, sig)
+                print(f"  {sys.argv[2]} -> {pid}")
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                print(f"  {pid}: 권한 없음")
+elif mode == "alive":
+    for pid, st, line in rows(sys.stdin):
+        if start_of(pid) == st:
+            print(line)
+PY
+
+# ---- installer가 세는 consumer를 PID별로 찾는다 ------------------------------------------------
+# installer의 inspectConsumers는 집계만 돌려준다. 분류 규칙을 복제하면 installer가 바뀔 때 어긋나므로,
+# excludePids로 후보를 반씩 빼며 집계가 줄어드는 PID를 찾는다(스캔 1회 ~20ms, consumer 16개에 ~100회).
+read -r -d '' INSTALLER_JS <<'JS'
+import fs from 'node:fs';
+const [safetyPath, repo] = process.argv.slice(1);
+let s;
+try { s = await import(safetyPath); } catch { console.log('ERR import'); process.exit(0); }
+if (typeof s.inspectConsumers !== 'function') { console.log('ERR api'); process.exit(0); }
+const uid = process.getuid();
+const pool = [];
+for (const n of fs.readdirSync('/proc')) {
+  if (!/^\d+$/.test(n)) continue;
+  try { if (fs.statSync('/proc/' + n).uid === uid) pool.push(Number(n)); } catch {}
+}
+const keys = ['tui', 'app_server', 'legacy', 'managed'];
+const scan = ex => s.inspectConsumers({ repositoryRoot: repo, excludePids: ex });
+const total = r => keys.reduce((a, k) => a + (r.counts?.[k] ?? 0), 0);
+function attempt() {
+  const base = scan(pool);  // pool 밖(목록을 만든 뒤 생긴) consumer
+  const found = new Map();
+  const search = S => {
+    const set = new Set(S);
+    const r = scan(pool.filter(p => !set.has(p)));
+    if (total(r) - total(base) <= 0) return;
+    if (S.length === 1) {
+      found.set(S[0], keys.find(k => (r.counts[k] ?? 0) > (base.counts[k] ?? 0)) ?? 'unknown');
+      return;
+    }
+    const mid = S.length >> 1;
+    search(S.slice(0, mid));
+    search(S.slice(mid));
+  };
+  search(pool);
+  return { base, found, after: scan(pool) };
+}
+let res = attempt();
+if (total(res.after) !== total(res.base)) res = attempt();  // 찾는 동안 consumer가 생기거나 없어지면 한 번 더
+// 확인: 탐색 중 잠깐 있던 consumer(hook 등)가 무관한 PID를 consumer로 보이게 할 수 있다.
+// 후보 하나만 남긴 스캔과 후보까지 뺀 스캔의 차이가 정확히 1이고 같은 종류인 것을 연속 두 번 확인한 것만 인정한다.
+const startOf = pid => { try { const t = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return t.slice(t.lastIndexOf(')') + 2).split(' ')[19]; } catch { return null; } };
+let dropped = 0;
+for (const [pid, cat] of res.found) {
+  const st = startOf(pid);
+  let ok = st !== null;
+  for (let i = 0; ok && i < 2; i++) {
+    const others = pool.filter(p => p !== pid);
+    const withIt = scan(others), without = scan(pool);
+    ok = total(withIt) - total(without) === 1 && (withIt.counts[cat] ?? 0) - (without.counts[cat] ?? 0) === 1;
+  }
+  if (ok && startOf(pid) === st) console.log(`${pid}\t${cat}\t${st}`);
+  else dropped++;
+}
+if (total(res.after) !== total(res.base) || dropped) console.log('WARN churn');
+JS
+
+helper() { python3 -c "$HELPER" "$@"; }
+installer_consumers() { node --input-type=module -e "$INSTALLER_JS" "$A/scripts/runtime-safety.mjs" "$A" 2>/dev/null || echo "ERR node"; }
+show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %-18s %-7s %-30s %s\n", $1, $3, $4, $5, $6}'; }
+header() { printf '  %-8s %-18s %-7s %-30s %s\n' PID 종류 TTY 작업위치 명령; }
+ask() { local a; read -r -p "$1 [y/N] " a </dev/tty || return 1; [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]; }
+short() { local r=${1#r-}; printf '%s' "${r:0:7}"; }
+stop() {
+  echo "$1"
+  VERDICT="=== 배포 안 함: live는 이전 release 그대로이므로 다른 세션 재개 가능."
+  [ -z "$MOVED_FROM" ] || VERDICT+=" (checkout은 옮겨진 상태: 되돌리려면 git -C $A checkout --detach $MOVED_FROM)"
+  exit "$2"
+}
+# 컨테이너를 만든 순서대로 하나씩 시작하고, healthcheck가 있으면 healthy가 될 때까지(최대 60초) 기다린다.
+start_containers() {
+  local c s
+  for c in "$@"; do
+    docker start "$c" >/dev/null 2>&1 || { say "  $c 시작 실패: docker start $c"; continue; }
+    for _ in $(seq 1 60); do
+      s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null)
+      [ "$s" = starting ] || break
+      sleep 1
+    done
+    say "  $c: ${s:-unknown}"
+  done
+}
+# restore용 출력: 화면(tee)에 못 쓰면(SSH 끊김 등) 로그 파일에 직접 쓴다. tee 생존 여부가 아니라 쓰기 결과로 판단한다.
+say() { printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" >>"$LOG"; }
+restore() {
+  # 정리 도중 신호나 끊긴 파이프로 멈추지 않게 한다. 신호를 무시('')하면 자식에게 상속되므로 빈 핸들러를 쓴다
+  # (Ctrl-C는 기다리던 자식만 끊고 정리는 이어진다). SIGPIPE만 무시해 쓰기 실패가 셸을 죽이지 않게 한다.
+  trap ':' INT TERM HUP
+  trap '' PIPE
+  local hold=0
+  # 판정이 "상태 확인 필요"면 다시 띄우지 않는다: headless claude·healthcheck PID 변동이 복구를 방해한다.
+  # (활성화 전에 끝나면 판정은 "배포 안 함"이므로 다시 띄운다.)
+  if [[ "$VERDICT" == "=== 상태 확인 필요"* ]]; then hold=1; fi
+  if (( ${#STOPPED_CONTAINERS[@]} )); then
+    if (( hold )); then say "--- 컨테이너는 멈춘 채로 둡니다. 상태를 확인한 뒤: docker start ${STOPPED_CONTAINERS[*]}"
+    else say "--- 멈췄던 컨테이너 다시 시작"; start_containers "${STOPPED_CONTAINERS[@]}"; fi
+  fi
+  if (( MEM_STOPPED )); then
+    if (( hold )); then say "--- claude-mem worker는 멈춘 채로 둡니다. 상태를 확인한 뒤: $HOME/.bun/bin/bun $MEMWORKER start"
+    else
+      say "--- claude-mem worker 다시 시작"
+      "$HOME/.bun/bin/bun" "$MEMWORKER" start >/dev/null 2>&1 || say "claude-mem worker 재시작 실패: $HOME/.bun/bin/bun $MEMWORKER start 를 직접 실행하세요."
+    fi
+  fi
+  if (( DAEMON_STOPPED )); then
+    if (( hold )); then say "--- Codex daemon은 멈춘 채로 둡니다. 상태를 확인한 뒤: $CODEX app-server daemon start"
+    else
+      say "--- Codex app-server daemon 다시 시작"
+      "$CODEX" app-server daemon start >/dev/null 2>&1 || say "Codex daemon 재시작 실패: $CODEX app-server daemon start 를 직접 실행하세요."
+    fi
+  fi
+  rm -rf "$TMP"
+  say "log: $LOG"
+  say "$VERDICT"
+}
+trap restore EXIT
+
+status_json() { ./install.sh --status; }
+status_field() { status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get(sys.argv[1]) if d.get(sys.argv[1]) is not None else "")' "$1"; }
+# 같은 커밋으로 준비된 dirty 아닌 release
+clean_releases_for() {
+  local d
+  for d in .jhw-runtime/releases/r-"$1"-*; do
+    [ -f "$d/manifest.json" ] || continue
+    python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("dirty") is False else 1)' "$d/manifest.json" && basename "$d"
+  done
+}
+# --activate-compatible·--prune이 쓰는 v2 세션 검사(읽기 전용)를 checkout 코드로 그대로 실행한다.
+# 출력: "OK <살아 있는 unbound invocation 수>", "ERR <code>", 이 API가 없는 checkout이면 "SKIP"
+inspect_v2() {
+  node --input-type=module -e '
+const s = await import(process.argv[1]);
+if (typeof s.inspectSessionBindingsV2 !== "function") { console.log("SKIP"); process.exit(0); }
+try { const r = s.inspectSessionBindingsV2({ repositoryRoot: process.argv[2] });
+  console.log("OK", r.filter(x => x.kind === "invocation" && x.parentBinding === null).length); }
+catch (e) { console.log("ERR", e.code || "unknown"); }' "$A/scripts/runtime-store.mjs" "$A" 2>/dev/null || echo "ERR node"
+}
+# 등록 도중 끊긴 .creating 항목: manifest.json 없이 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없다.
+find_stale_creating() {
+  local d now extra
+  now=$(date +%s)
+  for d in "$A"/.jhw-runtime/v2/invocations/b-*/.creating.* "$A"/.jhw-runtime/v2/sessions/.creating.*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [[ "$(basename "$d")" =~ ^\.creating\.[si]-[0-9a-f]{32}$ ]] || continue
+    [ ! -e "$d/manifest.json" ] || continue
+    extra=$(ls -A "$d" | grep -vx lease)
+    [ -z "$extra" ] || continue
+    (( now - $(stat -c %Y "$d") > 600 )) || continue
+    if [ -e "$d/lease" ] && fuser "$d/lease" >/dev/null 2>&1; then continue; fi
+    printf '%s\n' "$d"
+  done
+}
+
+# =================================================================================================
+echo "=== 0. 사전 확인"
+if [[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}" ]] && [ "$CHECK_ONLY" != 1 ]; then
+  stop "Claude 세션 안에서는 실행하지 않습니다. SSH로 연 일반 터미널에서 실행하세요." 2
+fi
+if [ -z "$CHECKOUT" ]; then
+  link=$(readlink -f "$HOME/.claude/commands/jhw" 2>/dev/null)
+  case "$link" in
+    */.jhw-runtime/*) CHECKOUT=${link%%/.jhw-runtime/*} ;;
+    *) stop "활성화 checkout을 찾지 못했습니다(~/.claude/commands/jhw 링크가 .jhw-runtime을 가리키지 않음). --checkout PATH로 지정하세요." 2 ;;
+  esac
+fi
+A=$CHECKOUT
+cd "$A" || stop "활성화 checkout으로 이동하지 못했습니다: $A" 1
+A=$(pwd -P)  # 심링크 경로로 받아도 링크 검사가 readlink -f 결과와 맞게
+[ -d .jhw-runtime/releases ] && [ -x install.sh ] || stop "활성화 checkout이 아닙니다(.jhw-runtime/releases·install.sh 없음): $A" 2
+umask 022
+checkout_status=$(git status --porcelain) || stop "checkout 상태 조회 실패: $A" 1
+[ -z "$checkout_status" ] || stop "checkout에 변경이 있습니다: $A" 1
+read -r LIVE PENDING0 < <(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("releaseId") or "-",d.get("recoveryPending"))')
+if [ -z "$LIVE" ] || [ "$LIVE" = - ]; then
+  echo "  --status에서 live release·recoveryPending을 읽지 못했습니다."
+  VERDICT="=== 상태 확인 필요(--status를 읽지 못함): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+  exit 4
+fi
+echo "  checkout: ${A/#$HOME/~}"
+if [ "$PENDING0" != 0 ]; then
+  echo "  recoveryPending=$PENDING0: 이전 배포의 복구 기록이 남아 있습니다. README 「결과 코드」 표에 따라 먼저 복구합니다."
+  VERDICT="=== 상태 확인 필요(recoveryPending=$PENDING0): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+  exit 4
+fi
+
+REV=$(git rev-parse HEAD)
+if [ -n "$TO" ]; then
+  # 저장소의 remote.origin.fetch에 원격에서 지워진 브랜치가 남아 있으면 전체 fetch가 실패하므로 그 브랜치만 가져온다.
+  # CHECK_ONLY는 원격 추적 ref도 바꾸지 않는다(로컬 ref로만 본다).
+  if [[ "$TO" =~ ^origin/[A-Za-z0-9._/-]+$ ]]; then
+    if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] fetch하지 않고 로컬 $TO 로 봅니다."
+    else git fetch --quiet origin "+refs/heads/${TO#origin/}:refs/remotes/$TO" || stop "git fetch 실패: $TO" 1; fi
+  fi
+  target=$(git rev-parse --verify --quiet "$TO^{commit}") || stop "REF를 찾지 못했습니다: $TO" 2
+  if [ "$MODE" = auto ] && [ -z "$RELEASE" ] && [[ "$LIVE" == r-"$target"-* ]]; then
+    # 설치기 hotfix가 목표보다 앞서 있어도 같은 live를 확인하려고 checkout을 되돌리지 않는다.
+    mapfile -t matches < <(clean_releases_for "$target")
+    if (( ${#matches[@]} != 1 )) || [ "${matches[0]:-}" != "$LIVE" ]; then
+      stop "목표 커밋의 단일 clean 후보를 특정할 수 없습니다. --release로 지정하세요." 2
+    fi
+    RELEASE=$LIVE
+    target=$REV
+  fi
+  if [ "$target" = "$REV" ]; then
+    echo "  사용할 설치기: $(git log -1 --format=%h HEAD)"
+  elif [ "$CHECK_ONLY" = 1 ]; then
+    stop "[CHECK_ONLY] 목표 checkout과 현재 설치기가 달라 사전 검증을 완료할 수 없습니다." 3
+  else
+    echo "  checkout HEAD: $(git log -1 --format='%h %s' HEAD)"
+    echo "  옮길 곳:       $(git log -1 --format='%h %s' "$target")"
+    echo "  live는 .jhw-runtime의 bootstrap·current를 쓰므로 checkout을 옮겨도 live는 바뀌지 않습니다."
+    ask "checkout을 옮길까요(detached)?" || stop "옮기지 않았습니다." 3
+    MOVED_FROM=$REV
+    git checkout --quiet --detach "$target" || stop "checkout 이동 실패" 1
+    REV=$(git rev-parse HEAD)
+  fi
+else
+  om=$(git rev-parse --verify --quiet origin/main)
+  [ -z "$om" ] || [ "$om" = "$REV" ] || echo "  참고: checkout HEAD($(git log -1 --format=%h HEAD))가 origin/main 로컬 ref($(git log -1 --format=%h "$om"), fetch 안 함)와 다릅니다. 최신 main을 배포하려면 --to origin/main"
+fi
+
+REL=""
+if [ -n "$RELEASE" ]; then
+  [[ "$RELEASE" =~ ^r-([a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{64}$ ]] || stop "release ID 형식이 아닙니다: $RELEASE" 2
+  [ -d ".jhw-runtime/releases/$RELEASE" ] || stop "준비된 release가 없습니다: $RELEASE" 2
+  python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("dirty") is False else 1)' ".jhw-runtime/releases/$RELEASE/manifest.json" ||
+    stop "dirty release는 배포하지 않습니다: $RELEASE" 2
+  REL=$RELEASE
+  rr=${REL#r-}; rr=${rr%-*}
+  [ "$rr" = "$REV" ] || echo "  주의: release 커밋($(short "$REL"))이 checkout HEAD($(git log -1 --format=%h HEAD))와 다릅니다."
+else
+  mapfile -t CANDS < <(clean_releases_for "$REV")
+  case ${#CANDS[@]} in
+    1) REL=${CANDS[0]} ;;
+    0)
+      if [ "$CHECK_ONLY" = 1 ]; then
+        echo "  [CHECK_ONLY] $(git log -1 --format=%h "$REV")로 준비된 release가 없습니다(실제 실행이면 --prepare를 묻습니다)."
+      else
+        echo "  $(git log -1 --format='%h %s' "$REV")로 준비된 release가 없습니다."
+        ask "./install.sh --prepare 를 실행할까요(live는 바뀌지 않음, npm ci·build로 수 분)?" || stop "prepare하지 않았습니다." 3
+        ./install.sh --prepare 2>&1 | tee "$TMP/prepare.out"; prc=${PIPESTATUS[0]}
+        P=$(python3 - "$TMP/prepare.out" <<'PY'
+import json, sys
+d = None
+for line in open(sys.argv[1], errors="replace"):
+    line = line.strip()
+    if line.startswith("{"):
+        try: d = json.loads(line)
+        except Exception: pass
+d = d or {}
+print(d.get("code", ""), d.get("releaseId", ""), d.get("dirty"))
+PY
+)
+        read -r pcode prel pdirty <<<"$P"
+        [ "$prc" -eq 0 ] && [ "$pcode" = DEPLOY_PREPARED ] || stop "prepare 실패(rc $prc, ${pcode:-code 없음})." 1
+        [ "$pdirty" = False ] || stop "prepare 결과가 dirty입니다: $prel" 1
+        rr=${prel#r-}; rr=${rr%-*}
+        [ "$rr" = "$REV" ] || stop "prepare한 release 커밋이 HEAD와 다릅니다: $prel" 1
+        REL=$prel
+      fi ;;
+    *)
+      printf '  %s\n' "${CANDS[@]}"
+      stop "같은 커밋으로 준비된 release가 ${#CANDS[@]}개입니다. --release ID 로 고르세요." 2 ;;
+  esac
+fi
+
+[ -n "$REL" ] || stop "후보가 준비되어야 사전 검증을 완료할 수 있습니다." 3
+echo "  후보 검증: $REL"
+./install.sh --status "$REL" >"$TMP/candidate.json" || {
+  cat "$TMP/candidate.json"
+  VERDICT="=== 후보 조회 실패: 세션 종료 전에 설치기와 후보 상태를 확인하세요."
+  exit 1
+}
+detected=$(python3 - "$LIVE" "$REL" "$TMP/candidate.json" <<'PYMODE'
+import json, sys
+with open(sys.argv[3]) as stream:
+    status = json.load(stream)
+candidate = status.get("candidate") or {}
+mode = candidate.get("activationMode")
+if (status.get("code") != "DEPLOY_STATUS" or status.get("releaseId") != sys.argv[1]
+        or status.get("recoveryPending") != 0 or candidate.get("releaseId") != sys.argv[2]
+        or mode not in ("compatible", "stopped")):
+    sys.exit("후보·현재 release·복구 상태를 확인할 수 없습니다.")
+print(mode)
+PYMODE
+) || { VERDICT="=== 상태 확인 필요: 후보 조회 결과를 다시 확인하세요."; exit 4; }
+[ "$MODE" != auto ] || MODE=$detected
+echo "  live release:   $LIVE"
+echo "  배포할 release: ${REL:-(없음)}"
+echo "  방식:           $([ "$MODE" = stopped ] && echo '정지 배포(--activate → --refresh-bootstrap)' || echo '호환 배포(--activate-compatible)')"
+SKIP_ACTIVATE=0
+if [ -n "$REL" ] && [ "$REL" = "$LIVE" ]; then
+  if [ "$MODE" = compatible ]; then  # recoveryPending 0은 위에서 확인했다
+    VERDICT="=== 이미 live인 release입니다($(short "$REL")): 바꿀 것이 없으므로 다른 세션 재개 가능."
+    exit 0
+  fi
+  # 정지 배포를 이미 live인 release에 다시 실행한 경우 refresh만 한다(v2에서는 현재 pair를 검증하는 no-op, README).
+  # refresh 실패가 복구 기록을 남겼다면 위의 recoveryPending 검사에서 먼저 멈춘다.
+  echo "  이미 live인 release입니다. 정지 배포이므로 --refresh-bootstrap만 실행합니다."
+  SKIP_ACTIVATE=1
+elif [ -n "$REL" ]; then
+  lr=${LIVE#r-}; lr=${lr%-*}; rr=${REL#r-}; rr=${rr%-*}
+  if git merge-base --is-ancestor "$lr" "$rr" 2>/dev/null; then
+    echo "  포함되는 커밋($(git rev-list --count "$lr..$rr")개, 최근 15개):"
+    git log --format='    %h %s' "$lr..$rr" | head -15
+  else
+    echo "  주의: live 커밋($(short "$LIVE"))이 배포할 커밋의 조상이 아닙니다(되돌리기이거나 다른 갈래)."
+  fi
+fi
+
+# ---- 1·2단계: consumer 정리와 v2 세션 검사. 2단계에서 새로 생긴 세션이 보이면 1단계를 한 번 더 한다 ----
+consumer_step() {
+  local round=0 INST LIST ANC LEFT n
+  while :; do
+    INST=$(installer_consumers)
+    # 찾는 동안 consumer가 생기거나 없어졌으면(hook 등) 1초 뒤 한 번 더 찾는다. 남은 후보는 개별 확인을 통과한 것뿐이다.
+    if grep -q '^WARN churn' <<<"$INST"; then sleep 1; INST=$(installer_consumers); fi
+    case "$INST" in ERR*) echo "  (installer 집계를 PID별로 나누지 못했습니다: ${INST%%$'\n'*}. lease·v2 기록만 보이며, 최종 판정은 4단계 status gate가 합니다.)" ;; esac
+    grep -q '^WARN churn' <<<"$INST" && echo "  (목록을 만드는 동안 consumer가 생기거나 없어졌습니다. 종료 뒤 다시 확인합니다.)"
+    LIST=$(printf '%s\n' "$INST" | helper collect "$A/.jhw-runtime/v2/invocations" "$A/.jhw-runtime/v2/sessions")
+    ANC=$(printf '%s\n' "$LIST" | awk -F'\t' '$3 ~ /^ancestor:/')
+    LIST=$(printf '%s\n' "$LIST" | awk -F'\t' 'NF && $3 !~ /^ancestor:/')
+    if [ -n "$ANC" ]; then
+      echo "  이 스크립트를 실행한 프로세스 자신이 consumer입니다:"
+      show "$ANC"
+      [ "$CHECK_ONLY" = 1 ] || stop "Claude·Codex 세션 밖, SSH로 연 일반 터미널에서 실행하세요." 2
+      echo "  [CHECK_ONLY] 조상 consumer는 종료 대상에서 뺍니다."
+    fi
+    if [ -z "$LIST" ]; then echo "  살아 있는 consumer가 없습니다."; return 0; fi
+    header
+    show "$LIST"
+    if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] 종료하지 않습니다."; return 0; fi
+    round=$((round + 1))
+    if (( round > 3 )); then
+      stop "세 번 종료해도 다시 살아나는 프로세스가 있습니다. PC의 Codex 데스크톱 앱이나 다른 터미널의 Claude 세션을 끄고 다시 실행하세요." 3
+    fi
+    echo "  Claude 세션(tui)은 종료돼도 나중에 claude --resume 으로 이어집니다. 진행 중인 작업이 없는지 먼저 확인하세요."
+    echo "  Codex app_server가 있으면 Codex daemon도 멈춥니다(끝나면 다시 시작). PC의 Codex 앱이 켜져 있으면 다시 살아납니다."
+    echo "  claude-mem worker도 멈춥니다(observer용 headless claude를 다시 띄우므로, 끝나면 다시 시작)."
+    n=$(printf '%s\n' "$LIST" | wc -l)
+    ask "위 ${n}개 프로세스를 종료할까요?" || stop "종료하지 않았습니다. 직접 정리한 뒤 다시 실행하세요." 3
+    if (( ! MEM_STOPPED )); then
+      local mem_pid
+      mem_pid=$(pgrep -u "$(id -u)" -f "$MEMWORKER_PATTERN --daemon" | head -n 1)
+      if [ -n "$mem_pid" ]; then
+        MEMWORKER=$(tr '\0' '\n' < "/proc/$mem_pid/cmdline" | grep -m1 -E "$MEMWORKER_PATTERN$")
+        echo "--- claude-mem worker 정지"
+        if [ -n "$MEMWORKER" ] && "$HOME/.bun/bin/bun" "$MEMWORKER" stop; then MEM_STOPPED=1; else echo "  claude-mem worker 정지 실패. 그대로 진행합니다."; fi
+      fi
+    fi
+    if printf '%s\n' "$LIST" | cut -f3 | grep -qx app_server && (( ! DAEMON_STOPPED )) && [ -x "$CODEX" ]; then
+      echo "--- Codex app-server daemon 정지"
+      "$CODEX" app-server daemon stop && DAEMON_STOPPED=1
+    fi
+    printf '%s\n' "$LIST" | helper kill TERM
+    LEFT=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      LEFT=$(printf '%s\n' "$LIST" | helper alive)
+      [ -z "$LEFT" ] && break
+      sleep 1
+    done
+    if [ -n "$LEFT" ]; then
+      echo "  TERM 뒤 10초가 지나도 남은 프로세스:"
+      show "$LEFT"
+      if ask "강제 종료(KILL)할까요?"; then printf '%s\n' "$LEFT" | helper kill KILL; sleep 1; fi
+    fi
+    echo "  3초 뒤 다시 확인합니다(되살아나는 프로세스 확인)."
+    sleep 3
+  done
+}
+
+session_step() {
+  local d rel dest
+  IR=$(inspect_v2)
+  echo "  세션 검사: $IR"
+  [ "$IR" = "ERR DEPLOY_SESSION_INVALID" ] || return 0
+  mapfile -t STALE < <(find_stale_creating)
+  if (( ${#STALE[@]} == 0 )); then
+    stop "세션 검사가 DEPLOY_SESSION_INVALID인데 격리할 잔여물(manifest 없는 .creating 항목)을 찾지 못했습니다. 이 출력을 작업 세션에 붙여 주세요." 3
+  fi
+  for d in "${STALE[@]}"; do
+    echo "  잔여물: ${d#"$A"/} [$(ls -A "$d" | tr '\n' ' ')] $(stat -c %y "$d" | cut -c1-19), lease를 연 프로세스 없음"
+  done
+  if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] 옮기지 않습니다."; return 0; fi
+  echo "  등록 도중 끊긴 기록이라 세션 검사가 실패합니다(--prune도 같은 이유로 실패). 지우지 않고 ${QDIR/#$HOME/~} 로 옮깁니다."
+  ask "위 ${#STALE[@]}개 항목을 격리할까요?" || stop "격리하지 않았습니다." 3
+  for d in "${STALE[@]}"; do
+    rel=${d#"$A"/.jhw-runtime/v2/}
+    dest="$QDIR/$rel"
+    if mkdir -p "$(dirname "$dest")" && mv -n "$d" "$dest" && [ ! -e "$d" ] && [ -d "$dest" ]; then
+      echo "  옮김: $rel"
+      echo "  되돌리기: mv '$dest' '$d'"
+    else
+      stop "옮기지 못했습니다: $d" 1
+    fi
+  done
+  IR=$(inspect_v2)
+  echo "  세션 검사(격리 뒤): $IR"
+}
+
+stopped_window() {
+IR=""
+for pass in 1 2; do
+  echo; echo "=== 1. 살아 있는 consumer 확인$( (( pass == 2 )) && echo ' (다시)')"
+  consumer_step
+  echo; echo "=== 2. 중단된 등록 잔여물 확인 (v2 세션 검사)"
+  session_step
+  case "$IR" in
+    "OK 0"|SKIP) break ;;
+    OK\ *)
+      if [ "$CHECK_ONLY" = 1 ]; then echo "  살아 있는 unbound invocation ${IR#OK }개 ([CHECK_ONLY])"; break; fi
+      (( pass == 1 )) || stop "살아 있는 unbound invocation이 ${IR#OK }개 남아 있습니다. 위 목록에 없는 세션이 계속 생기는지 확인하고 다시 실행하세요." 3
+      echo "  살아 있는 unbound invocation ${IR#OK }개: 1단계 뒤에 새로 시작된 세션입니다. 1단계를 다시 합니다." ;;
+    *)
+      [ "$CHECK_ONLY" = 1 ] && break
+      stop "세션 검사가 실패합니다($IR). 이 출력을 작업 세션에 붙여 주세요." 3 ;;
+  esac
+done
+
+# ---- 3단계: healthcheck 컨테이너 -------------------------------------------------------------
+echo; echo "=== 3. healthcheck 컨테이너"
+ORDERED=()
+if command -v docker >/dev/null 2>&1; then
+  mapfile -t HCN < <(for h in healthy unhealthy starting; do docker ps --filter "health=$h" --format '{{.Names}}' 2>/dev/null; done | sort -u)
+  # 같은 compose 프로젝트의 형제도 함께 멈춘다(형제만 남아 재시작을 반복하면 PID가 더 흔들린다).
+  mapfile -t PROJ < <(for c in "${HCN[@]}"; do docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$c" 2>/dev/null; done | grep -v '^$' | sort -u)
+  mapfile -t ALLC < <({ printf '%s\n' "${HCN[@]}"; for p in "${PROJ[@]}"; do docker ps --filter "label=com.docker.compose.project=$p" --format '{{.Names}}' 2>/dev/null; done; } | grep -v '^$' | sort -u)
+  # 만든 순서(오래된 것 먼저): 다시 시작할 때 이 순서, 멈출 때는 반대 순서
+  (( ${#ALLC[@]} )) && mapfile -t ORDERED < <(docker inspect -f '{{.Created}} {{.Name}}' "${ALLC[@]}" 2>/dev/null | sort | awk '{n=$2; sub("^/","",n); print n}')
+fi
+if (( ${#ORDERED[@]} == 0 )); then
+  echo "  실행 중인 healthcheck 컨테이너가 없습니다."
+elif [ "$CHECK_ONLY" = 1 ]; then
+  echo "  실행 중: ${ORDERED[*]} ([CHECK_ONLY] 그대로 둡니다)"
+else
+  echo "  실행 중: ${ORDERED[*]}"
+  echo "  healthcheck의 PID 변동이 활성화 직후 inventory 재측정을 흔들어 recovery_blocked를 낸 적이 있습니다(2026-10-12)."
+  if ask "배포하는 동안 멈췄다가 끝나면 다시 시작할까요?"; then
+    # 일부만 멈춰도 다시 시작되도록 먼저 기록한다(실행 중인 컨테이너에 docker start는 아무 일도 안 한다).
+    # docker stop에 여러 개를 주면 동시에 멈추므로 반대 순서로 하나씩 멈춘다.
+    STOPPED_CONTAINERS=("${ORDERED[@]}")
+    for (( i=${#ORDERED[@]}-1; i>=0; i-- )); do
+      docker stop "${ORDERED[$i]}" >/dev/null || echo "  ${ORDERED[$i]} 정지 실패. 그대로 진행합니다."
+    done
+  fi
+fi
+
+# ---- 4단계: status gate ---------------------------------------------------------------------
+echo; echo "=== 4. status gate (recoveryPending 0, clear true, uncertain 0)"
+gate() {
+  status_json | python3 -c '
+import json,sys
+d=json.load(sys.stdin); inv=d.get("inventory",{})
+print("  status: release=%s recoveryPending=%s clear=%s uncertain=%s counts=%s"%((d.get("releaseId") or "")[:16],d.get("recoveryPending"),inv.get("clear"),inv.get("uncertain"),inv.get("counts")))
+sys.exit(0 if d.get("recoveryPending")==0 and inv.get("clear") is True and inv.get("uncertain")==0 else 3)'
+}
+ok=0
+for _ in 1 2 3; do
+  gate && { ok=1; break; }
+  sleep 3
+done
+if (( ! ok )); then
+  echo "  uncertain은 읽을 수 없거나 스캔 중에 바뀐 프로세스 수입니다(컨테이너 healthcheck 등). counts는 1단계 목록에 있어야 합니다."
+  p=$(status_field recoveryPending)
+  if [ "$p" != 0 ]; then
+    VERDICT="=== 상태 확인 필요(recoveryPending=${p:-?}): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+    exit 4
+  fi
+  stop "gate를 통과하지 못했습니다. 위 목록을 정리하고 다시 실행하세요." 3
+fi
+}
+if [ "$MODE" = stopped ]; then
+  stopped_window
+else
+  echo "  호환 배포: 기존 세션과 서비스를 유지합니다. 설치기가 게시 전에 소비자와 계약을 검증합니다."
+fi
+if [ "$CHECK_ONLY" = 1 ] || [ -z "$REL" ]; then
+  VERDICT="=== CHECK_ONLY: 활성화하지 않음. live는 이전 release 그대로이므로 다른 세션 재개 가능."
+  [ "$CHECK_ONLY" = 1 ] || VERDICT="=== 배포할 release가 없어 활성화하지 않음: live는 그대로이므로 다른 세션 재개 가능."
+  exit 0
+fi
+
+# ---- 5단계: 활성화 --------------------------------------------------------------------------
+echo; echo "=== 5. 활성화"
+: > "$TMP/activate.out"
+rc=0; rc2=0
+if [ "$MODE" = stopped ]; then
+  if (( SKIP_ACTIVATE )); then
+    ask "release $(short "$REL")에 --refresh-bootstrap을 실행할까요?" || stop "실행하지 않았습니다." 3
+  else
+    ask "release $(short "$REL")을 정지 배포(--activate 뒤 --refresh-bootstrap)로 활성화할까요?" || stop "활성화하지 않았습니다." 3
+  fi
+  ACTIVATING=1
+  VERDICT="=== 상태 확인 필요(활성화 도중 스크립트가 끝남): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+  if (( ! SKIP_ACTIVATE )); then
+    ./install.sh --activate "$REL" 2>&1 | tee "$TMP/activate.out"; rc=${PIPESTATUS[0]}
+  fi
+  if [ "$rc" -eq 0 ]; then
+    ./install.sh --refresh-bootstrap 2>&1 | tee "$TMP/refresh.out"; rc2=${PIPESTATUS[0]}
+  fi
+else
+  ask "release $(short "$REL")을 호환 배포(--activate-compatible)로 활성화할까요?" || stop "활성화하지 않았습니다." 3
+  ACTIVATING=1
+  VERDICT="=== 상태 확인 필요(활성화 도중 스크립트가 끝남): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+  ./install.sh --activate-compatible "$REL" 2>&1 | tee "$TMP/activate.out"; rc=${PIPESTATUS[0]}
+fi
+code=$(grep -o '"code":"[A-Z_]*"' "$TMP/activate.out" | head -1 | cut -d'"' -f4)
+after=$(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("releaseId") or "",d.get("recoveryPending"))')
+cur=${after% *}; pend=${after#* }
+echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"
+links_ok=1
+# Claude 명령 링크는 반드시 있어야 하고, Codex 스킬 링크는 링크가 있을 때만 본다. 끊긴 링크는 실패다.
+for l in "$HOME/.claude/commands/jhw" "$HOME/.codex/skills/jhw-task"; do
+  if [ ! -L "$l" ] && [ ! -e "$l" ]; then
+    [ "$l" = "$HOME/.claude/commands/jhw" ] && { echo "  링크 확인 실패: ${l/#$HOME/~} 없음"; links_ok=0; }
+    continue
+  fi
+  t=$(readlink -f "$l" 2>/dev/null)
+  case "$t" in
+    "$A/.jhw-runtime/releases/$REL/"*) [ -e "$t" ] && echo "  링크 확인: ${l/#$HOME/~} → 새 release" || { echo "  링크 확인 실패: ${l/#$HOME/~} 대상 없음"; links_ok=0; } ;;
+    *) echo "  링크 확인 실패: ${l/#$HOME/~} → ${t/#$HOME/~}"; links_ok=0 ;;
+  esac
+done
+if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$cur" = "$REL" ] && [ "$pend" = 0 ] && (( links_ok )); then
+  VERDICT="=== 배포 완료($(short "$REL")): Claude·Codex 세션을 지금 다시 시작해도 됩니다.${NOTE:+ $NOTE}"
+  exit 0
+elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( ! SKIP_ACTIVATE )); then
+  VERDICT="=== 배포 거부(rc $rc${code:+, $code}), live는 이전 release 그대로: 다른 세션 재개 가능. 위 출력을 작업 세션에 붙여 주세요."
+  [ "$code" != DEPLOY_COMPATIBILITY_MISMATCH ] || VERDICT+=" 호환 전환이 안 되는 변경입니다. 그 변경에 정지 이행 경로가 있을 때만 --stopped 로 다시 실행합니다(README 「배포」 표)."
+  exit "$rc"
+fi
+VERDICT="=== 상태 확인 필요(activate rc $rc, refresh rc $rc2, current=$cur, recoveryPending=$pend, 링크 ${links_ok}): 다른 세션 재개를 보류하고 위 출력을 작업 세션에 붙여 주세요."
+exit 4
