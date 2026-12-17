@@ -594,6 +594,10 @@ if (argv[0] === "pr" && argv[1] === "checks") {
     state.prBaseOid = state.baseOidAfterRequiredChecks;
     save();
   }
+  if (!argv.includes("--required")) {
+    if (state.observedChecksMessage) process.stdout.write(state.observedChecksMessage);
+    process.exit(state.observedChecksExit || 0);
+  }
   if (state.requiredChecksMessage) process.stderr.write(state.requiredChecksMessage);
   process.exit(state.requiredChecksExit || 0);
 }
@@ -1245,6 +1249,8 @@ function baseState(overrides = {}) {
     },
     dispatchedWorkflows: [],
     requiredChecksExit: 0,
+    observedChecksExit: 0,
+    observedChecksMessage: "",
     mergeCommitAllowed: true,
     branchMetadata: {
       protected: false,
@@ -1410,6 +1416,16 @@ async function main() {
   assert.match(prText, /\(\( run_id > floor \)\) \|\| continue/,
     "workflow polling must ignore runs that existed before the round floor");
   assert.match(prText, /jhw_pr_wait_required_checks "\$PR" "\$ROUND_HEAD" "\$ROUND_BASE_OID"/);
+  assert.match(prText, /수치가 있는 Validation[\s\S]*명령·패턴/,
+    "PR evidence must bind reported counts to their producing command and pattern");
+  assert.match(prText, /활성 Task가 있으면 push 직전[\s\S]*task assert-owner/,
+    "active Task ownership must be checked at the PR push boundary");
+  assert.match(prText, /판정 뒤 추가된 PR 대화·review·inline comment/,
+    "the merge gate must re-read review surfaces after the verdict");
+  assert.match(prText, /닫기 키워드가 가리키는 Issue[\s\S]*새 완료 조건/,
+    "the merge gate must re-read closing-issue scope changes");
+  assert.match(prText, /복제한 접착 스크립트[\s\S]*옛 repository·PR·head·base 좌표/,
+    "copied round glue must be checked for stale coordinates");
   assert.match(prText, /git push --atomic/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$base_ref:\$reviewed_base_oid/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$head_ref:\$reviewed_head/);
@@ -4118,11 +4134,22 @@ async function main() {
         prHead: currentHead,
         requiredChecksExit: 1,
         requiredChecksMessage: "no required checks reported on the 'task/example' branch\n",
+        observedChecksMessage: "lint\tpass\n",
       }),
       `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`,
     );
     assert.equal(noRequiredChecks.state.prHead, currentHead,
       "authoritative classic/ruleset metadata proving an empty policy must satisfy the gate");
+    assert.match(noRequiredChecks.stderr, /required CI: none configured for main/);
+    assert.match(noRequiredChecks.stderr, /observed PR checks .*lint\tpass/s,
+      "non-required checks must be reported as observations instead of required-CI success");
+    assert.deepEqual(
+      noRequiredChecks.log.filter((args) => args[0] === "pr" && args[1] === "checks"),
+      [
+        ["pr", "checks", "42", "--repo", "example/repo", "--required", "--watch", "--interval", "10"],
+        ["pr", "checks", "42", "--repo", "example/repo"],
+      ],
+    );
     assert.deepEqual(
       noRequiredChecks.log
         .filter((args) => args[0] === "api")
@@ -4320,6 +4347,7 @@ async function main() {
         "printf 'strict-ok\\n'",
       ].join("\n"),
     );
+    assert.match(noRequiredChecksStrictMode.stderr, /required CI: none configured for main/);
     assert.equal(noRequiredChecksStrictMode.stdout, "strict-ok\n",
       "the expected gh status 1 path must remain inspectable under set -e");
     const changedDuringChecks = await runResult(
@@ -4444,7 +4472,7 @@ async function main() {
     assert.equal(autoDisabledMerge.state.prMerged, false);
 
     const atomicMerge = await run(
-      baseState({ prHead: currentHead }),
+      baseState({ prHead: currentHead, prHeadRefName: "feature/reviewed-head" }),
       `ROUND_EXPECTED_REVIEWERS=$'codex\nclaude'; ROUND_PLANNED_REVIEWERS="$ROUND_EXPECTED_REVIEWERS"; export ROUND_EXPECTED_REVIEWERS ROUND_PLANNED_REVIEWERS; jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN claude=CLEAN`,
     );
     assert.equal(atomicMerge.state.prMerged, true);
@@ -4453,29 +4481,54 @@ async function main() {
       [[
         "git", "push", "--atomic",
         `--force-with-lease=refs/heads/main:${currentBaseOid}`,
-        `--force-with-lease=refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99:${currentHead}`,
+        `--force-with-lease=refs/heads/feature/reviewed-head:${currentHead}`,
         "origin", `${mergeCommit}:refs/heads/main`,
-        `${mergeCommit}:refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99`,
+        `${mergeCommit}:refs/heads/feature/reviewed-head`,
       ]],
     );
     assert.deepEqual(
       atomicMerge.log.filter((args) =>
         args[0] === "git" && args[1] === "push" && !args.includes("--atomic") &&
-        args.includes(":refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99")),
+        args.includes(":refs/heads/feature/reviewed-head")),
       [[
         "git", "push",
-        `--force-with-lease=refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99:${mergeCommit}`,
-        "origin", ":refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99",
+        `--force-with-lease=refs/heads/feature/reviewed-head:${mergeCommit}`,
+        "origin", ":refs/heads/feature/reviewed-head",
       ]],
       "the head branch may be deleted only after GitHub confirms the exact merge commit",
     );
     assert.equal(atomicMerge.state.remoteBranchDeleted, true);
 
+    const taskRetainedMerge = await run(
+      baseState({ prHead: currentHead }),
+      `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+    );
+    assert.equal(taskRetainedMerge.state.prMerged, true);
+    assert.notEqual(taskRetainedMerge.state.remoteBranchDeleted, true,
+      "an active Task merge must retain the remote head until Task completion evidence is recorded");
+    assert.match(taskRetainedMerge.stdout, /head branch retained for completion evidence/);
+
+    const explicitlyRetainedMerge = await run(
+      baseState({ prHead: currentHead, prHeadRefName: "feature/task-evidence" }),
+      `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true; export JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK; ${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+    );
+    assert.equal(explicitlyRetainedMerge.state.prMerged, true);
+    assert.notEqual(explicitlyRetainedMerge.state.remoteBranchDeleted, true,
+      "the explicit Task retention flag must preserve a noncanonical Task branch");
+
+    const invalidTaskRetention = await runResult(
+      baseState({ prHead: currentHead }),
+      `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=1; export JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK; ${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+    );
+    assert.equal(invalidTaskRetention.code, 2);
+    assert.equal(invalidTaskRetention.state.prMerged, false,
+      "an invalid Task retention selector must fail before any merge mutation");
+
     assert.deepEqual(atomicMerge.log.filter((args) => args[0] === "sleep"), [],
       "an immediate GitHub confirmation must not wait");
 
     const mergeAndReport = [
-      `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+      `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=false; export JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK; ${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
       "printf 'rc=%s delete=%s commit=%s\\n' \"$?\" \"$JHW_PR_BRANCH_DELETE_STATUS\" \"$JHW_PR_MERGE_COMMIT\"",
     ].join("\n");
     const atomicPushes = (result) =>

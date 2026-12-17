@@ -33,6 +33,7 @@ describe("jhw_history", () => {
         results: [
           {
             id: "proj-1",
+            url: "https://example.org/project",
             properties: {
               title: { title: [{ plain_text: "my-project" }] },
               start_date: { date: { start: "2026-04-01" } },
@@ -43,6 +44,7 @@ describe("jhw_history", () => {
       .mockResolvedValueOnce({
         results: [
           {
+            url: "https://example.org/decision",
             properties: {
               title: { title: [{ plain_text: "결정B" }] },
               date: { date: { start: "2026-04-05" } },
@@ -63,6 +65,8 @@ describe("jhw_history", () => {
     const parsed = JSON.parse(result.content[0].text);
 
     expect(parsed.totalEvents).toBe(3);
+    expect(parsed.timeline[0].url).toBe("https://example.org/project");
+    expect(parsed.timeline[2].url).toBe("https://example.org/decision");
     expect(parsed.timeline[0].type).toBe("project");
     expect(parsed.timeline[0].date).toBe("2026-04-01");
     expect(parsed.timeline[1].title).toBe("결정A");

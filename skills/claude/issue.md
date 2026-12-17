@@ -15,7 +15,8 @@ argument-hint: "[title/body] [--review|--no-review] [--timeout <min>]"
 
 ## Issue body 작성 계약
 
-body는 아래 level-three heading을 정확히 한 번씩, 이 순서로 포함한다. 다른 heading은 추가하지 않는다.
+초안부터 아래 여섯 level-three heading으로 작성한다. 완성된 자유 형식 초안을 나중에 이 형식으로
+옮기지 않는다. 각 heading은 정확히 한 번씩, 이 순서로 포함하고 다른 heading은 추가하지 않는다.
 
 ```markdown
 ### Contract version
@@ -43,6 +44,16 @@ v1
 `unknown`, `미정`, `추후` 같은 placeholder는 근거가 아니다. `Acceptance criteria`에는 중첩되지 않은
 실제 Markdown task-list item(`- [ ] ...` 또는 `- [x] ...`)이 하나 이상 있어야 한다.
 
+작성 전에 현재 저장소와 문제의 원인·영향을 함께 소유하는 관련 저장소의 열린·닫힌 Issue를
+검색한다. 기존 Issue가 있으면 중복 생성하지 말고 새 근거를 그 Issue에 보탤지 판단한다. 원인 문장을
+한 변수만 바꾸는 값싼 대조 실험으로 확인할 수 있으면 그 명령과 결과를 `Context and problem`에
+기록한다. 실행하지 못했다면 확인한 사실과 원인 추정을 구분해 쓴다.
+
+서브모듈·의존성 포인터 갱신 Issue는 이전·신규 revision 사이의 모든 커밋을 열거한다. 바뀐 동작의
+식별자를 상위 저장소에서도 검색해 옛 동작을 설명하는 주석·문서와 범위 안의 부수 변경을 함께
+기록한다. 수치 완료 조건은 그 수를 만든 명령과 패턴을 함께 적는다. 패턴이 설명에 사용한 단어보다
+좁으면 실제 패턴을 인용하고 수치 차이를 기록한다.
+
 ## 생성·reviewer preflight 계약
 
 고정 순서는 `옵션/content 검증 → write/라벨 정의 preflight → reviewer 발견 → Issue 생성 →
@@ -69,7 +80,8 @@ create와 bounded wait 계약의 정본은 adapter가 설치하는 하나의 sel
 - OpenCode: `$HOME/.config/opencode/skills/jhw/scripts/issue-contract.sh`
 - Codex: `$HOME/.codex/skills/jhw-issue/references/issue-contract.sh`
 
-확정한 title과 body는 caller가 `umask 077`로 만든 자기 소유 임시 디렉터리 안의 새 body file에
+실행기가 빈 `REPO_NWO`를 현재 checkout의 `owner/repo`로 확정하며, caller가 명시한 값도 같은
+형식인지 검증한다. 확정한 title과 body는 caller가 `umask 077`로 만든 자기 소유 임시 디렉터리 안의 새 body file에
 기록하고 mode를 정확히 `0600`으로 확인한 뒤 실행한다. 실행기는 현재 uid 소유 regular non-symlink,
 link count 1, 최대 65536 bytes, valid UTF-8이며 NUL이 없는 파일만 fd의
 `O_NOFOLLOW|O_NONBLOCK` bounded read와 전후 identity·metadata 재검증을 거쳐 받는다. mode는
@@ -130,6 +142,9 @@ run보다 오래되거나 같은 초지만 상관 좌표가 없는 댓글·react
 ## 실행 규칙
 
 - title/body를 먼저 확정한다. 내용이 모호하면 생성 전에 한 번만 질문한다.
+- 실행기는 생성 직후 게시된 body를 다시 읽어 v1을 검증하고 초안과 byte-for-byte 대조한다.
+  수동 확인이 필요할 때도 게시된 body를 먼저 파일로 저장하고, 검증과 초안 비교는 별도 명령에서
+  두 파일로 수행한다. GitHub CLI와 프로세스 치환을 한 명령에 섞지 않는다.
 - `--timeout` 기본값은 20분이며 양의 정수만 허용한다.
 - `--reviewers` 같은 임의 capability override는 없다. eligible matrix를 통과한 reviewer만 요청한다.
 - partial reviewer unavailable은 나머지 eligible reviewer 요청을 막지 않는다.

@@ -162,9 +162,43 @@ NODE
 
 jhw_issue_validate_context() {
   [[ "${REPO_NWO:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
-    echo "invalid REPO_NWO" >&2
+    echo "invalid REPO_NWO; run from the target repository or set REPO_NWO to owner/repo" >&2
     return 2
   }
+}
+
+jhw_issue_repo_from_origin() {
+  local origin="${1}" repository
+  [[ -n "$origin" && "$origin" != *$'\n'* && "$origin" != *$'\r'* ]] || {
+    echo "invalid origin URL" >&2
+    return 2
+  }
+  case "$origin" in
+    https://github.com/*) repository="${origin#https://github.com/}" ;;
+    git@github.com:*) repository="${origin#git@github.com:}" ;;
+    ssh://git@github.com/*) repository="${origin#ssh://git@github.com/}" ;;
+    *) echo "unsupported origin URL" >&2; return 2 ;;
+  esac
+  repository="${repository%.git}"
+  [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+    echo "invalid origin repository" >&2
+    return 2
+  }
+  printf '%s\n' "$repository"
+}
+
+jhw_issue_resolve_context() {
+  local root origin
+  if [[ -z "${REPO_NWO:-}" ]]; then
+    root="$(jhw_issue_repo_root)" || return
+    origin="$(git -C "$root" remote get-url origin 2>/dev/null)" || {
+      echo "origin lookup failed" >&2
+      return 1
+    }
+    REPO_NWO="$(jhw_issue_repo_from_origin "$origin")" || return
+  fi
+  export REPO_NWO
+  jhw_issue_validate_context
 }
 
 jhw_issue_validate_change_evidence_body() (
@@ -191,6 +225,26 @@ jhw_issue_validate_change_evidence_body() (
     return 2
   }
 )
+
+jhw_issue_verify_published_body() {
+  local issue="${1}" submitted_body="${2}" body_with_sentinel published_body
+  local sentinel='__JHW_ISSUE_BODY_EOF_8f829ef5a7c74a4e__' query
+  query='.body + "__JHW_ISSUE_BODY_EOF_8f829ef5a7c74a4e__"'
+  body_with_sentinel="$(gh issue view "$issue" --repo "$REPO_NWO" --json body --jq "$query")" || {
+    echo "published Issue body read-back failed" >&2
+    return 1
+  }
+  [[ "$body_with_sentinel" == *"$sentinel" ]] || {
+    echo "published Issue body read-back was truncated" >&2
+    return 1
+  }
+  published_body="${body_with_sentinel%"$sentinel"}"
+  jhw_issue_validate_change_evidence_body "$published_body" || return
+  [[ "$published_body" == "$submitted_body" ]] || {
+    echo "published Issue body differs from submitted body" >&2
+    return 1
+  }
+}
 
 jhw_issue_require_write_permission() {
   local permission
@@ -565,7 +619,7 @@ jhw_issue_create() {
   jhw_issue_validate_change_evidence_body "$body" || return
   timeout="$(jhw_issue_validate_timeout "$timeout")" || return
   JHW_ISSUE_TIMEOUT_MIN="$timeout"
-  jhw_issue_validate_context || return
+  jhw_issue_resolve_context || return
   jhw_issue_require_write_permission || return
   jhw_issue_ensure_review_labels || return
   if [[ "$mode" == auto ]]; then
@@ -601,6 +655,10 @@ jhw_issue_create() {
   [[ "$issue" =~ ^[1-9][0-9]*$ ]] || { echo "invalid created Issue" >&2; return 1; }
   issue_created_at="$(gh issue view "$issue" --repo "$REPO_NWO" --json createdAt --jq .createdAt)" || return 1
   jhw_issue_is_utc_timestamp "$issue_created_at" || { echo "invalid created Issue timestamp" >&2; return 1; }
+  if ! jhw_issue_verify_published_body "$issue" "$body"; then
+    echo "Issue already exists at $issue_url (#$issue); do not recreate it; inspect the published body" >&2
+    return 1
+  fi
   JHW_ISSUE_NUMBER="$issue"
   JHW_ISSUE_CREATED_AT="$issue_created_at"
   JHW_ISSUE_REQUESTED_REVIEWERS="$reviewers"

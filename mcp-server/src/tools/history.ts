@@ -76,16 +76,17 @@ export function registerHistory(server: McpServer) {
         }
       }
 
-      const timeline: Array<{ date: string; type: string; title: string; status?: string }> = [];
+      const timeline: Array<{ date: string; type: string; title: string; url?: string; status?: string }> = [];
 
       if (startDate) {
-        timeline.push({ date: startDate, type: "project", title: "프로젝트 시작" });
+        timeline.push({ date: startDate, type: "project", title: "프로젝트 시작", url: projectPage.url });
       }
 
       for (const page of decisionsRes.results as any[]) {
         timeline.push({
           date: page.properties["date"]?.date?.start || "",
           type: "decision",
+          url: page.url,
           title: page.properties["title"]?.title?.[0]?.plain_text || "",
           status: page.properties["status"]?.select?.name || "",
         });

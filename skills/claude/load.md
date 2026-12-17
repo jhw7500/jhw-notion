@@ -35,8 +35,11 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
    - epoch는 절대시각이라 두 소스를 안전하게 한 줄로 섞을 수 있고, 출력은 **로컬 타임존**으로 변환해 표기
 
 3. **노션 이벤트 조회 (MCP — bash 파이프 불가)**
-   - 노션 소스가 활성일 때만 `jhw_history` 호출: `project = PROJECT`
-   - 반환 JSON의 `timeline[]` (각 `{date, type, title, status}`)을 사용
+   - 노션 소스가 활성일 때 `jhw_search(db="projects", query=<키워드>)`로 후보를 찾는다. 저장소명과 현재 요청에서 확인된 별칭을 각각 조회하고 페이지 ID로 중복을 제거한다.
+   - 제목 검색만으로 현재 저장소에 연결된 프로젝트를 식별할 수 없으면 빈 검색어로 projects DB 후보를 최대 50개 조회한다. 후보의 프로젝트 페이지에서 현재 저장소 URL 등 연결 근거를 확인한다.
+   - 현재 저장소와 관계가 확인된 각 프로젝트의 정확한 제목으로 `jhw_history`를 호출한다. 동명 후보는 첫 결과로 단정하지 말고 URL을 보여 준다.
+   - 검색 도구를 사용할 수 없으면 기존 `project = PROJECT` 조회를 시도하고 반환된 프로젝트 제목을 표시한다. 검색의 `truncated` 또는 `searchIncomplete`가 참이면 후보 목록이 불완전하다고 표시한다.
+   - 프로젝트별 반환 JSON의 `timeline[]` (각 `{date, type, title, status?, url?}`)을 합치고 같은 페이지 URL의 중복을 제거한다. 결과에 프로젝트 제목과 이벤트 URL을 함께 표시한다
    - 노션 이벤트는 **날짜 단위(date-only)** — 시각이 없으므로 해당 날짜 `00:00`(그 날짜 블록 맨 앞)에 배치
    - `--since` / `--last` 가 있으면 `date >= SINCE`로 필터한 뒤 최근 N개로 절단 (깃과 동일 순서)
 
@@ -101,12 +104,13 @@ emit_session() {
 ## 노션 조회 예시 (MCP)
 
 ```
-jhw_history(project="<git 루트 basename (없으면 cwd)>")
-→ { project, totalEvents, timeline: [ {date, type:"project|decision", title, status} ] }
+jhw_search(db="projects", query="<저장소명 또는 확인된 별칭>")
+jhw_history(project="<연관성이 확인된 프로젝트의 정확한 제목>")
+→ { project, totalEvents, timeline: [ {date, type:"project|decision", title, status?, url?} ] }
 ```
 
 - `type:"project"` = 프로젝트 시작, `type:"decision"` = 결정 로그 항목
-- 각 이벤트 → `MM-DD 00:00  [notion]  <type>: <title> (<status>)` 로 변환해 로컬 타임라인과 인터리브
+- 각 이벤트 → `MM-DD 00:00  [notion]  <project> · <type>: <title> (<status>) <url>` 로 변환해 로컬 타임라인과 인터리브
 
 ## 규칙
 
@@ -114,7 +118,7 @@ jhw_history(project="<git 루트 basename (없으면 cwd)>")
 - **경로 규칙** — 세션 base는 `$HOME/.claude/projects/`, slug는 cwd 절대경로의 `/`→`-` 치환 (cclog/import와 동일). 세션 디렉터리는 Claude Code가 **실행 cwd 기준**으로 만들므로 cclog와 동일하게 `pwd -P`를 쓴다(하위 디렉터리에서 실행하면 cclog처럼 세션을 못 찾을 수 있음 — 같은 한계). 노션 프로젝트명만 git 루트를 우선해 하위 디렉터리 실행에 견디게 한다.
 - **타임존 일관성 / 이식성** — 세션 타임스탬프(UTC Z)와 깃 `%ct`(epoch)는 모두 절대시각이므로 epoch→로컬시각 변환으로 **로컬 TZ 통일** 표기 (GNU `date -d @epoch` 우선, BSD/macOS는 `date -r` 폴백). 노션은 날짜만 있어 `00:00`에 배치.
 - **세션 파싱 전제** — 세션 소스는 `jq` 필요. 타임스탬프는 UTC-Z 포맷을 가정하며, 파싱 실패 행은 조용히 제외된다. 하니스 주입 노이즈(`<command-*>` / `<local-command*>` / `<bash-*>` / `<system-reminder>` / `<task-notification>`)로 시작하는 행도 제외.
-- **노션 결손 허용** — `jhw_history`가 "프로젝트를 찾을 수 없습니다" 또는 어떤 오류(timeout/auth 등)든 반환하면 노션 소스만 빈 채로 두고 세션/깃 타임라인은 그대로 출력 (전체 중단 금지).
+- **노션 결손 허용** — 프로젝트별 조회 실패는 그 프로젝트에 표시하고 성공한 타임라인은 유지한다. 검색·이력 조회가 모두 실패해도 세션과 깃 결과는 출력한다.
 - **빈 결과** — 모든 활성 소스가 0건이면 빈 타임라인 대신 「조회 결과 없음 (소스: …)」를 출력한다.
 - **에이전트 로그 제외** — `agent-*.jsonl`은 서브에이전트 로그이므로 기본 제외 (cclog와 동일).
 - **민감정보** — 토큰/키 노출 우려 시 사용자에게 경고 후 출력. 본문은 160자로 절단.

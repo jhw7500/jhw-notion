@@ -161,7 +161,9 @@ if (argv[0] === "issue" && argv[1] === "create") {
   if (state.failIssueCreate) process.exit(1);
   state.issueExists = true;
   state.issueTitle = optionValue("--title") || "";
-  state.issueBody = optionValue("--body") || "";
+  state.issueBody = typeof state.publishedIssueBodyOverride === "string"
+    ? state.publishedIssueBodyOverride
+    : (optionValue("--body") || "");
   state.issueLabels = [];
   state.mutations.push("issue:create");
   save();
@@ -179,6 +181,9 @@ if (argv[0] === "issue" && argv[1] === "view") {
     process.stdout.write(state.issueCreatedAt + "\n");
   }
   else if (query === ".title") process.stdout.write(state.issueTitle + "\n");
+  else if (query === '.body + "__JHW_ISSUE_BODY_EOF_8f829ef5a7c74a4e__"') {
+    process.stdout.write(state.issueBody + "__JHW_ISSUE_BODY_EOF_8f829ef5a7c74a4e__\n");
+  }
   else if (query.includes(".labels")) rows(state.issueLabels);
   else process.exit(2);
   process.exit(0);
@@ -439,6 +444,11 @@ if (argv[0] === "rev-parse" && argv[1] === "--show-toplevel") {
   process.stdout.write(process.env.FAKE_GIT_TOPLEVEL + "\n");
   process.exit(0);
 }
+if (argv[0] === "-C" && argv[1] === process.env.FAKE_GIT_TOPLEVEL &&
+    argv[2] === "remote" && argv[3] === "get-url" && argv[4] === "origin") {
+  process.stdout.write(process.env.FAKE_GIT_REMOTE + "\n");
+  process.exit(0);
+}
 process.exit(2);
 `;
 
@@ -540,6 +550,13 @@ async function main() {
   assert.match(issueText, /관찰하지 않은 명령, 결과, 영향, tracker 관계를 추측하거나 만들어내지 않는다/);
   assert.match(issueText, /`Non-goals`와 `Constraints and impact`에서만 `Unknown: 구체적인 이유`/);
   assert.match(issueText, /`Acceptance criteria`에는 중첩되지 않은/);
+  assert.match(issueText, /초안부터 아래 여섯 level-three heading으로 작성한다/);
+  assert.match(issueText, /관련 저장소의 열린·닫힌 Issue를.*검색한다/s);
+  assert.match(issueText, /한 변수만 바꾸는 값싼 대조 실험/);
+  assert.match(issueText, /이전·신규 revision 사이의 모든 커밋을 열거한다/);
+  assert.match(issueText, /수치 완료 조건은 그 수를 만든 명령과 패턴을 함께 적는다/);
+  assert.match(issueText, /게시된 body를 다시 읽어 v1을 검증하고 초안과 byte-for-byte 대조한다/);
+  assert.match(issueText, /GitHub CLI와 프로세스 치환을 한 명령에 섞지 않는다/);
   const issueHeadingOrder = [
     "### Contract version",
     "### Context and problem",
@@ -562,6 +579,10 @@ async function main() {
   assert.match(contract, /workflow_path='\.github\/workflows\/gemini-dispatch\.yml'/);
   assert.match(contract, /jhw_issue_execute\(\)/,
     "the public Issue command must connect creation to bounded review waiting");
+  assert.match(contract, /jhw_issue_resolve_context\(\)/,
+    "the Issue runner must resolve an omitted REPO_NWO from the current repository");
+  assert.match(contract, /jhw_issue_verify_published_body\(\)/,
+    "the Issue runner must validate and compare the published body");
   assert.doesNotMatch(contract, /JHW_ISSUE_(?:COMMENT|REACTION|RUN)_PAGES_JSON=/,
     "raw paginated payloads must not cross the exec environment boundary");
   assert.doesNotMatch(contract, /JHW_ISSUE_SIGNAL_JSON/,
@@ -634,6 +655,7 @@ async function main() {
       FAKE_GH_LOG: logPath,
       FAKE_DATE_EPOCH_FILE: nowEpochPath,
       FAKE_GIT_TOPLEVEL: fixtureRoot,
+      FAKE_GIT_REMOTE: "https://github.com/example/repo.git",
       REPO_NWO: "example/repo",
       JHW_ISSUE_REPO_ROOT: fixtureRoot,
       JHW_ISSUE_CONFIG_PATH: configPath,
@@ -687,6 +709,7 @@ async function main() {
       FAKE_GH_LOG: logPath,
       FAKE_DATE_EPOCH_FILE: nowEpochPath,
       FAKE_GIT_TOPLEVEL: fixtureRoot,
+      FAKE_GIT_REMOTE: "https://github.com/example/repo.git",
       REPO_NWO: "example/repo",
       JHW_ISSUE_REPO_ROOT: fixtureRoot,
       JHW_ISSUE_CONFIG_PATH: configPath,
@@ -3010,6 +3033,51 @@ async function main() {
       "no-reviewer execution must remove its private summary state");
 
     await setRepoFixture({ config: "review:\n  auto: false\n" });
+    const resolvedRepository = await runIssue(
+      issueState(),
+      `jhw_issue_execute 'Resolve repository' "$JHW_TEST_VALID_ISSUE_BODY" skip 20`,
+      { JHW_ISSUE_STATE_FILE: "", REPO_NWO: undefined, GH_REPO: "wrong/repository" },
+    );
+    assert.equal(resolvedRepository.code, 0);
+    assert.ok(resolvedRepository.log.some((args) =>
+      args[0] === "git" && args[1] === "-C" && args[3] === "remote" &&
+      args[4] === "get-url" && args[5] === "origin"),
+    "an omitted REPO_NWO must be resolved from the current repository origin");
+    assert.equal(resolvedRepository.log.some((args) =>
+      args[0] === "repo" && args[1] === "view" && args.includes(".nameWithOwner")), false,
+    "GH_REPO must not redirect repository resolution");
+
+    const parsedOrigins = await runIssue(
+      issueState(),
+      [
+        "jhw_issue_repo_from_origin https://github.com/example/repo.git",
+        "jhw_issue_repo_from_origin git@github.com:example/repo.git",
+        "jhw_issue_repo_from_origin ssh://git@github.com/example/repo.git",
+      ].join("\n"),
+    );
+    assert.equal(parsedOrigins.stdout, "example/repo\nexample/repo\nexample/repo\n");
+    const unsupportedOrigin = await runIssueResult(
+      issueState(),
+      "jhw_issue_repo_from_origin https://example.invalid/example/repo.git",
+    );
+    assert.equal(unsupportedOrigin.code, 2);
+    assert.match(unsupportedOrigin.stderr, /unsupported origin URL/);
+
+    const mismatchedPublishedBody = await runIssueResult(
+      issueState({ publishedIssueBodyOverride:
+        validIssueBody.replace("focused regression fixture", "different regression fixture") }),
+      `jhw_issue_execute 'Verify body' "$JHW_TEST_VALID_ISSUE_BODY" skip 20`,
+      { JHW_ISSUE_STATE_FILE: "" },
+    );
+    assert.equal(mismatchedPublishedBody.code, 1);
+    assert.match(mismatchedPublishedBody.stderr, /published Issue body differs from submitted body/);
+    assert.match(mismatchedPublishedBody.stderr,
+      /Issue already exists at https:\/\/github\.com\/example\/repo\/issues\/99 \(#99\); do not recreate it/);
+    assert.equal(mismatchedPublishedBody.state.issueExists, true,
+      "a read-back mismatch must preserve the already-created Issue");
+    assert.equal(mismatchedPublishedBody.state.issueLabels.length, 0,
+      "a read-back mismatch must stop before label reconciliation");
+
     for (const [mode, title] of [["skip", "Skip review"], ["auto", "Auto disabled"]]) {
       const intentionallyUnreviewed = await runIssue(
         issueState(),
