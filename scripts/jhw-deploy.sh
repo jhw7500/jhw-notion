@@ -336,17 +336,12 @@ catch (e) { console.log("ERR", e.code || "unknown"); }' "$A/scripts/runtime-stor
 }
 # 등록 도중 끊긴 .creating 항목: manifest.json 없이 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없다.
 find_stale_creating() {
-  local d now extra
-  now=$(date +%s)
-  for d in "$A"/.jhw-runtime/v2/invocations/b-*/.creating.* "$A"/.jhw-runtime/v2/sessions/.creating.*; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
-    [[ "$(basename "$d")" =~ ^\.creating\.[si]-[0-9a-f]{32}$ ]] || continue
-    [ ! -e "$d/manifest.json" ] || continue
-    extra=$(ls -A "$d" | grep -vx lease)
-    [ -z "$extra" ] || continue
-    (( now - $(stat -c %Y "$d") > 600 )) || continue
-    if [ -e "$d/lease" ] && fuser "$d/lease" >/dev/null 2>&1; then continue; fi
-    printf '%s\n' "$d"
+  local root="$A/.jhw-runtime/v2" d rel evidence
+  for d in "$root"/invocations/b-*/.creating.* "$root"/sessions/.creating.*; do
+    [ -d "$d" ] || continue
+    rel=${d#"$root"/}
+    evidence=$(python3 "$A/scripts/deploy-quarantine.py" "$root" "$rel" 2>/dev/null) || continue
+    printf '%s %s\n' "$rel" "$evidence"
   done
 }
 
@@ -569,29 +564,29 @@ consumer_step() {
 }
 
 session_step() {
-  local d rel dest
+  local row rel dest evidence quarantine root="$A/.jhw-runtime/v2"
   IR=$(inspect_v2)
   echo "  세션 검사: $IR"
   [ "$IR" = "ERR DEPLOY_SESSION_INVALID" ] || return 0
+  [ -r "$A/scripts/deploy-quarantine.py" ] || stop "이 checkout에는 안전한 격리 도구가 없습니다. 세션 기록을 보존합니다." 3
   mapfile -t STALE < <(find_stale_creating)
   if (( ${#STALE[@]} == 0 )); then
     stop "세션 검사가 DEPLOY_SESSION_INVALID인데 격리할 잔여물(manifest 없는 .creating 항목)을 찾지 못했습니다. 이 출력을 작업 세션에 붙여 주세요." 3
   fi
-  for d in "${STALE[@]}"; do
-    echo "  잔여물: ${d#"$A"/} [$(ls -A "$d" | tr '\n' ' ')] $(stat -c %y "$d" | cut -c1-19), lease를 연 프로세스 없음"
+  for row in "${STALE[@]}"; do
+    echo "  잔여물: ${row%% *} (10분 이상 경과, 사용 중인 lease 없음)"
   done
   if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] 옮기지 않습니다."; return 0; fi
   echo "  등록 도중 끊긴 기록이라 세션 검사가 실패합니다(--prune도 같은 이유로 실패). 지우지 않고 ${QDIR/#$HOME/~} 로 옮깁니다."
   ask "위 ${#STALE[@]}개 항목을 격리할까요?" || stop "격리하지 않았습니다." 3
-  for d in "${STALE[@]}"; do
-    rel=${d#"$A"/.jhw-runtime/v2/}
-    dest="$QDIR/$rel"
-    if mkdir -p "$(dirname "$dest")" && mv -n "$d" "$dest" && [ ! -e "$d" ] && [ -d "$dest" ]; then
-      echo "  옮김: $rel"
-      echo "  되돌리기: mv '$dest' '$d'"
-    else
-      stop "옮기지 못했습니다: $d" 1
-    fi
+  mkdir -p -- "$(dirname "$QDIR")" || stop "격리 경로를 만들 수 없습니다." 1
+  quarantine=$(mktemp -d -- "$QDIR.XXXXXXXX") || stop "격리 디렉터리를 만들 수 없습니다." 1
+  for row in "${STALE[@]}"; do
+    read -r rel evidence <<< "$row"
+    dest=$(python3 "$A/scripts/deploy-quarantine.py" "$root" "$rel" --move "$evidence" "$quarantine") ||
+      stop "격리를 중단했습니다: $rel. 현재 세션 상태를 다시 확인하세요." 3
+    echo "  옮김: $dest"
+    printf '  되돌리기: mv -Tn -- %q %q\n' "$dest" "$root/$rel"
   done
   IR=$(inspect_v2)
   echo "  세션 검사(격리 뒤): $IR"

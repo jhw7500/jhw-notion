@@ -874,6 +874,35 @@ MCP와 skill은 activation이 선택한 immutable generation에서 함께 제공
 재부팅 전 준비, 재부팅 후 ordinary SSH shell 활성화, 검증·복구 절차는
 [Phase 1A runbook](docs/project-control/phase1a-runbook.md)의 Issue #153 절을 따른다.
 
+### 배포 절차의 격리 시험
+
+Linux에서 저장소 루트를 기준으로 실행한다.
+
+```bash
+bash scripts/test-deploy-window.sh
+python3 scripts/test-deploy-window-sessions.py -v
+```
+
+첫 시험은 배포 방식 선택과 실패 시 서비스 복원을 검사한다. 두 번째 시험은 임시 세션 디렉터리와 시험용 자식 프로세스로 PID 시작 시각 대조, 재조회한 owner, 열린 lease, 격리 후보 선정을 확인한다. 승인 후에는 런타임 등록에 쓰는 인덱스 잠금을 획득하고 디렉터리·lease의 식별 정보와 내용을 다시 확인한다. 사용 중이거나 바뀐 항목은 보존한다. 시험은 세션과 invocation의 실제 격리 이동, 승인 대기 중 항목 교체, lease 사용, manifest 생성, 인덱스 잠금 충돌을 임시 디렉터리에서 확인한다.
+
+실제 설치기까지 검증하려면 빌드 서버에서 `bash scripts/test-deploy-candidate-integration.sh`를 실행한다. Docker 이미지 `jhw-notion-261-qa:node24`와 npm 레지스트리 접근이 필요하다. 시험은 `git archive HEAD`로 전달한 커밋을 사용하며 컨테이너 안에 임시 HOME, 배포 checkout, 로컬 bare origin을 만든다. 각 후보에 대해 운영 진입점의 `--to origin/main`을 실행하고 checkout 이동, prepare, 활성화 결과, 링크 및 최종 상태를 확인한다. 컨테이너에는 호스트의 Docker 소켓이나 운영 HOME을 마운트하지 않는다.
+
+### 독립 작업 트리에서 타입 검사 재현
+
+리뷰 대상 커밋의 저장소 루트에서 아래 블록을 실행한다. 빌드 서버의 npm 캐시에 잠금 파일의 패키지가 있어야 한다. 임시 디렉터리에 커밋된 소스와 의존성을 준비하므로 리뷰 작업 트리에 `node_modules`를 만들지 않는다.
+
+```bash
+(
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  git archive HEAD mcp-server | tar -x -C "$scratch"
+  cd "$scratch/mcp-server"
+  npm ci --offline --ignore-scripts --no-audit --no-fund
+  npm run typecheck
+)
+```
+
 ## 현재 Notion DB 스키마
 
 현재 live DB 프로퍼티는 한글 라벨이 아니라 **영문 key** 기준이다. 문서보다 실제 코드를 우선 보면 된다.
