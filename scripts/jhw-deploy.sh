@@ -39,12 +39,35 @@ CODEX="$HOME/.codex/packages/standalone/current/bin/codex"
 MEMWORKER_PATTERN='claude-mem/[^/]+/scripts/worker-service\.cjs'
 STAMP=$(date +%Y%m%d%H%M%S)
 LOGDIR="$HOME/jhw-deploy-logs"
-mkdir -p "$LOGDIR"
-LOG="$LOGDIR/deploy-$STAMP.log"
+# 기존 0755 로그 디렉터리도 열린 디렉터리 자체의 소유자를 확인한 뒤 0700으로 전환한다.
+LOG=$(python3 - "$LOGDIR" "$STAMP" <<'PYLOG'
+import os, secrets, stat, sys
+directory, stamp = sys.argv[1:]
+try:
+    os.mkdir(directory, 0o700)
+except FileExistsError:
+    pass
+dfd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+if os.fstat(dfd).st_uid != os.getuid():
+    sys.exit("로그 디렉터리 소유자가 일치하지 않습니다.")
+os.fchmod(dfd, 0o700)
+if stat.S_IMODE(os.fstat(dfd).st_mode) != 0o700:
+    sys.exit("로그 디렉터리 권한을 확인할 수 없습니다.")
+name = f"deploy-{stamp}-{secrets.token_hex(8)}.log"
+fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+os.fchmod(fd, 0o600)
+info = os.fstat(fd)
+if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        and info.st_uid == os.getuid() and info.st_nlink == 1):
+    sys.exit("로그 파일의 형식·권한을 확인할 수 없습니다.")
+print(os.path.join(directory, name))
+PYLOG
+) || exit 1
+exec {log_fd}>>"$LOG" || exit 1
 QDIR="$HOME/jhw-deploy-quarantine/$STAMP"  # 중단된 등록 잔여물을 지우지 않고 옮겨 두는 곳
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || exit 1
 # tee -i: Ctrl-C에 tee가 같이 죽으면 restore의 출력이 끊긴 파이프에 막혀 재시작이 중간에 멈춘다.
-exec > >(tee -ia "$LOG") 2>&1
+exec > >(tee -ia "/proc/self/fd/$log_fd") 2>&1
 
 DAEMON_STOPPED=0
 MEM_STOPPED=0
@@ -62,7 +85,7 @@ trap 'exit 141' PIPE  # tee가 죽은 뒤 쓰기로 받는 SIGPIPE도 restore를
 
 # ---- Python helper: collect(lease·v2 owner 합치기) / kill / alive -------------------------------
 read -r -d '' HELPER <<'PY'
-import glob, json, os, signal, subprocess, sys
+import glob, json, os, signal, sys
 
 def start_of(pid):
     try:
@@ -85,7 +108,6 @@ def rows(stdin):
             yield int(f[0]), f[1], line
 
 mode = sys.argv[1]
-home = os.path.expanduser("~")
 if mode == "collect":
     inv, sess = sys.argv[2], sys.argv[3]
     uid = os.getuid()
@@ -155,17 +177,7 @@ if mode == "collect":
         except Exception:
             continue
         cat = ("ancestor:" if pid in anc else "") + found[pid]
-        tty = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True).stdout.strip() or "-"
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd").replace(home, "~")
-        except Exception:
-            cwd = "-"
-        try:
-            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
-        except Exception:
-            cmd = "-"
-        cmd = " ".join(cmd.replace(home, "~").split())[:90]  # node -e 스크립트의 줄바꿈·탭이 표를 깨지 않게
-        print("\t".join([str(pid), st, cat, tty, cwd, cmd]))
+        print("\t".join([str(pid), st, cat]))
 elif mode == "kill":
     sig = getattr(signal, "SIG" + sys.argv[2])
     for pid, st, _ in rows(sys.stdin):
@@ -241,8 +253,8 @@ JS
 
 helper() { python3 -c "$HELPER" "$@"; }
 installer_consumers() { node --input-type=module -e "$INSTALLER_JS" "$A/scripts/runtime-safety.mjs" "$A" 2>/dev/null || echo "ERR node"; }
-show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %-18s %-7s %-30s %s\n", $1, $3, $4, $5, $6}'; }
-header() { printf '  %-8s %-18s %-7s %-30s %s\n' PID 종류 TTY 작업위치 명령; }
+show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %s\n", $1, $3}'; }
+header() { printf '  %-8s %s\n' PID 종류; }
 ask() { local a; read -r -p "$1 [y/N] " a </dev/tty || return 1; [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]; }
 short() { local r=${1#r-}; printf '%s' "${r:0:7}"; }
 stop() {
@@ -267,7 +279,7 @@ start_containers() {
   return "$failed"
 }
 # restore용 출력: 화면(tee)에 못 쓰면(SSH 끊김 등) 로그 파일에 직접 쓴다. tee 생존 여부가 아니라 쓰기 결과로 판단한다.
-say() { printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" >>"$LOG"; }
+say() { printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" >&"$log_fd"; }
 restore() {
   local rc=$? restore_failed=0
   # 정리 도중 신호나 끊긴 파이프로 멈추지 않게 한다. 신호를 무시('')하면 자식에게 상속되므로 빈 핸들러를 쓴다
@@ -675,6 +687,10 @@ if [ "$CHECK_ONLY" = 1 ] || [ -z "$REL" ]; then
 fi
 
 # ---- 5단계: 활성화 --------------------------------------------------------------------------
+CLAUDE_LINK="$HOME/.claude/commands/jhw"
+CODEX_LINK="$HOME/.codex/skills/jhw-task"
+CODEX_LINK_WAS_PRESENT=0
+if [ -L "$CODEX_LINK" ] || [ -e "$CODEX_LINK" ]; then CODEX_LINK_WAS_PRESENT=1; fi
 echo; echo "=== 5. 활성화"
 : > "$TMP/activate.out"
 rc=0; rc2=0
@@ -703,22 +719,36 @@ after=$(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d
 cur=${after% *}; pend=${after#* }
 echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"
 links_ok=1
-# Claude 명령 링크는 반드시 있어야 하고, Codex 스킬 링크는 링크가 있을 때만 본다. 끊긴 링크는 실패다.
-for l in "$HOME/.claude/commands/jhw" "$HOME/.codex/skills/jhw-task"; do
+expected_link_release=$REL
+if [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ]; then
+  expected_link_release=$LIVE
+fi
+# Claude 명령 링크는 필수다. 기존 Codex 링크는 활성화 뒤에도 있어야 하고, 처음부터 없던 Codex 링크만 선택 사항이다.
+for l in "$CLAUDE_LINK" "$CODEX_LINK"; do
   if [ ! -L "$l" ] && [ ! -e "$l" ]; then
-    [ "$l" = "$HOME/.claude/commands/jhw" ] && { echo "  링크 확인 실패: ${l/#$HOME/~} 없음"; links_ok=0; }
+    if [ "$l" = "$CLAUDE_LINK" ] || (( CODEX_LINK_WAS_PRESENT )); then
+      echo "  링크 확인 실패: ${l/#$HOME/~} 없음"
+      links_ok=0
+    fi
     continue
   fi
   t=$(readlink -f "$l" 2>/dev/null)
-  case "$t" in
-    "$A/.jhw-runtime/releases/$REL/"*) [ -e "$t" ] && echo "  링크 확인: ${l/#$HOME/~} → 새 release" || { echo "  링크 확인 실패: ${l/#$HOME/~} 대상 없음"; links_ok=0; } ;;
-    *) echo "  링크 확인 실패: ${l/#$HOME/~} → ${t/#$HOME/~}"; links_ok=0 ;;
-  esac
+  if [ "$l" = "$CLAUDE_LINK" ]; then
+    expected="$A/.jhw-runtime/releases/$expected_link_release/skills/claude"
+  else
+    expected="$A/.jhw-runtime/releases/$expected_link_release/skills/codex/jhw-task"
+  fi
+  if [ "$t" = "$expected" ] && [ -e "$t" ]; then
+    echo "  링크 확인: ${l/#$HOME/~} → 예상 release"
+  else
+    echo "  링크 확인 실패: ${l/#$HOME/~} → ${t/#$HOME/~}"
+    links_ok=0
+  fi
 done
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$cur" = "$REL" ] && [ "$pend" = 0 ] && (( links_ok )); then
   VERDICT="=== 배포 완료($(short "$REL")): Claude·Codex 세션을 지금 다시 시작해도 됩니다.${NOTE:+ $NOTE}"
   exit 0
-elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( ! SKIP_ACTIVATE )); then
+elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( links_ok )) && (( ! SKIP_ACTIVATE )); then
   VERDICT="=== 배포 거부(rc $rc${code:+, $code}), live는 이전 release 그대로: 다른 세션 재개 가능. 위 출력을 작업 세션에 붙여 주세요."
   [ "$code" != DEPLOY_COMPATIBILITY_MISMATCH ] || VERDICT+=" 호환 전환이 안 되는 변경입니다. 그 변경에 정지 이행 경로가 있을 때만 --stopped 로 다시 실행합니다(README 「배포」 표)."
   exit "$rc"

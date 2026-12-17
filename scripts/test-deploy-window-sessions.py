@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,36 @@ class DeploymentSessions(unittest.TestCase):
         rows = self.helper("collect", self.invocations, self.sessions)
         return {int(pid): category for pid, _, category, *_ in
                 (row.split("\t") for row in rows.splitlines())}
+
+    def test_private_deployment_logs(self):
+        home = self.checkout / "home"
+        home.mkdir()
+        logs = home / "jhw-deploy-logs"
+        logs.mkdir()
+        logs.chmod(0o755)
+        driver = Path(__file__).resolve().with_name("jhw-deploy.sh")
+        for _ in range(2):
+            run = subprocess.run(
+                ["bash", driver, "--checkout", self.checkout], capture_output=True, text=True,
+                env={**os.environ, "HOME": str(home), "CHECK_ONLY": "1"}, umask=0,
+            )
+            self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertEqual(stat.S_IMODE(logs.stat().st_mode), 0o700)
+        files = list(logs.iterdir())
+        self.assertEqual(len(files), 2)
+        for file in files:
+            info = file.lstat()
+            self.assertTrue(stat.S_ISREG(info.st_mode))
+            self.assertEqual((info.st_uid, info.st_nlink, stat.S_IMODE(info.st_mode)),
+                             (os.getuid(), 1, 0o600))
+            self.assertIn("=== 배포 안 함", file.read_text())
+
+    def test_consumer_output_contains_only_identity_and_category(self):
+        child = self.child()
+        start = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        rows = self.helper("collect", self.invocations, self.sessions,
+                           rows=f"{child.pid}\tmanaged\t{start}\n")
+        self.assertEqual(rows.splitlines(), [f"{child.pid}\t{start}\tmanaged"])
 
     def test_identity_change(self):
         child = self.child()
