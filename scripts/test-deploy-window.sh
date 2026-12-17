@@ -51,3 +51,51 @@ export FIXTURE_MODE=compatible FIXTURE_LIVE=$rel
 run
 grep -q '이미 live인 release' "$fixture/output"
 echo '4개 배포 분기 통과'
+
+# 실제 EXIT trap을 별도 셸에서 실행해 복원 후 최종 출력과 종료 코드를 확인한다.
+sed -n '/^start_containers() {/,/^trap restore EXIT$/p' "$driver" > "$fixture/restore.sh"
+mkdir -p "$HOME/.bun/bin"
+printf '#!/bin/sh\necho worker >> "$CALLS"\nexit "$WORKER_RC"\n' > "$HOME/.bun/bin/bun"
+printf '#!/bin/sh\necho daemon >> "$CALLS"\nexit "$DAEMON_RC"\n' > "$fixture/bin/codex"
+chmod +x "$HOME/.bun/bin/bun" "$fixture/bin/codex"
+export CALLS="$fixture/calls"
+check_restore() {
+  local expected=$1 rc=0
+  export STATE=$2 WORKER_RC=$3 DAEMON_RC=$4
+  : > "$CALLS"
+  (
+    set +e
+    TMP=$(mktemp -d "$fixture/tmp.XXXXXX")
+    LOG="$fixture/log" MEM_STOPPED=1 DAEMON_STOPPED=1 MEMWORKER=fixture CODEX="$fixture/bin/codex"
+    VERDICT='=== 배포 완료(fixture)'
+    STOPPED_CONTAINERS=(first second)
+    docker() {
+      if [[ $1 == start ]]; then
+        echo "$2" >> "$CALLS"
+        [[ $2 != first || $STATE != start-failure ]]
+      elif [[ ${!#} == second ]]; then echo healthy
+      elif [[ $STATE == inspect-failure ]]; then return 1
+      else echo "$STATE"; fi
+    }
+    sleep() { :; }
+    source "$fixture/restore.sh"
+    exit "${5:-0}"
+  ) > "$fixture/output" 2>&1 || rc=$?
+  [[ $rc == "$expected" ]]
+  [[ $(cat "$CALLS") == $'first\nsecond\nworker\ndaemon' ]]
+  if [[ $STATE == healthy || $STATE == none ]] && (( ! WORKER_RC && ! DAEMON_RC )); then
+    grep -q '^=== 배포 완료' "$fixture/output"
+  else
+    grep -q '^=== 서비스 복원 실패' "$fixture/output"
+    ! grep -q '^=== 배포 완료' "$fixture/output"
+  fi
+}
+check_restore 0 healthy 0 0
+check_restore 0 none 0 0
+for state in start-failure unhealthy starting stopped inspect-failure; do
+  check_restore 4 "$state" 0 0
+done
+check_restore 4 healthy 1 0
+check_restore 4 healthy 0 1
+check_restore 3 unhealthy 0 0 3
+echo '10개 서비스 복원 분기 통과'

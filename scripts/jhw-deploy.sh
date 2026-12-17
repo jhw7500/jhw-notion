@@ -253,20 +253,23 @@ stop() {
 }
 # 컨테이너를 만든 순서대로 하나씩 시작하고, healthcheck가 있으면 healthy가 될 때까지(최대 60초) 기다린다.
 start_containers() {
-  local c s
+  local c s failed=0
   for c in "$@"; do
-    docker start "$c" >/dev/null 2>&1 || { say "  $c 시작 실패: docker start $c"; continue; }
+    docker start "$c" >/dev/null 2>&1 || { say "  $c 시작 실패: docker start $c"; failed=1; continue; }
     for _ in $(seq 1 60); do
-      s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null)
+      s=$(docker inspect -f '{{if not .State.Running}}stopped{{else if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null) || s=unknown
       [ "$s" = starting ] || break
       sleep 1
     done
     say "  $c: ${s:-unknown}"
+    [[ $s == healthy || $s == none ]] || failed=1
   done
+  return "$failed"
 }
 # restore용 출력: 화면(tee)에 못 쓰면(SSH 끊김 등) 로그 파일에 직접 쓴다. tee 생존 여부가 아니라 쓰기 결과로 판단한다.
 say() { printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" >>"$LOG"; }
 restore() {
+  local rc=$? restore_failed=0
   # 정리 도중 신호나 끊긴 파이프로 멈추지 않게 한다. 신호를 무시('')하면 자식에게 상속되므로 빈 핸들러를 쓴다
   # (Ctrl-C는 기다리던 자식만 끊고 정리는 이어진다). SIGPIPE만 무시해 쓰기 실패가 셸을 죽이지 않게 한다.
   trap ':' INT TERM HUP
@@ -277,25 +280,37 @@ restore() {
   if [[ "$VERDICT" == "=== 상태 확인 필요"* ]]; then hold=1; fi
   if (( ${#STOPPED_CONTAINERS[@]} )); then
     if (( hold )); then say "--- 컨테이너는 멈춘 채로 둡니다. 상태를 확인한 뒤: docker start ${STOPPED_CONTAINERS[*]}"
-    else say "--- 멈췄던 컨테이너 다시 시작"; start_containers "${STOPPED_CONTAINERS[@]}"; fi
+    else say "--- 멈췄던 컨테이너 다시 시작"; start_containers "${STOPPED_CONTAINERS[@]}" || restore_failed=1; fi
   fi
   if (( MEM_STOPPED )); then
     if (( hold )); then say "--- claude-mem worker는 멈춘 채로 둡니다. 상태를 확인한 뒤: $HOME/.bun/bin/bun $MEMWORKER start"
     else
       say "--- claude-mem worker 다시 시작"
-      "$HOME/.bun/bin/bun" "$MEMWORKER" start >/dev/null 2>&1 || say "claude-mem worker 재시작 실패: $HOME/.bun/bin/bun $MEMWORKER start 를 직접 실행하세요."
+      "$HOME/.bun/bin/bun" "$MEMWORKER" start >/dev/null 2>&1 || {
+        restore_failed=1
+        say "claude-mem worker 재시작 실패: $HOME/.bun/bin/bun $MEMWORKER start 를 직접 실행하세요."
+      }
     fi
   fi
   if (( DAEMON_STOPPED )); then
     if (( hold )); then say "--- Codex daemon은 멈춘 채로 둡니다. 상태를 확인한 뒤: $CODEX app-server daemon start"
     else
       say "--- Codex app-server daemon 다시 시작"
-      "$CODEX" app-server daemon start >/dev/null 2>&1 || say "Codex daemon 재시작 실패: $CODEX app-server daemon start 를 직접 실행하세요."
+      "$CODEX" app-server daemon start >/dev/null 2>&1 || {
+        restore_failed=1
+        say "Codex daemon 재시작 실패: $CODEX app-server daemon start 를 직접 실행하세요."
+      }
     fi
   fi
   rm -rf "$TMP"
   say "log: $LOG"
-  say "$VERDICT"
+  if (( restore_failed )); then
+    say "=== 서비스 복원 실패: 위 복원 결과를 확인하고 작업 재개를 보류하세요."
+    (( rc != 0 )) || rc=4
+  else
+    say "$VERDICT"
+  fi
+  exit "$rc"
 }
 trap restore EXIT
 
