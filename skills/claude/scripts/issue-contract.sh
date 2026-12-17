@@ -190,7 +190,8 @@ jhw_issue_repo_from_origin() {
 jhw_issue_resolve_context() {
   local root origin
   if [[ -z "${REPO_NWO:-}" ]]; then
-    root="$(jhw_issue_repo_root)" || return
+    # The configuration root may differ from the checkout that owns the issue.
+    root="$(JHW_ISSUE_REPO_ROOT= jhw_issue_repo_root)" || return
     origin="$(git -C "$root" remote get-url origin 2>/dev/null)" || {
       echo "origin lookup failed" >&2
       return 1

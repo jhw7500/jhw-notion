@@ -425,8 +425,7 @@ jhw_pr_push_reviewed_merge() {
     echo "not reporting completion; head branch $head_ref was retained. Do not re-merge, re-push, or delete it; hand off to an operator" >&2
     return 4
   fi
-  if [[ "${JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK-}" == true ||
-    ( -z "${JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK-}" && "$head_ref" =~ ^task/[0-9a-f]{12}- ) ]]; then
+  if [[ "$head_ref" =~ ^task/[0-9a-f]{12}- || "${JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK-}" == true ]]; then
     printf 'PR merged; head branch retained for completion evidence\n'
     return 0
   fi
@@ -2115,7 +2114,7 @@ jhw_pr_apply_existing_pr_policy() {
    - 명시적 `--no-review --merge`에서는 AI gate만 면제한다. required CI, 타겟, 현재 head, mergeability와 merge method 검증은 그대로 유지하고 `AI review: explicitly skipped (--no-review; review:skip)` receipt를 남긴다.
    - `review.auto=false`인 implicit auto mode는 zero-review merge exemption이 아니다. 자동 머지를 원하면 사용자가 명시적으로 `--no-review --merge`를 선택해야 한다.
    - 어느 리뷰어든 `{PENDING, FEEDBACK, FAILED, TRIGGER_FAILED, TIMEOUT}` 중 하나이거나 타겟 `FAIL`이면 **머지하지 않고** 보고. `FAILED`·`TRIGGER_FAILED`·`TIMEOUT` 또는 타겟 `FAIL`처럼 이번 실행의 머지 불가가 확정되면 다른 신호의 timeout까지 기다리지 않고 즉시 보고한다. `--auto-fix` 없는 `FEEDBACK`도 같다.
-   - 머지 직전에 head/base OID 재검증과 함께 판정 뒤 추가된 PR 대화·review·inline comment를 다시 조회한다. 새 항목은 내용을 읽고, 닫기 키워드가 가리키는 Issue의 마지막 확인 뒤 코멘트에 새 완료 조건이나 범위 변경이 있으면 머지를 멈춘다. 활성 Task가 있으면 같은 시점에 `task assert-owner`를 다시 실행한다. merge helper는 canonical `task/<12-hex>-` head를 자동 보존한다. 비표준 Task branch도 `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`로 보존하며, completion-ready와 finish 전에는 삭제하지 않는다. 일반 branch는 기존처럼 GitHub의 exact merge 확인 뒤 삭제한다.
+   - 머지 직전에 head/base OID 재검증과 함께 판정 뒤 추가된 PR 대화·review·inline comment를 다시 조회한다. 새 항목은 내용을 읽고, 닫기 키워드가 가리키는 Issue의 마지막 확인 뒤 코멘트에 새 완료 조건이나 범위 변경이 있으면 머지를 멈춘다. 활성 Task가 있으면 같은 시점에 `task assert-owner`를 다시 실행한다. merge helper는 canonical `task/<12-hex>-` head는 보존 플래그가 비어 있거나 `false`여도 보존한다. 비표준 Task branch도 `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`로 보존하며, completion-ready와 finish 전에는 삭제하지 않는다. 일반 branch는 기존처럼 GitHub의 exact merge 확인 뒤 삭제한다.
    - **루프는 반드시 종료**: (a) 전원 CLEAN(블로킹 0) → 머지/종료, (b) `--max-rounds`(기본 5) 도달 → 남은 블로킹 보고 후 종료, (c) 트리거 유예 만료 → TRIGGER_FAILED 보고, (d) `--timeout` → 시작 후 미응답 TIMEOUT 보고. 종료 조건이 "지적 0건"이 아니라 "블로킹 0건"이라 nit 무한생성에도 끝난다.
    - 리포가 squash/rebase 또는 linear history를 강제하면 reviewed base를 원자적으로 고정할 수 없으므로 자동 머지를 중단하고 사람이 해당 정책에 맞춰 머지한다.
 8. **보고** — 리뷰어별 상태 표 + 타겟 결과 + 머지 결과/URL (각 봇 지적은 요약 표로)

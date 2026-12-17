@@ -4541,16 +4541,20 @@ async function main() {
       baseState({ prHead: currentHead, mergeConfirmDelayPolls: 2 }),
       mergeAndReport,
     );
-    assert.match(delayedConfirmation.stdout, new RegExp(`^rc=0 delete=DELETED commit=${mergeCommit}$`, "m"),
+    assert.notEqual(delayedConfirmation.state.remoteBranchDeleted, true,
+      "false must preserve a canonical Task head");
+    assert.match(delayedConfirmation.stdout, new RegExp(`^rc=0 delete=RETAINED commit=${mergeCommit}$`, "m"),
       "a lagging GitHub merge record must still complete once confirmed");
     assert.deepEqual(delayedConfirmation.log.filter((args) => args[0] === "sleep"),
       [["sleep", "3"], ["sleep", "3"]]);
 
     const rejectedCleanup = await run(
-      baseState({ prHead: currentHead, failBranchDelete: true }),
+      baseState({ prHead: currentHead, prHeadRefName: "feature/reviewed-head", failBranchDelete: true }),
       mergeAndReport,
     );
     assert.equal(rejectedCleanup.state.prMerged, true);
+    assert.ok(rejectedCleanup.log.some((args) => args.includes(":refs/heads/feature/reviewed-head")),
+      "false must allow cleanup of a confirmed ordinary branch");
     assert.match(rejectedCleanup.stdout, new RegExp(`^rc=0 delete=RETAINED commit=${mergeCommit}$`, "m"),
       "a confirmed merge stays complete even when head cleanup is rejected");
     assert.notEqual(rejectedCleanup.state.remoteBranchDeleted, true);

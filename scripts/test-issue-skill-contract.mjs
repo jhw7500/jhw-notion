@@ -449,6 +449,11 @@ if (argv[0] === "-C" && argv[1] === process.env.FAKE_GIT_TOPLEVEL &&
   process.stdout.write(process.env.FAKE_GIT_REMOTE + "\n");
   process.exit(0);
 }
+if (argv[0] === "-C" && argv[1] === process.env.FAKE_GIT_OVERRIDE_ROOT &&
+    argv[2] === "remote" && argv[3] === "get-url" && argv[4] === "origin") {
+  process.stdout.write(process.env.FAKE_GIT_OVERRIDE_REMOTE + "\n");
+  process.exit(0);
+}
 process.exit(2);
 `;
 
@@ -610,6 +615,7 @@ async function main() {
   const summaryStatePath = join(tempRoot, "jhw-issue.summary.state");
   const nowEpochPath = join(tempRoot, "now-epoch");
   const fixtureRoot = join(tempRoot, "repo");
+  const overrideRoot = join(tempRoot, "other-repo");
   const fixtureNestedDir = join(fixtureRoot, "nested", "cwd");
   const workflowDir = join(fixtureRoot, ".github", "workflows");
   const configPath = join(fixtureRoot, ".github", "workflow-config.yml");
@@ -624,6 +630,7 @@ async function main() {
   await writeFile(fakeGit, fakeGitSource);
   await chmod(fakeGit, 0o755);
   await mkdir(fakePythonDir);
+  await mkdir(overrideRoot);
   await writeFile(fakePython, fakePythonSource);
   await chmod(fakePython, 0o755);
   await mkdir(dirname(installedClaudeContract), { recursive: true });
@@ -656,6 +663,8 @@ async function main() {
       FAKE_DATE_EPOCH_FILE: nowEpochPath,
       FAKE_GIT_TOPLEVEL: fixtureRoot,
       FAKE_GIT_REMOTE: "https://github.com/example/repo.git",
+      FAKE_GIT_OVERRIDE_ROOT: overrideRoot,
+      FAKE_GIT_OVERRIDE_REMOTE: "https://github.com/wrong/repository.git",
       REPO_NWO: "example/repo",
       JHW_ISSUE_REPO_ROOT: fixtureRoot,
       JHW_ISSUE_CONFIG_PATH: configPath,
@@ -3046,6 +3055,18 @@ async function main() {
     assert.equal(resolvedRepository.log.some((args) =>
       args[0] === "repo" && args[1] === "view" && args.includes(".nameWithOwner")), false,
     "GH_REPO must not redirect repository resolution");
+
+    const mismatchedRootResolution = await runIssue(
+      issueState(),
+      [
+        "unset REPO_NWO",
+        "jhw_issue_resolve_context",
+        "printf '%s\\n' \"$REPO_NWO\"",
+      ].join("\n"),
+      { JHW_ISSUE_REPO_ROOT: overrideRoot },
+    );
+    assert.equal(mismatchedRootResolution.stdout, "example/repo\n",
+      "a repository-root override must not redirect resolution away from the current checkout");
 
     const parsedOrigins = await runIssue(
       issueState(),
