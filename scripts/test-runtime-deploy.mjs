@@ -67,6 +67,50 @@ test('fresh generation2 installation publishes a v2 pair without a migration pre
  assert.equal((await f.run(['--status'])).recoveryPending,0);
 });
 
+test('same v2 release activation restores removed wiring and preserves the pointer and user config', async t => {
+ const f=fixture(t);host(f);for(const p of ['.claude','.codex'])fs.mkdirSync(path.join(f.home,p),{recursive:true,mode:0o700});
+ write(f.home,'.codex/config.toml','[mcp_servers.preserved_fixture]\ncommand = "/bin/true"\n',0o600);
+ write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
+ const release=await f.run(['--prepare']);await f.run(['--activate',release.releaseId]);
+ const current=readActivation({repositoryRoot:f.root});assert.equal(current.version,2);
+ await f.run(['--uninstall']);
+ assert.equal(fs.existsSync(path.join(f.home,'.claude/commands/jhw')),false);
+ assert.equal(fs.existsSync(path.join(f.home,'.local/bin/jhw-control-hook')),false);
+ assert.doesNotMatch(fs.readFileSync(path.join(f.home,'.codex/config.toml'),'utf8'),/\[mcp_servers\.jhw-notion\]/);
+ const restored=await f.run(['--activate',release.releaseId]);
+ assert.equal(restored.code,'DEPLOY_ACTIVATED');assert.deepEqual(readActivation({repositoryRoot:f.root}),current);
+ assert.equal(fs.existsSync(path.join(f.home,'.claude/commands/jhw/task.md')),true);
+ assert.equal(fs.readlinkSync(path.join(f.home,'.local/bin/jhw-control-hook')),path.join(f.root,'.jhw-runtime/bootstrap/jhw-runtime-hook'));
+ const codex=fs.readFileSync(path.join(f.home,'.codex/config.toml'),'utf8');
+ assert.match(codex,/\[mcp_servers\.jhw-notion\]/);assert.match(codex,/\[mcp_servers\.preserved_fixture\]/);
+ const home=contentSnapshot(f.home);const repeated=await f.run(['--activate',release.releaseId]);
+ assert.equal(repeated.unchanged,true);assert.deepEqual(readActivation({repositoryRoot:f.root}),current);assert.deepEqual(contentSnapshot(f.home),home);
+ assert.equal((await f.run(['--status'])).recoveryPending,0);
+});
+
+for(const failedPhase of ['wire','validate'])test(`same v2 release activation propagates ${failedPhase} failure without moving the pointer`, async t => {
+ const f=fixture(t);host(f);for(const p of ['.claude','.codex'])fs.mkdirSync(path.join(f.home,p),{recursive:true,mode:0o700});
+ write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
+ const release=await f.run(['--prepare']);await f.run(['--activate',release.releaseId]);const current=readActivation({repositoryRoot:f.root});await f.run(['--uninstall']);const home=contentSnapshot(f.home);
+ const phases=[];const phaseRunner=async options=>{phases.push(options.phase);const result=await deploy.wiringPhase(options);if(options.phase===failedPhase)throw new Error(`fixture ${failedPhase} failure`);return result;};
+ await assert.rejects(deploy.runDeployment({...f.options,argv:['--activate',release.releaseId],phaseRunner}),{code:'DEPLOY_WIRING_FAILED'});
+ assert.equal(phases.includes(failedPhase),true);assert.deepEqual(readActivation({repositoryRoot:f.root}),current);assert.deepEqual(contentSnapshot(f.home),home);
+ assert.equal((await f.run(['--status'])).recoveryPending,0);
+});
+
+for(const interruptedPhase of ['reinstall_wired','reinstall_verified','reinstall_validated','reinstall_finalized','reinstall_installed'])test(`same v2 release activation resumes after ${interruptedPhase} interruption`, async t => {
+ const f=fixture(t);host(f);for(const p of ['.claude','.codex'])fs.mkdirSync(path.join(f.home,p),{recursive:true,mode:0o700});
+ write(f.home,'.codex/config.toml','[mcp_servers.preserved_fixture]\ncommand = "/bin/true"\n',0o600);
+ write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
+ const release=await f.run(['--prepare']);await f.run(['--activate',release.releaseId]);const current=readActivation({repositoryRoot:f.root});await f.run(['--uninstall']);
+ const interrupted=interruptTransition(f,['--activate',release.releaseId],interruptedPhase);assert.equal(interrupted.status,73,interrupted.stderr);
+ const restored=await f.run(['--activate',release.releaseId]);assert.equal(restored.code,'DEPLOY_ACTIVATED');assert.deepEqual(readActivation({repositoryRoot:f.root}),current);
+ assert.equal(fs.existsSync(path.join(f.home,'.claude/commands/jhw/task.md')),true);
+ assert.equal(fs.readlinkSync(path.join(f.home,'.local/bin/jhw-control-hook')),path.join(f.root,'.jhw-runtime/bootstrap/jhw-runtime-hook'));
+ const codex=fs.readFileSync(path.join(f.home,'.codex/config.toml'),'utf8');assert.match(codex,/\[mcp_servers\.jhw-notion\]/);assert.match(codex,/\[mcp_servers\.preserved_fixture\]/);
+ assert.equal((await f.run(['--status'])).recoveryPending,0);
+});
+
 test('v2 refresh rechecks pending pair after acquiring deploy lock',async t=>{
  const f=fixture(t);host(f);write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
  const first=await f.run(['--prepare']);await f.run(['--activate',first.releaseId]);const current=readActivation({repositoryRoot:f.root});

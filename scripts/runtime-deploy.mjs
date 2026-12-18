@@ -1119,14 +1119,129 @@ function hasManagedInvocationStore(repositoryRoot) {
   return exists(path.join(repositoryRoot,'.jhw-runtime/v2/managed-invocations'));
 }
 
-export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,stopped=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,managedScope=null}) {
+function reinstallFinalizeVariables(home, state) {
+  // Rebuild the minimum finalize context. Never feed saved worker variables back into Bash.
+  const saved = state.variables;
+  if (saved.MIGRATION_HOOK_TRANSACTION_DIR) fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+  const variables = {};
+  for (const [prefix, adapter, file] of [['HOOKS','codex','.codex/hooks.json'], ['CLAUDE_HOOKS','claude','.claude/settings.json']]) {
+    const target = path.join(home, file);
+    const transaction = saved[prefix + '_TRANSACTION_DIR'];
+    if (!transaction) continue;
+    const stem = '.' + path.basename(target) + '.jhw-txn.';
+    if (path.dirname(transaction) !== path.dirname(target) || !path.basename(transaction).startsWith(stem) ||
+        !/^[a-zA-Z0-9]{6}$/.test(path.basename(transaction).slice(stem.length))) fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+    if (!exists(transaction)) {
+      if (state.finalizing) continue;
+      fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+    }
+    trustedDirectory(transaction);
+    variables[prefix + '_TRANSACTION_DIR'] = transaction;
+    variables[prefix + '_CONFIG_FILE'] = target;
+    if (prefix === 'HOOKS') variables.HOOKS_ADAPTER = adapter;
+  }
+  return variables;
+}
+
+// Uninstall keeps the v2 pointer and router. Restore only the selected release's HOME wiring.
+async function reinstallCurrentWiring({repositoryRoot, home, environment, origin, phaseRunner, phaseTimeoutMs,
+  planTimeoutMs, deployLease, getAdmission, validateUnlocked, interrupted}) {
+  const releaseId = origin.releaseId;
+  const runtime = path.join(repositoryRoot, '.jhw-runtime');
+  const options = {repositoryRoot, home, releaseId};
+  const fingerprint = () => createHash('sha256').update(JSON.stringify(wiringPreimages(options))).digest('hex');
+  const plan = () => planWiring({...options, environment, planTimeoutMs});
+  let directory, state;
+  if (interrupted?.state.phase === 'before_mutation' && !interrupted.state.mutationStarted &&
+      interrupted.state.home === home && sameJson(interrupted.state.previous, origin)) {
+    checkpoint(interrupted.directory, {...interrupted.state, status:'complete', phase:'refused'});
+    interrupted = undefined;
+  }
+  if (interrupted) {
+    ({directory, state} = interrupted);
+    if (!sameJson(state.previous, origin) || state.workerDetached || state.stateIncomplete ||
+        state.home !== home || !state.after || state.after !== fingerprint() ||
+        !['wired','verify','validate','finalize','finalized'].includes(state.phase)) {
+      fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+    }
+    state.variables = reinstallFinalizeVariables(home, state);
+  } else {
+    await plan();
+    const before = wiringPreimages(options);
+    const listings = wiringListings(home);
+    directory = createPrivateDirectory(runtime, `.deploy.${randomBytes(16).toString('hex')}`);
+    state = {version:1, status:'pending', operation:'activate', reinstall:true, home,
+      phase:'before_mutation', previous:origin, variables:{}};
+    checkpoint(directory, state);
+    privateWrite(path.join(directory, 'before.json'), before, {exclusive:true});
+    privateWrite(path.join(directory, 'listings.json'), listings, {exclusive:true});
+  }
+  const run = async phase => {
+    state.phase = phase;
+    checkpoint(directory, state);
+    await phaseRunner({repositoryRoot, home, environment, phase, managed:true, deployLease, admissionLease:getAdmission(),
+      directory, state, phaseTimeoutMs, candidateReleaseId:releaseId});
+  };
+  state.mutationStarted = true;
+  try {
+    if (!interrupted) {
+      await run('wire');
+      state.after = fingerprint();
+      state.phase = 'wired';
+      checkpoint(directory, state);
+      transitionObserver(phaseRunner, 'reinstall_wired');
+    }
+    await run('verify');
+    transitionObserver(phaseRunner, 'reinstall_verified');
+    await validateUnlocked(() => run('validate'));
+    if (!sameJson(readActivation({repositoryRoot}), origin)) fail('DEPLOY_CURRENT_CHANGED');
+    if (state.after !== fingerprint()) fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+    transitionObserver(phaseRunner, 'reinstall_validated');
+  } catch (error) {
+    if (interrupted || !getAdmission() || state.workerDetached || state.stateIncomplete ||
+        !sameJson(readActivation({repositoryRoot}), origin)) fail('DEPLOY_RECOVERY_REQUIRED');
+    let restored = false;
+    try {
+      await run('rollback');
+      restored = restoreFirstWiring({repositoryRoot, home, releaseId, directory});
+    } catch {}
+    if (!restored) fail('DEPLOY_RECOVERY_REQUIRED','wire_rollback_failed');
+    state.status = 'complete';
+    state.phase = 'wire_rolled_back';
+    checkpoint(directory, state);
+    if (error instanceof DeploymentError) throw error;
+    fail('DEPLOY_WIRING_FAILED','reinstall_rolled_back');
+  }
+  state.finalizing = true;
+  await run('finalize');
+  if (interrupted) await plan();
+  state.phase = 'finalized';
+  checkpoint(directory, state);
+  transitionObserver(phaseRunner, 'reinstall_finalized');
+  privateWrite(path.join(runtime, 'wiring.json'), {version:1, installed:true});
+  transitionObserver(phaseRunner, 'reinstall_installed');
+  state.status = 'complete';
+  state.phase = 'complete';
+  checkpoint(directory, state);
+}
+
+export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,stopped=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,planTimeoutMs=45000,managedScope=null}) {
   const runtime=path.join(repositoryRoot,'.jhw-runtime');
   let writer;let admission;let publication;let evidence;let publicationEvidence;let directory;let logFd;let state;let journalCandidate;let validationDirectory;
   try {
     writer=acquireLease(path.join(runtime,'deploy.lock'));
     if(managedScope!==null)requireManagedScope(managedScope,repositoryRoot);
     else if(hasManagedInvocationStore(repositoryRoot))fail('DEPLOY_MANAGED_MODE_REQUIRED');
-    if(pending(runtime).length)fail('DEPLOY_RECOVERY_REQUIRED','deployment_journal_pending');
+    const unfinished = pending(runtime);
+    let interrupted;
+    if (unfinished.length) {
+      if (!stopped || unfinished.length !== 1) fail('DEPLOY_RECOVERY_REQUIRED','deployment_journal_pending');
+      const directory = path.join(runtime, unfinished[0]);
+      const state = privateRead(path.join(directory,'state.json'));
+      if (state.reinstall !== true || state.operation !== 'activate' || state.previous?.releaseId !== releaseId ||
+          pendingRuntimeJournals(repositoryRoot).length) fail('DEPLOY_RECOVERY_REQUIRED','deployment_journal_pending');
+      interrupted = {directory, state};
+    }
     let quietBefore;
     if(stopped){
       if(rollback||managedScope!==null)fail('DEPLOY_ARGUMENTS_INVALID');
@@ -1137,12 +1252,31 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const recovery=reconcilePairJournals(repositoryRoot,stopped?releaseId:undefined);
     const origin=readActivation({repositoryRoot});
     if(origin?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
+    if (interrupted && !sameJson(interrupted.state.previous, origin)) fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
     if(stopped){
       validateRelease({repositoryRoot,releaseId});
       verifyStoppedCandidate({repositoryRoot,home,origin,releaseId});
       if(origin.releaseId===releaseId){
-        return {code:'DEPLOY_ACTIVATED',releaseId,previousReleaseId:recovery?.previousReleaseId??origin.releaseId,unchanged:true,
-          predecessorAvailable:origin.predecessorActivationId!==null,inventory:{before:quietBefore,after:quietBefore},recovery};
+        const wiringFile = path.join(runtime, 'wiring.json');
+        const reinstall = Boolean(interrupted) || (exists(wiringFile) && privateRead(wiringFile).installed === false);
+        let quietAfter = quietBefore;
+        if (reinstall) {
+          const validateUnlocked = async validate => {
+            admission.close();
+            admission = undefined;
+            try { await validate(); }
+            finally {
+              const next = acquireLease(path.join(runtime,'admission.lock'));
+              try { quietAfter = requireStoppedTransition(repositoryRoot,procRoot); }
+              catch (error) { next.close(); throw error; }
+              admission = next;
+            }
+          };
+          await reinstallCurrentWiring({repositoryRoot, home, environment, origin, phaseRunner, phaseTimeoutMs,
+            planTimeoutMs, deployLease:writer, getAdmission:() => admission, validateUnlocked, interrupted});
+        }
+        return {code:'DEPLOY_ACTIVATED',releaseId,previousReleaseId:recovery?.previousReleaseId??origin.releaseId,unchanged:!reinstall,
+          predecessorAvailable:origin.predecessorActivationId!==null,inventory:{before:quietBefore,after:quietAfter},recovery};
       }
     }
     let candidate;
@@ -1829,7 +1963,7 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
  if(command.operation==='activate'&&exists(runtime)&&readActivation({repositoryRoot})?.version===2){
   if(command.adoptFrom)fail('DEPLOY_ARGUMENTS_INVALID','adopt_requires_first_activation');
   if(command.guardObserve)fail('DEPLOY_ARGUMENTS_INVALID','stopped_pair_guard_transition_unsupported');
-  return runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId:command.releaseId,stopped:true,phaseRunner,phaseTimeoutMs,managedScope});
+  return runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId:command.releaseId,stopped:true,phaseRunner,phaseTimeoutMs,planTimeoutMs,managedScope});
  }
  if(command.operation==='activate-compatible') {
   const current=exists(runtime)?readActivation({repositoryRoot}):null;
