@@ -25,7 +25,7 @@
 사용자 → TUI 스킬(얇은 가이드) → LLM → jhw-notion MCP 서버 → Notion REST API
 ```
 
-- **MCP 서버**: Notion API 직접 호출. 15개 고수준 도구 제공
+- **MCP 서버**: Notion API 직접 호출. 16개 고수준 도구 제공
 - **TUI 스킬**: LLM에게 "어떤 MCP 도구를 호출하라"만 안내 (얇은 레이어)
 - **review만 예외**: 세션 대화 분석은 LLM 역할이므로 각 TUI 스킬에 로직 유지
 
@@ -140,9 +140,9 @@ export const NOTION_CONFIG = {
 };
 ```
 
-### 4.3 MCP 도구 정의 (15개)
+### 4.3 MCP 도구 정의 (16개)
 
-#### 읽기 도구 (8개)
+#### 읽기 도구 (9개)
 
 | 도구 | 입력 | 출력 | 설명 |
 |------|------|------|------|
@@ -150,6 +150,7 @@ export const NOTION_CONFIG = {
 | `jhw_status` | `{ db?: string }` | DB별 레코드 수, 최근 항목 | 워크스페이스 현황 |
 | `jhw_context` | `{ project: string }` | 프로젝트 정보 + 관련 결정 + 페이지 본문 | 프로젝트 컨텍스트 로드 |
 | `jhw_history` | `{ project: string }` | 시간순 활동 타임라인 | 프로젝트 히스토리 |
+| `jhw_history_by_id` | `{ project_id: string }` | 시간순 활동 타임라인 | Projects DB 페이지 ID로 프로젝트 히스토리 조회 |
 | `jhw_recall` | `{ query: string, notionFallback?: boolean }` | 캐시+Notion 검색 결과 | 로컬 캐시 우선 회상 |
 | `jhw_retrieve` | `{ topic: string, project?: string }` | 관련 본문 스니펫 | 주제별 결정·지식·문서 조회 |
 | `jhw_fetch` | `{ pageId: string, maxCharacters?: number }` | 페이지 메타데이터 + 구조 보존 Markdown + 절단 상태 | 전체 페이지 읽기 전용 조회 |

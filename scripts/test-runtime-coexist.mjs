@@ -322,13 +322,52 @@ test('v2 candidate status classifies compatible and stopped releases without cha
 
   const compatibleStatus=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
     argv:['--status',compatibleCandidate.releaseId]});
-  assert.deepEqual(compatibleStatus.candidate,{releaseId:compatibleCandidate.releaseId,activationMode:'compatible'});
+  assert.deepEqual(compatibleStatus.candidate,{releaseId:compatibleCandidate.releaseId,activationMode:'compatible',mcpContractVerified:true});
   const stoppedStatus=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
     argv:['--status',stoppedCandidate.releaseId]});
-  assert.deepEqual(stoppedStatus.candidate,{releaseId:stoppedCandidate.releaseId,activationMode:'stopped'});
+  assert.deepEqual(stoppedStatus.candidate,{releaseId:stoppedCandidate.releaseId,activationMode:'stopped',mcpContractVerified:true});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
   assert.equal(fs.readlinkSync(currentPath),pointerBefore);
   assert.deepEqual(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).sort():[],journalsBefore);
+  assert.equal(fs.readdirSync(path.join(f.root,'.jhw-runtime/v2')).some(name=>name.startsWith('.pair-validation.')),false);
+});
+
+test('v2 candidate status rejects a changed existing MCP tool before publication',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  f.configureMcp({tools:[{name:'fixture',inputSchema:{type:'object',properties:{project:{type:'string'}},required:['project']} }]});
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-status-contract-changed";');
+  const candidate=await f.prepare();
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]}),{
+      code:'DEPLOY_COMPATIBILITY_MISMATCH',reason:'mcp_contract_changed',changedTools:['fixture']});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  assert.equal(fs.readdirSync(path.join(f.root,'.jhw-runtime/v2')).some(name=>name.startsWith('.pair-validation.')),false);
+});
+
+test('v2 candidate status accepts an added MCP tool and marks the comparison verified',async t=>{
+  const f=await v2Fixture(t);
+  f.configureMcp({tools:[{name:'fixture',inputSchema:{type:'object'}},{name:'fixture_by_id',inputSchema:{type:'object'}}]});
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-status-tool-added";');
+  const candidate=await f.prepare();
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'compatible',mcpContractVerified:true});
+  assert.equal(fs.readdirSync(path.join(f.root,'.jhw-runtime/v2')).some(name=>name.startsWith('.pair-validation.')),false);
+});
+
+test('v2 candidate status releases the deploy lease when probe cleanup fails',async t=>{
+  const f=await v2Fixture(t);write(f.root,'mcp-server/src/index.ts','export const generation="v2-status-cleanup";');
+  const candidate=await f.prepare();const original=fs.rmdirSync;let injected=false;
+  fs.rmdirSync=(target,...args)=>{
+    if(!injected&&String(target).includes('.pair-validation.')){injected=true;throw new Error('injected status cleanup failure');}
+    return original(target,...args);
+  };
+  try {
+    await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--status',candidate.releaseId]}),/injected status cleanup failure/);
+  } finally {fs.rmdirSync=original;}
+  assert.equal(injected,true);
+  const lease=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));lease.close();
 });
 
 test('v2 candidate status rejects a stable router change without changing runtime state',async t=>{

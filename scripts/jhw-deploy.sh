@@ -485,6 +485,8 @@ if (status.get("code") != "DEPLOY_STATUS" or status.get("releaseId") != sys.argv
         or status.get("recoveryPending") != 0 or candidate.get("releaseId") != sys.argv[2]
         or mode not in ("compatible", "stopped")):
     sys.exit("후보·현재 release·복구 상태를 확인할 수 없습니다.")
+if candidate.get("mcpContractVerified") is not True:
+    sys.exit("설치기가 기존 MCP 도구 계약 검증을 확인하지 않았습니다. 설치기 버전을 확인하세요.")
 print(mode)
 PYMODE
 ) || { VERDICT="=== 상태 확인 필요: 후보 조회 결과를 다시 확인하세요."; exit 4; }
@@ -753,7 +755,13 @@ if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$cur" = "$REL" ] && [ "$pend" = 0 ]
   exit 0
 elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( links_ok )) && (( ! SKIP_ACTIVATE )); then
   VERDICT="=== 배포 거부(rc $rc${code:+, $code}), live는 이전 release 그대로: 다른 세션 재개 가능. 위 출력을 작업 세션에 붙여 주세요."
-  [ "$code" != DEPLOY_COMPATIBILITY_MISMATCH ] || VERDICT+=" 호환 전환이 안 되는 변경입니다. 그 변경에 정지 이행 경로가 있을 때만 --stopped 로 다시 실행합니다(README 「배포」 표)."
+  if [ "$code" = DEPLOY_COMPATIBILITY_MISMATCH ]; then
+    if [ "$MODE" = stopped ]; then
+      VERDICT+=" 정지 배포에서도 후보가 거부됐습니다. 로그의 reason을 확인하고 후보 또는 이행 경로를 수정하세요."
+    else
+      VERDICT+=" 해당 변경을 지원하는 정지 이행 경로가 있는지 README 「배포」 표에서 확인하세요."
+    fi
+  fi
   exit "$rc"
 fi
 VERDICT="=== 상태 확인 필요(activate rc $rc, refresh rc $rc2, current=$cur, recoveryPending=$pend, 링크 ${links_ok}): 다른 세션 재개를 보류하고 위 출력을 작업 세션에 붙여 주세요."

@@ -641,8 +641,51 @@ async function comparePairMcpContracts({repositoryRoot,home,environment,deployLe
   const currentContract=await inspect('current',pairOf(origin));
   const candidateContract=await inspect('candidate',candidate);
   observe?.({phase:'candidate_probe_complete',exclusive:false});
-  return currentContract.protocol===candidateContract.protocol&&currentContract.capabilities===candidateContract.capabilities&&
-    [...currentContract.tools].every(([name,contract])=>candidateContract.tools.get(name)===contract);
+  const changedTools=[...currentContract.tools]
+    .filter(([name,contract])=>candidateContract.tools.get(name)!==contract)
+    .map(([name])=>name).sort();
+  return {
+    compatible:currentContract.protocol===candidateContract.protocol&&
+      currentContract.capabilities===candidateContract.capabilities&&changedTools.length===0,
+    changedTools,
+  };
+}
+
+function rejectMcpContractChange(comparison) {
+  const error=new DeploymentError('DEPLOY_COMPATIBILITY_MISMATCH','mcp_contract_changed');
+  error.changedTools=comparison.changedTools;
+  throw error;
+}
+
+async function verifyCandidateMcpContract({repositoryRoot,home,environment,origin,releaseId}) {
+  let writer;let directory;let logFd;
+  try {
+    writer=acquireLease(path.join(repositoryRoot,'.jhw-runtime/deploy.lock'));
+    const lockedOrigin=readActivation({repositoryRoot});
+    if(!sameJson(lockedOrigin,origin))fail('DEPLOY_CURRENT_CHANGED');
+    validateRelease({repositoryRoot,releaseId:lockedOrigin.releaseId});
+    validateRelease({repositoryRoot,releaseId});
+    directory=createPairValidationDirectory(repositoryRoot);
+    const logName=`verify.${randomBytes(8).toString('hex')}.log`;
+    const logDirectory=pinnedDirectory(directory);
+    try {
+      logFd=fs.openSync(logDirectory.at(logName),fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);
+      fs.fchmodSync(logFd,0o600);
+    } finally {logDirectory.close();}
+    const comparison=await comparePairMcpContracts({repositoryRoot,home,environment,deployLease:writer,
+      directory,logFd,origin,candidate:{releaseId}});
+    if(!comparison.compatible)rejectMcpContractChange(comparison);
+    if(!sameJson(readActivation({repositoryRoot}),origin))fail('DEPLOY_CURRENT_CHANGED');
+    return true;
+  } finally {
+    try {
+      try {if(logFd!==undefined)fs.fsyncSync(logFd);}
+      finally {if(logFd!==undefined)fs.closeSync(logFd);}
+    } finally {
+      try {if(directory)removePairValidationDirectory(directory);}
+      finally {writer?.close();}
+    }
+  }
 }
 
 function pairJournalRoot(repositoryRoot) {
@@ -947,10 +990,11 @@ export async function observeCompatiblePairDeployment({repositoryRoot,home,procR
     try{logFd=fs.openSync(logDirectory.at(`verify.${randomBytes(8).toString('hex')}.log`),
       fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);fs.fchmodSync(logFd,0o600);}
     finally{logDirectory.close();}
-    const contractCompatible=await comparePairMcpContracts({repositoryRoot,home,environment,deployLease:writer,
+    const contractComparison=await comparePairMcpContracts({repositoryRoot,home,environment,deployLease:writer,
       directory:validationDirectory,logFd,origin:current,candidate,onProbed:name=>{probes[name]=true;}});
+    const contractCompatible=contractComparison.compatible;
     if(active&&!contractCompatible)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
-    if(!contractCompatible&&!rollback)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
+    if(!contractCompatible&&!rollback)rejectMcpContractChange(contractComparison);
     result=runStage('post_probe',false,stage=>{
       const fresh=pairRows(repositoryRoot);
       requirePreparedRootMembership(snapshot.roots,fresh.roots);
@@ -1130,11 +1174,12 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const logDirectory=pinnedDirectory(directory);
     try{logFd=fs.openSync(logDirectory.at('candidate-probe.log'),fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);fs.fchmodSync(logFd,0o600);}
     finally{logDirectory.close();}
-    const contractCompatible=await comparePairMcpContracts({repositoryRoot,home,environment,deployLease:writer,
+    const contractComparison=await comparePairMcpContracts({repositoryRoot,home,environment,deployLease:writer,
       directory,logFd,origin,candidate,observe:phaseRunner.observe});
+    const contractCompatible=contractComparison.compatible;
     if(managedScope!==null&&!contractCompatible)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
     if(active&&!contractCompatible)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
-    if(!contractCompatible&&!rollback)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
+    if(!contractCompatible&&!rollback)rejectMcpContractChange(contractComparison);
     const stoppedRollback=rollback&&(!compatible||!contractCompatible);
     if(stoppedRollback){
       requireStoppedTransition(repositoryRoot,procRoot);
@@ -1801,7 +1846,8 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
    if(current?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
    const digest=releaseCompatibility({repositoryRoot,releaseId:command.releaseId});
    verifyStoppedCandidate({repositoryRoot,home,origin:current,releaseId:command.releaseId});
-   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped'};
+   await verifyCandidateMcpContract({repositoryRoot,home,environment,origin:current,releaseId:command.releaseId});
+   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped',mcpContractVerified:true};
   }
   return {code:'DEPLOY_STATUS',advisory:true,...(candidate?{candidate}:{}),releaseId:current?.releaseId??null,predecessorAvailable:current?.predecessorActivationId!==null&&current!==null,recoveryPending:pending(runtime).length+pendingPairJournalCount(repositoryRoot),inventory};
  }
@@ -2164,5 +2210,5 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
 
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
  try {const result=await runDeployment({repositoryRoot:path.dirname(path.dirname(fileURLToPath(import.meta.url))),argv:process.argv.slice(2)});process.stdout.write(JSON.stringify(result)+'\n');}
- catch(error){const code=typeof error.code==='string'&&/^DEPLOY_[A-Z_]{1,55}$/.test(error.code)?error.code:'DEPLOY_FAILED';process.stdout.write(JSON.stringify({error:{code,...(error.reason?{reason:error.reason}:{})}})+'\n');process.exitCode=1;}
+ catch(error){const code=typeof error.code==='string'&&/^DEPLOY_[A-Z_]{1,55}$/.test(error.code)?error.code:'DEPLOY_FAILED';const changedTools=Array.isArray(error.changedTools)&&error.changedTools.every(name=>typeof name==='string'&&name.length>0&&name.length<=256)?error.changedTools:undefined;process.stdout.write(JSON.stringify({error:{code,...(error.reason?{reason:error.reason}:{}),...(changedTools?{changedTools}:{})}})+'\n');process.exitCode=1;}
 }
