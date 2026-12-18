@@ -10,10 +10,36 @@ SOURCE_REPO_ROOT="$REPO_ROOT"
 REPO_ROOT="$ROOT/source"
 mkdir -p "$REPO_ROOT/mcp-server"
 cp -a "$SOURCE_REPO_ROOT/scripts" "$SOURCE_REPO_ROOT/skills" "$REPO_ROOT/"
-cp -a "$SOURCE_REPO_ROOT/mcp-server/dist" "$REPO_ROOT/mcp-server/"
 cp "$SOURCE_REPO_ROOT/mcp-server/package.json" "$REPO_ROOT/mcp-server/package.json"
+case "${JHW_INSTALL_TEST_ONLY:-all}" in
+  host-v5-offline|host-v6-offline|host-invalid-offline)
+    mkdir -p "$REPO_ROOT/mcp-server/dist/control"
+    : >"$REPO_ROOT/mcp-server/dist/index.js"
+    cat >"$REPO_ROOT/mcp-server/dist/control/cli.js" <<'EOF'
+#!/usr/bin/env node
+const coverage = (state) => ({prompt_origin:state,pre_tool_block:state,post_tool_correlation:state,execution_recheck:'pending',enforced:false});
+console.log(JSON.stringify({command:'guard preflight',result:{status:'NO-GO',code:'GUARD_UNAVAILABLE',diagnostics:{protocol_version:1,runtime_mode:'enforce',request_state:{safety:'not_initialized',counts:{PENDING:0,APPROVED:0,CONSUMED:0,COMPLETED:0,FAILED:0,EXPIRED:0,total:0}},digest_key:{safety:'not_initialized'},registry_claims:{availability:'available'},adapter_coverage:{claude:coverage('ok'),codex:coverage('ok'),gemini:coverage('unsupported'),opencode:coverage('unsupported')}}}}));
+process.exitCode = 78;
+EOF
+    : >"$REPO_ROOT/mcp-server/dist/control/hook-adapter.js"
+    chmod 0755 "$REPO_ROOT/mcp-server/dist/control/cli.js" \
+      "$REPO_ROOT/mcp-server/dist/control/hook-adapter.js"
+    ;;
+  *)
+    cp -a "$SOURCE_REPO_ROOT/mcp-server/dist" "$REPO_ROOT/mcp-server/"
+    ;;
+esac
 chmod -R go-w "$REPO_ROOT"
-ln -s "$SOURCE_REPO_ROOT/mcp-server/node_modules" "$REPO_ROOT/mcp-server/node_modules"
+case "${JHW_INSTALL_TEST_ONLY:-all}" in
+  host-v5-offline|host-v6-offline|host-invalid-offline) ;;
+  *)
+    if [ ! -d "$SOURCE_REPO_ROOT/mcp-server/node_modules" ]; then
+      echo "mcp-server/node_modules is required" >&2
+      exit 1
+    fi
+    ln -s "$SOURCE_REPO_ROOT/mcp-server/node_modules" "$REPO_ROOT/mcp-server/node_modules"
+    ;;
+esac
 # Exercise the legitimate source-only wiring boundary. Public deployment always
 # inventories real sessions; it must never be used as a fixture gate bypass.
 INSTALL="$ROOT/legacy-wiring-fixture.sh"
@@ -480,7 +506,7 @@ trap 'rm -rf -- "$ROOT"' EXIT
 run_install() {
   local home="$1"
   shift
-  if [ "${1:-}" != "--uninstall" ]; then
+  if [ "${1:-}" != "--uninstall" ] && [ ! -x "$home/.local/bin/jhw-control-host" ]; then
     provision_valid_control_host "$home"
   fi
   HOME="$home" PATH="$FAKE_BIN:$PATH" \
@@ -3773,6 +3799,9 @@ case "${JHW_INSTALL_TEST_ONLY:-all}" in
   host-v5) test_current_v5_control_host_contract_allows_activation; exit ;;
   host-v6) test_current_v6_control_host_contract_allows_activation; exit ;;
   host-invalid) test_unsupported_control_host_contract_fails_before_activation; exit ;;
+  host-v5-offline) test_current_v5_control_host_contract_allows_activation; exit ;;
+  host-v6-offline) test_current_v6_control_host_contract_allows_activation; exit ;;
+  host-invalid-offline) test_unsupported_control_host_contract_fails_before_activation; exit ;;
   npm-ci) test_installer_uses_lockfile_exact_npm_ci; exit ;;
   owned-round-trip) test_owned_round_trip; exit ;;
   fresh-hooks) test_fresh_install_creates_both_control_links_and_exact_hooks; exit ;;

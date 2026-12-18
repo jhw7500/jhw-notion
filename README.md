@@ -58,6 +58,58 @@ OMX 세션은 작업할 프로젝트 디렉터리에서 시작하고, 스킬 문
 RUN_OMX_HOOK_TEST=1 node --test --test-name-pattern='installed OMX hooks' scripts/test-runtime-store.mjs
 ```
 
+빌드하지 않은 detached checkout에서 host contract 배선만 재현하려면 명시적인 오프라인 fixture를 사용한다.
+이 모드는 최소 `dist` entry와 Guard 진단 fixture를 격리된 임시 저장소에 생성하므로 host contract 승인·거부와 global wiring
+경계만 검사한다. 실제 runtime build, 공개 `install.sh` entrypoint 또는 live deployment 검증을 대신하지 않는다.
+
+```bash
+JHW_INSTALL_TEST_ONLY=host-v6-offline bash scripts/test-install-safety.sh
+JHW_INSTALL_TEST_ONLY=host-invalid-offline bash scripts/test-install-safety.sh
+node --test --test-name-pattern='fresh default accepts the exact v6|invalid v6 host contract' scripts/test-runtime-deploy.mjs
+```
+
+마지막 명령은 격리된 build fixture로 persistent activation pointer 생성과 invalid v6의 활성화 상태 미생성을 검사한다.
+`-offline` 접미사가 없는 기존 `host-*` 및 전체 install-safety 실행은 실제 `mcp-server/dist`와
+`mcp-server/node_modules`를 계속 사용한다.
+
+공개 `install.sh`의 실제 build와 persistent activation을 smoke test하려면 disposable Linux container에
+현재 checkout을 `/source`로 read-only mount한다. 컨테이너에는 Node.js 22 이상, npm, Git, Bash,
+`/usr/bin/flock`이 있어야 하며 non-root 사용자, 모든 capability 제거, `no-new-privileges`로 실행한다.
+Docker/Podman socket과 credential은 mount하거나 전달하지 않는다. npm registry 접근이 필요한 새 컨테이너라면
+그 접근만 허용한다. 다음 스크립트를 컨테이너 내부에서 실행한다.
+
+```bash
+set -eu
+umask 022
+test "$(id -u)" -ne 0
+command -v node npm git bash /usr/bin/flock >/dev/null
+test "$(node -p 'Number(process.versions.node.split(`.`)[0])')" -ge 22
+
+mkdir -m 700 /tmp/jhw-notion-public-smoke
+cd /tmp/jhw-notion-public-smoke
+export HOME="$PWD/home"
+mkdir -p -m 700 "$HOME/.local/bin" "$HOME/.codex"
+git clone -q --no-local /source repo
+cd repo
+
+cat >"$HOME/contract.json" <<'JSON'
+{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
+JSON
+cat >"$HOME/.local/bin/jhw-control-host" <<'SH'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --contract ] || exit 64
+exec cat "$HOME/contract.json"
+SH
+chmod 700 "$HOME/.local/bin/jhw-control-host"
+
+bash ./install.sh >"$HOME/activate.json"
+bash ./install.sh --status >"$HOME/status.json"
+node -e 'const fs=require("node:fs"),p=process.env.HOME; const a=JSON.parse(fs.readFileSync(`${p}/activate.json`)),s=JSON.parse(fs.readFileSync(`${p}/status.json`)); if(a.code!=="DEPLOY_ACTIVATED"||!a.releaseId||s.code!=="DEPLOY_STATUS"||s.releaseId!==a.releaseId||s.recoveryPending!==0) process.exit(1); console.log(a.code,s.code,s.releaseId,s.recoveryPending)'
+```
+
+이 smoke test는 disposable HOME에서 공개 entrypoint, 실제 `npm ci`/build, 첫 activation과 status의
+영속 release 일치를 검증한다. 기존 설치의 update/rollback, 실제 Project Control credential 및 live host 배포는 범위 밖이다.
+
 
 ```bash
 ./install.sh --prepare

@@ -38,7 +38,7 @@ function fixture(t,{legacyRevision=null}={}) {
   run:async argv=>{const runner=useLegacy?await import(pathToFileURL(path.join(root,'scripts/runtime-deploy.mjs')).href):deploy;return runner.runDeployment({...options,argv});}};
 }
 function addConsumer(f,name='codex') {const p=path.join(f.procRoot,'100');fs.mkdirSync(p);write(p,'status',`Uid:\t${process.getuid()}\t${process.getuid()}\t${process.getuid()}\t${process.getuid()}\n`,0o600);write(p,'stat','100 (fixture) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n',0o600);write(p,'cmdline',`${name}\0`,0o600);fs.symlinkSync(f.root,path.join(p,'cwd'));}
-function host(f) {const contract={commands:['unlock','preflight','portfolio status','task start','task child-start','task contract','task completion-ready','task promote','task status','task handoff','task finish','task recover','task assert-owner','board status','board acquire','board with'],credential_policy:'secure-store-only',name:'jhw-control-host',version:5};write(f.home,'.local/bin/jhw-control-host',`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(contract)}'\n`,0o755);}
+function host(f,{version=5,repositoryRegister=false}={}) {const commands=['unlock','preflight','portfolio status','task start','task child-start','task contract','task completion-ready','task promote','task status','task handoff','task finish','task recover','task assert-owner','board status','board acquire','board with'];if(repositoryRegister)commands.push('repository register');const contract={commands,credential_policy:'secure-store-only',name:'jhw-control-host',version};write(f.home,'.local/bin/jhw-control-host',`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(contract)}'\n`,0o755);}
 function contentSnapshot(root){const rows=[];const visit=(directory,prefix='')=>{for(const name of fs.readdirSync(directory).sort()){const file=path.join(directory,name),relative=prefix?`${prefix}/${name}`:name,stat=fs.lstatSync(file);if(stat.isDirectory()){rows.push([relative,'d',stat.mode&0o7777]);visit(file,relative);}else if(stat.isSymbolicLink())rows.push([relative,'l',fs.readlinkSync(file)]);else rows.push([relative,'f',stat.mode&0o7777,createHash('sha256').update(fs.readFileSync(file)).digest('hex')]);}};visit(root);return rows;}
 
 test('strict public arguments reject before any store or HOME write',async t=>{const f=fixture(t);for(const argv of [['--force'],['--status','extra'],['--activate'],['--activate','../bad'],['--prepare','--rollback'],['--uninstall','extra'],['--refresh-bootstrap','extra'],['--prune','--force'],['--prune','--apply','extra']])await assert.rejects(f.run(argv),{code:'DEPLOY_ARGUMENTS_INVALID'});assert.equal(fs.existsSync(path.join(f.root,'.jhw-runtime')),false);assert.deepEqual(fs.readdirSync(f.home),[]);});
@@ -485,10 +485,9 @@ test('owned legacy MCP and exact launcher migrate; foreign hook launcher refuses
 // read-only plan before any journal, bootstrap, pointer, or HOME mutation.
 // Each occupant returns the single decoy path whose removal must suffice, or
 // a function that undoes exactly the occupied state.
-const hostContract = h => fs.readFileSync(path.join(h,'.local/bin/jhw-control-host'));
 const foreignDestinations = [
  ['control_host', 'missing-host', (h,f)=>{fs.unlinkSync(path.join(h,'.local/bin/jhw-control-host'));return ()=>host(f);}],
- ['control_host', 'host-contract', (h,f)=>{write(h,'.local/bin/jhw-control-host',String(hostContract(h)).replace('"version":5','"version":4'),0o755);return ()=>host(f);}],
+ ['control_host', 'host-contract', (h,f)=>{host(f,{version:6});return ()=>host(f);}],
  ['tui_root', 'claude-root-link', h=>{const real=path.join(path.dirname(h),'claude-real');fs.mkdirSync(real,{mode:0o700});fs.symlinkSync(real,path.join(h,'.claude'));return '.claude';}],
  ['tui_root', 'codex-root-link', h=>{const real=path.join(path.dirname(h),'codex-real');fs.mkdirSync(real,{mode:0o700});fs.symlinkSync(real,path.join(h,'.codex'));return '.codex';}],
  ['pending_transaction', 'codex-hook-txn', h=>{fs.mkdirSync(path.join(h,'.codex/.hooks.json.jhw-txn.abc123'),{recursive:true,mode:0o700});return '.codex/.hooks.json.jhw-txn.abc123';}],
@@ -1079,6 +1078,16 @@ test('refresh-bootstrap refuses an unmanaged root and an installer that differs 
  assert.deepEqual(fs.readFileSync(path.join(f.root,'.jhw-runtime/bootstrap/manifest.json')),manifest);assert.equal((await f.run(['--status'])).recoveryPending,0);
 });
 test('fresh default uses staging and gated activation without touching legacy build outputs',async t=>{const f=fixture(t);host(f);write(f.root,'mcp-server/dist/legacy','old');const result=await f.run([]);assert.equal(result.code,'DEPLOY_ACTIVATED');assert.equal(f.builds(),1);assert.equal(fs.readFileSync(path.join(f.root,'mcp-server/dist/legacy'),'utf8'),'old');});
+test('fresh default accepts the exact v6 host contract through gated activation',async t=>{
+ const f=fixture(t);host(f,{version:6,repositoryRegister:true});const result=await f.run([]);assert.equal(result.code,'DEPLOY_ACTIVATED');assert.equal(f.builds(),1);
+ const activation=readActivation({repositoryRoot:f.root});assert.equal(activation.releaseId,result.releaseId);assert.equal(fs.readlinkSync(path.join(f.home,'.local/bin/jhw-control')),path.join(f.root,'.jhw-runtime/bootstrap/jhw-runtime-control'));
+});
+test('invalid v6 host contract is rejected before creating persistent activation state',async t=>{
+ const f=fixture(t);host(f,{version:6});const homeBefore=contentSnapshot(f.home);
+ await assert.rejects(f.run([]),{code:'DEPLOY_WIRING_CONFLICT',reason:'control_host'});assert.deepEqual(contentSnapshot(f.home),homeBefore);
+ for(const name of ['current','bootstrap','wiring.json'])assert.equal(fs.existsSync(path.join(f.root,'.jhw-runtime',name)),false,name);
+ const status=await f.run(['--status']);assert.equal(status.releaseId,null);assert.equal(status.recoveryPending,0);
+});
 test('public CLI inventories real sessions and rejects arguments with bounded no-write diagnostics',async t=>{
  const f=fixture(t);for(const name of ['runtime-deploy.mjs'])write(f.root,`scripts/${name}`,fs.readFileSync(path.join(source,name)));write(f.root,'install.sh',fs.readFileSync(path.join(source,'../install.sh')),0o755);
  const script=write(f.home,'codex',"process.stdout.write('ready');process.stdin.resume();",0o644);const child=spawn(process.execPath,[script],{stdio:['pipe','pipe','ignore']});const done=once(child,'exit');await once(child.stdout,'data');
