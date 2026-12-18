@@ -535,6 +535,12 @@ provision_valid_control_host() {
     '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":5}'
 }
 
+provision_valid_v6_control_host() {
+  local home="$1"
+  provision_control_host_contract "$home" \
+    '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}'
+}
+
 provision_control_host_contract() {
   local home="$1"
   local contract="$2"
@@ -2707,6 +2713,22 @@ test_current_v5_control_host_contract_allows_activation() {
   [ -L "$home/.codex/skills/jhw-task" ] || return 1
 }
 
+test_current_v6_control_host_contract_allows_activation() {
+  local home="$ROOT/current-v6-control-host-home"
+  make_tui_roots "$home"
+  provision_valid_v6_control_host "$home"
+
+  if ! run_install "$home"; then
+    echo "current jhw-control-host v6 contract was rejected" >&2
+    cat "$home/install.log" >&2
+    return 1
+  fi
+
+  [ -L "$home/.local/bin/jhw-control" ] || return 1
+  [ -L "$home/.claude/commands/jhw" ] || return 1
+  [ -L "$home/.codex/skills/jhw-task" ] || return 1
+}
+
 test_missing_control_host_fails_before_activation() {
   local home="$ROOT/missing-control-host-home"
   make_tui_roots "$home"
@@ -2723,7 +2745,7 @@ test_missing_control_host_fails_before_activation() {
   [ ! -e "$home/.codex/config.toml" ] || return 1
 }
 
-test_non_v5_control_host_contract_fails_before_activation() {
+test_unsupported_control_host_contract_fails_before_activation() {
   local label home contract
   while IFS='|' read -r label contract; do
     home="$ROOT/invalid-control-host-$label-home"
@@ -2731,7 +2753,7 @@ test_non_v5_control_host_contract_fails_before_activation() {
     provision_control_host_contract "$home" "$contract"
 
     if HOME="$home" PATH="$FAKE_BIN:$PATH" bash "$INSTALL" >"$home/install.log" 2>&1; then
-      echo "non-v5 jhw-control-host contract was accepted: $label" >&2
+      echo "unsupported jhw-control-host contract was accepted: $label" >&2
       return 1
     fi
 
@@ -2745,6 +2767,8 @@ v4|{"commands":["unlock","preflight","portfolio status","task start","task child
 unsafe-policy|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"],"credential_policy":"environment-fallback","name":"jhw-control-host","version":5}
 missing-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":5}
 extra-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","task unexpected"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":5}
+v6-missing-register|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
+v6-extra-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","task unexpected"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
 malformed|not-json
 EOF
 }
@@ -3747,7 +3771,8 @@ test_stale_hook_transactions_block_install_and_uninstall() {
 case "${JHW_INSTALL_TEST_ONLY:-all}" in
   all) ;;
   host-v5) test_current_v5_control_host_contract_allows_activation; exit ;;
-  host-invalid) test_non_v5_control_host_contract_fails_before_activation; exit ;;
+  host-v6) test_current_v6_control_host_contract_allows_activation; exit ;;
+  host-invalid) test_unsupported_control_host_contract_fails_before_activation; exit ;;
   npm-ci) test_installer_uses_lockfile_exact_npm_ci; exit ;;
   owned-round-trip) test_owned_round_trip; exit ;;
   fresh-hooks) test_fresh_install_creates_both_control_links_and_exact_hooks; exit ;;
@@ -3836,8 +3861,9 @@ test_uninstall_preserves_foreign_config_symlink
 test_atomic_config_syncs_mode_before_content
 test_npm_pipeline_failure_stops_install
 test_current_v5_control_host_contract_allows_activation
+test_current_v6_control_host_contract_allows_activation
 test_missing_control_host_fails_before_activation
-test_non_v5_control_host_contract_fails_before_activation
+test_unsupported_control_host_contract_fails_before_activation
 test_installer_uses_lockfile_exact_npm_ci
 test_empty_uninstall_creates_nothing
 test_owned_round_trip

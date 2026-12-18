@@ -13,12 +13,14 @@ Notion AI Workspace를 여러 AI TUI에서 사용할 수 있는 MCP 서버.
 
 `/jhw:task`가 사용하는 secure launcher는 `claude-config`가 소유한다. 먼저 해당 저장소의
 `install.sh`를 실행해 `$HOME/.local/bin/jhw-control-host`를 설치해야 한다. 이 저장소의
-설치기는 launcher의 공개 host contract v5가 exact v5·`secure-store-only`이고 `unlock`,
+설치기는 launcher의 공개 host contract가 지원되는 exact v5 또는 v6이고
+`secure-store-only`인지 확인한다. v5는 `unlock`,
 `preflight`, `portfolio status`, `task start`, `task child-start`, `task contract`,
 `task completion-ready`, `task promote`, `task status`, `task handoff`, `task finish`,
 `task recover`, `task assert-owner`, `board status`, `board acquire`, `board with`를 정확히
-포함하는지 확인한다. 계약이 누락되었거나 구버전이면 global wiring을 활성화하기 전에
-중단한다. 공개 deployment CLI는 Linux `/proc`, Bash, 실행 가능한 `/usr/bin/flock`,
+포함한다. v6는 같은 명령에 `repository register`만 추가한다. 그 밖의 명령이 있거나
+각 버전의 명령이 누락되면 global wiring을 활성화하기 전에 중단한다. 공개 deployment CLI는
+Linux `/proc`, Bash, 실행 가능한 `/usr/bin/flock`,
 Node.js 22 이상이 필요하다. Node가 없거나 22보다 오래되면 다른 module을 읽기 전에
 `DEPLOY_NODE_UNSUPPORTED`로 끝난다.
 
@@ -799,8 +801,10 @@ Phase 1A control plane은 이 저장소와 **별도 checkout**인 비공개 Regi
 
 `task start --task`는 같은 persistent Task를 명시적으로 재개하고 bounded latest Handoff만 반환한다. Handoff source revision은 Claim 시점에 고정된다. release 뒤 local cleanup은 `task recover --action cleanup`으로 exact Claim generation만 복구한다. `task assert-owner`는 raw Git을 통합 enforce하지 않는 advisory check라서 승인된 takeover와 race할 수 있다.
 
-현재 checkout의 Task를 확인할 때는 exact v5 allowlist의 `task status`에 current-context flags를 그대로 전달한다. 이 mode는 기존 v5 command 집합 안에서 동작하므로 새 launcher command/version을 추가하지 않는다.
-이 mode가 처음 추가된 v4 시점의 계약도 같다: host contract v4 remains unchanged because the existing `task status` allowlist already includes this command. 이후 launcher의 별도 기능 추가로 현재 contract만 v5가 되었다.
+현재 checkout의 Task를 확인할 때는 지원되는 v5/v6 allowlist의 `task status`에
+current-context flags를 그대로 전달한다. 이 mode는 두 버전의 기존 command 집합 안에서
+동작한다.
+이 mode가 처음 추가된 v4 시점의 계약도 같다: host contract v4 remains unchanged because the existing `task status` allowlist already includes this command. 이후 launcher의 별도 기능 추가로 지원 contract가 v5와 v6로 전환됐다.
 
 ```bash
 REPOSITORY_PATH="$(git rev-parse --show-toplevel)" || exit $?
