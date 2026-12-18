@@ -12,8 +12,24 @@ tar -xf -
 git init -q -b main
 git config user.email fixture@example.invalid
 git config user.name "Deployment fixture"
+cat > mcp-server/src/tools/deploy-contract-fixture.ts <<'FIXTURE'
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+export function registerDeployContractFixture(server: McpServer) {
+  server.tool(
+    "jhw_deploy_contract_fixture",
+    "Deployment contract fixture",
+    { project: z.string() },
+    async () => ({ content: [{ type: "text" as const, text: "fixture" }] })
+  );
+}
+FIXTURE
+sed -i '/import { registerFetch }/a import { registerDeployContractFixture } from "./tools/deploy-contract-fixture.js";' mcp-server/src/server.ts
+sed -i '/registerFetch(server);/a\  registerDeployContractFixture(server);' mcp-server/src/server.ts
 git add .
 git commit -qm baseline
+baseline=$(git rev-parse HEAD)
 git clone --bare --quiet . "$scratch/origin.git"
 git remote add origin "$scratch/origin.git"
 
@@ -28,6 +44,70 @@ chmod 755 "$HOME/.local/bin/jhw-control-host"
 initial=$(./install.sh --prepare)
 release=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["releaseId"])' <<< "$initial")
 ./install.sh --activate "$release"
+
+# An existing Tool's input contract may not change during a rolling or stopped
+# deployment. The candidate check must reject it before consumer shutdown.
+sed -i 's/{ project: z.string() }/{ project: z.string().optional(), project_id: z.string().optional() }/' \
+  mcp-server/src/tools/deploy-contract-fixture.ts
+git add mcp-server/src/tools/deploy-contract-fixture.ts
+git commit -qm 'break existing MCP contract'
+breaking=$(git rev-parse HEAD)
+git -C "$scratch/origin.git" fetch -q "$repo" "+$breaking:refs/heads/main"
+git checkout -q --detach "$baseline"
+breaking_log="$scratch/contract-breaking.log"
+if printf 'y\ny\ny\n' | timeout 240 script -qec \
+    'bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main' /dev/null >"$breaking_log" 2>&1; then
+  cat "$breaking_log"
+  exit 1
+fi
+grep -Fq 'DEPLOY_COMPATIBILITY_MISMATCH' "$breaking_log" || {
+  cat "$breaking_log"
+  exit 1
+}
+grep -Fq 'jhw_deploy_contract_fixture' "$breaking_log" || {
+  cat "$breaking_log"
+  exit 1
+}
+if grep -Fq '=== 1. 살아 있는 consumer 확인' "$breaking_log"; then
+  cat "$breaking_log"
+  exit 1
+fi
+./install.sh --status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["releaseId"] == sys.argv[1]
+assert status["recoveryPending"] == 0
+' "$release"
+echo '기존 MCP 도구 계약 변경의 세션 종료 전 거부 통과'
+
+# Adding a new Tool leaves every existing contract intact and remains a
+# compatible deployment. Exercise the real prepare and activation path.
+git checkout -q --detach "$baseline"
+sed -i '/^}$/i\  server.tool(\n    "jhw_deploy_contract_addition",\n    "Deployment contract addition fixture",\n    { project_id: z.string() },\n    async () => ({ content: [{ type: "text" as const, text: "addition" }] })\n  );' \
+  mcp-server/src/tools/deploy-contract-fixture.ts
+git add mcp-server/src/tools/deploy-contract-fixture.ts
+git commit -qm 'add compatible MCP Tool'
+addition=$(git rev-parse HEAD)
+git -C "$scratch/origin.git" fetch -q "$repo" "+$addition:refs/heads/main"
+git checkout -q --detach "$baseline"
+addition_log="$scratch/contract-addition.log"
+printf 'y\ny\ny\n' | timeout 240 script -qec \
+  'bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main' /dev/null | tee "$addition_log"
+grep -Fq '"code":"DEPLOY_COMPATIBLE_ACTIVATED"' "$addition_log" || {
+  cat "$addition_log"
+  exit 1
+}
+if grep -Fq '=== 1. 살아 있는 consumer 확인' "$addition_log"; then
+  cat "$addition_log"
+  exit 1
+fi
+./install.sh --status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["releaseId"].startswith("r-" + sys.argv[1] + "-")
+assert status["recoveryPending"] == 0
+' "$addition"
+echo '신규 MCP 도구 추가의 호환 활성화 통과'
 
 exercise() {
   local file=$1 code=$2 previous target log

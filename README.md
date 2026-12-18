@@ -73,7 +73,7 @@ control/hook link 또는 지원 TUI 설정 파일이 하나라도 있으면 buil
 |---|---|
 | `./install.sh --prepare` | private stage에서 `npm ci`와 build를 수행하고 immutable release를 검증·보존한다. live pointer와 HOME은 그대로다. source 입력(`skills`, `mcp-server/src`, `mcp-server/scripts` 등) 아래에 git이 무시하는 파일이 있으면 `DEPLOY_SOURCE_INVALID` / `ignored_source_files`로 거부한다. 검사는 복사·build 전에 하고 build 뒤에 다시 한다(`.git`·`.ai`·`.superpowers`·`node_modules`·`dist` 아래는 release에서 빠지므로 대상이 아니다). 추적되지 않았지만 무시되지 않은 파일은 release에 복사되고 `dirty: true`로 보고된다. git은 빈 무시 디렉터리를 나열하지 않으므로, 비어 있거나 내용이 모두 제외 이름(`node_modules` 등) 아래에 있는 무시 디렉터리는 거부되지 않고 `dirty`에도 반영되지 않은 채 빈 디렉터리로 release에 복사된다. 인자 없는 첫 설치도 같은 staged build를 거치므로 같은 검사를 받는다. |
 | `./install.sh --status` | 선택된 release, predecessor 유무, pending recovery 수와 `tui`·`app_server`·`legacy`·`managed` 집계만 반환하는 advisory 조회다. |
-| `./install.sh --status RELEASE_ID` | 기존 v2 설치에서 보존된 후보의 지문과 정지 전환의 정적 조건을 검사하고 `candidate.activationMode`를 반환한다. |
+| `./install.sh --status RELEASE_ID` | 기존 v2 설치에서 보존된 후보의 지문, 정지 전환의 정적 조건, 현재·후보 MCP 번들의 계약을 확인한 뒤 `candidate.activationMode`와 `candidate.mcpContractVerified: true`를 반환한다. |
 | `./install.sh --activate-compatible RELEASE_ID` | v2에서는 release와 bootstrap 세대의 검증된 pair를 게시한다. 기존 bound root는 원래 pair를 유지하며, 신규 root만 새 pair를 선택한다. 후보 검증 뒤 publication exclusive 구간에서는 봉인한 root/process 증거와 pointer만 다시 확인한다. |
 | `./install.sh --activate RELEASE_ID` | consumer가 없음을 확인하고 exclusive admission을 유지한 채 지정한 retained release를 활성화한다. |
 | `./install.sh --activate RELEASE_ID --guard-observe` | 기존 managed v1 설치를 명시적 host 관찰 모드로 전환한다. 현재 배선을 먼저 검증하고 Claude·Codex 네 이벤트를 배선한 뒤 private policy를 마지막에 게시한다. 첫 설치와 `--adopt-from` 조합은 거부한다. 이미 관찰 모드면 일반 activate와 같다. |
@@ -191,14 +191,14 @@ default와 세션 binding은 유지한다. 비호환 변경은 그 변경에 별
 ~/jhw-deploy.sh --to origin/main
 ```
 
-스크립트는 목표 커밋이 이미 live이면 종료한다. 그 외에는 checkout 이동과 후보 준비를 확인받고, 전체 release ID로 후보 상태를 조회한다. 후보가 하나면 ID를 자동 선택하고, 여러 개면 세션 종료 전에 목록을 표시한다. `compatible`이면 기존 세션과 서비스를 유지한 채 활성화 승인을 받는다. `stopped`일 때만 종료 대상과 y/n을 표시하고, 소비자와 복구 상태를 확인한 뒤 활성화·bootstrap 갱신을 진행한다. 이미 준비한 특정 후보는 `~/jhw-deploy.sh --release <전체-ID>`로 지정한다. 마지막 로그에서 활성 release, 링크, 중지한 서비스의 복원 결과를 확인한다. 후보 상태 조회는 정적 검사이므로 게시 시점의 소비자 경합이나 MCP 검증 오류는 실제 활성화 단계에서 발생할 수 있다.
+스크립트는 목표 커밋이 이미 live이면 종료한다. 그 외에는 checkout 이동과 후보 준비를 확인받고, 전체 release ID로 후보 상태를 조회한다. 후보가 하나면 ID를 자동 선택하고, 여러 개면 세션 종료 전에 목록을 표시한다. `compatible`이면 기존 세션과 서비스를 유지한 채 활성화 승인을 받는다. `stopped`일 때만 종료 대상과 y/n을 표시하고, 소비자와 복구 상태를 확인한 뒤 활성화·bootstrap 갱신을 진행한다. 이미 준비한 특정 후보는 `~/jhw-deploy.sh --release <전체-ID>`로 지정한다. 마지막 로그에서 활성 release, 링크, 중지한 서비스의 복원 결과를 확인한다. 스크립트는 세션 종료를 묻기 전에 두 MCP 번들의 초기화 결과와 기존 도구 계약을 비교한다. 계약이 다르거나 설치기가 비교 결과를 제공하지 않으면 이 단계에서 멈춘다. 활성화할 때도 현재 상태를 기준으로 다시 검증한다.
 
 정지 배포의 종료 목록에는 설치기가 현재 소비자로 확인한 프로세스와 검증된 활성 lease를 실제로 열고 있는 프로세스가 들어간다. 세션 기록의 owner만 일치하면 참고용으로 표시한다. TERM과 KILL은 각각 승인할 때 PID와 종류를 표시한다. 스크립트는 표시 전에 Linux pidfd를 확보하고 승인 직후 소비자 목록을 다시 확인한다. 대상이 바뀌면 목록을 다시 조회하며, pidfd를 사용할 수 없으면 신호를 보내기 전에 중단한다.
 
 기존 릴리스가 보관된 관리 checkout에서 실행한다. 설치기의 `./install.sh --help` 출력에 `--status RELEASE_ID`가 있어야 한다.
 
 1. `./install.sh --prepare`의 `releaseId` 전체를 기록한다. 이미 준비한 후보를 배포할 때는 그 ID를 그대로 사용한다.
-2. 세션 종료 전에 `./install.sh --status RELEASE_ID`를 실행하고 현재 `releaseId`도 기록한다. `candidate.activationMode`가 `compatible`이면 `--activate-compatible RELEASE_ID`를 사용할 수 있다. `stopped`이면 아래 정지 절차를 따른다. 이 조회는 설치된 stable router, Codex 링크 구성, wiring 스크립트 및 영속 계약 선언을 확인한다. 실제 MCP 초기화와 도구 계약 검사는 활성화 시 수행한다.
+2. 세션 종료 전에 `./install.sh --status RELEASE_ID`를 실행하고 현재 `releaseId`도 기록한다. `candidate.activationMode`가 `compatible`이면 `--activate-compatible RELEASE_ID`를 사용할 수 있다. `stopped`이면 아래 정지 절차를 따른다. 이 조회는 설치된 stable router, Codex 링크 구성, wiring 스크립트 및 영속 계약 선언을 확인한다. 두 MCP 번들이 보고한 프로토콜 버전, capabilities, 기존 도구별 계약을 비교해 성공한 경우에만 `candidate.mcpContractVerified: true`를 반환한다. 기존 도구의 입력 스키마가 달라지면 정지 배포도 거부된다. 기존 계약을 보존하고 새 도구를 추가하는 변경은 이 비교를 통과할 수 있다.
 3. 유지보수 시간에 소비자 세션을 종료하고 `./install.sh --status`에서 `inventory.clear: true`, `inventory.uncertain: 0`, `recoveryPending: 0`을 확인한다.
 4. `./install.sh --activate RELEASE_ID`에 1단계의 전체 ID를 전달한다. 설치기는 exclusive admission을 유지하고 게시 직전에 소비자를 다시 확인한다. `DEPLOY_ACTIVATED` 뒤 `./install.sh --status`의 `releaseId`가 후보와 같고 `predecessorAvailable: true`, `recoveryPending: 0`인지 확인한다.
 5. 이전 버전으로 복원하려면 같은 정지 상태에서 `./install.sh --rollback`을 실행한다. `DEPLOY_ROLLED_BACK` 뒤 `--status`의 `releaseId`가 2단계에서 기록한 ID와 같고 `recoveryPending: 0`인지 확인한 뒤 세션을 재개한다.
@@ -654,6 +654,7 @@ Notion Integration 생성: https://www.notion.so/my-integrations
 | `jhw_status` | 워크스페이스 현황 조회 |
 | `jhw_context` | 프로젝트 컨텍스트 로드 |
 | `jhw_history` | 프로젝트 타임라인 조회 |
+| `jhw_history_by_id` | Projects DB 페이지 ID로 프로젝트 타임라인 조회 |
 | `jhw_retrieve` | 주제별 결정·지식·문서 본문 스니펫 조회 |
 | `jhw_fetch` | 페이지 전체 본문을 구조 보존 Markdown으로 조회 |
 | `jhw_record` | DB에 레코드 생성 |
@@ -932,7 +933,7 @@ python3 scripts/test-deploy-window-sessions.py -v
 ```
 jhw-notion/
 |-- mcp-server/          # TypeScript MCP 서버 (Notion API 직접 호출)
-|   |-- src/tools/       # 15개 도구 핸들러
+|   |-- src/tools/       # 16개 MCP 도구 핸들러 등록
 |   `-- dist/            # 빌드 결과
 |-- skills/claude/       # 공유 TUI 스킬 정본 (Project Control 명시적 진입점 포함)
 |-- install.sh           # staged 설치/활성화/제거 dispatcher

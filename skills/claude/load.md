@@ -8,7 +8,7 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
 현재 프로젝트(cwd)의 작업내역을 **세 소스에서 끌어와 하나의 시간순 타임라인**으로 머지한다.
 
 - **세션** — Claude Code 세션 JSONL (입력/출력, 옵션으로 도구 호출) — `/jhw:cclog` 백엔드와 동일
-- **노션** — Notion AI Workspace 프로젝트 타임라인 (시작 + 결정 이벤트) — `jhw_history` MCP 도구
+- **노션** — Notion AI Workspace 프로젝트 타임라인 (시작 + 결정 이벤트) — `jhw_history_by_id` MCP 도구
 - **깃** — 현재 레포의 커밋 로그 (`git log`)
 
 세 소스는 모두 "현재 프로젝트/cwd"라는 공통 축으로 묶인다. 조회 전용이며 어떤 데이터도 수정하지 않는다.
@@ -37,7 +37,7 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
 3. **노션 이벤트 조회 (MCP — bash 파이프 불가)**
    - 노션 소스가 활성일 때 `jhw_search(db="projects", query=<키워드>)`로 후보를 찾는다. 저장소명과 현재 요청에서 확인된 별칭을 각각 조회하고 페이지 ID로 중복을 제거한다.
    - 제목 검색만으로 현재 저장소에 연결된 프로젝트를 식별할 수 없으면 빈 검색어로 projects DB 후보를 최대 50개 조회한다. 후보의 프로젝트 페이지에서 현재 저장소 URL 등 연결 근거를 확인한다.
-   - 저장소와의 연결을 확인한 각 프로젝트 페이지의 ID로 `jhw_history(project_id=<페이지 ID>)`를 호출한다. 동명 후보도 각 페이지의 연결 근거를 따로 확인하며, 식별할 수 없는 후보는 URL만 표시한다.
+   - 저장소와의 연결을 확인한 각 프로젝트 페이지의 ID로 `jhw_history_by_id(project_id=<페이지 ID>)`를 호출한다. 동명 후보도 각 페이지의 연결 근거를 따로 확인하며, 식별할 수 없는 후보는 URL만 표시한다.
    - 검색을 사용할 수 없거나 실패하면 노션 조회를 건너뛰고 사유를 표시한다. `truncated` 또는 `searchIncomplete`이면 검색이 불완전하다고 표시하고, 이미 연결을 확인한 ID만 조회한다. 확인된 ID가 없으면 노션 조회를 건너뛴다. 두 경우 모두 선택된 세션·깃 결과는 계속 출력한다.
    - 프로젝트별 반환 JSON의 `timeline[]` (각 `{date, type, title, status?, url?}`)을 합치고 같은 페이지 URL의 중복을 제거한다. 결과에 프로젝트 제목과 이벤트 URL을 함께 표시한다
    - 노션 이벤트는 **날짜 단위(date-only)** — 시각이 없으므로 해당 날짜 `00:00`(그 날짜 블록 맨 앞)에 배치
@@ -105,7 +105,7 @@ emit_session() {
 
 ```
 jhw_search(db="projects", query="<저장소명 또는 확인된 별칭>")
-jhw_history(project_id="<현재 저장소와의 연결을 확인한 프로젝트 페이지 ID>")
+jhw_history_by_id(project_id="<현재 저장소와의 연결을 확인한 프로젝트 페이지 ID>")
 → { project, totalEvents, timeline: [ {date, type:"project|decision", title, status?, url?} ] }
 ```
 

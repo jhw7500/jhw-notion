@@ -17,6 +17,8 @@ d = dict(code="DEPLOY_STATUS", releaseId=os.environ["FIXTURE_LIVE"], recoveryPen
          inventory=dict(clear=True, uncertain=0, counts={}))
 if len(sys.argv) == 3:
     d["candidate"] = dict(releaseId=sys.argv[2], activationMode=os.environ["FIXTURE_MODE"])
+    if os.environ.get("FIXTURE_OLD_INSTALLER") != "1":
+        d["candidate"]["mcpContractVerified"] = True
 print(json.dumps(d))
 STUB
 chmod +x install.sh
@@ -45,13 +47,16 @@ export FIXTURE_MODE=stopped
 run
 grep -q '=== 1\.' "$fixture/output"
 grep -q '=== 4\.' "$fixture/output"
+if FIXTURE_OLD_INSTALLER=1 run; then exit 1; fi
+grep -q '기존 MCP 도구 계약 검증' "$fixture/output"
+if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
 export FIXTURE_MODE=unknown
 if run; then exit 1; fi
 if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
 export FIXTURE_MODE=compatible FIXTURE_LIVE=$rel
 run
 grep -q '이미 live인 release' "$fixture/output"
-echo '4개 배포 분기 통과'
+echo '5개 배포 분기 통과'
 
 # 활성화 뒤 링크는 성공 시 후보 release, 거부 시 이전 live release를 가리켜야 세션 재개를 허용한다.
 sed -n '/^code=$(grep/,/^exit 4$/p' "$driver" > "$fixture/link-verdict.sh"
@@ -77,7 +82,7 @@ check_link_verdict() {
     TMP=$(mktemp -d "$fixture/link-tmp.XXXXXX")
     printf '%s\n' '{"code":"DEPLOY_COMPATIBILITY_MISMATCH"}' > "$TMP/activate.out"
     status_json() { printf '{"releaseId":"%s","recoveryPending":0}\n' "$current"; }
-    A=$PWD REL=$rel LIVE=$old_rel rc=$activate_rc rc2=0 SKIP_ACTIVATE=0 NOTE=""
+    A=$PWD REL=$rel LIVE=$old_rel rc=$activate_rc rc2=0 SKIP_ACTIVATE=0 NOTE="" MODE=stopped
     CLAUDE_LINK="$HOME/.claude/commands/jhw" CODEX_LINK="$HOME/.codex/skills/jhw-task"
     CODEX_LINK_WAS_PRESENT=$codex_was_present
     short() { local release=${1#r-}; printf '%s' "${release:0:7}"; }
@@ -89,7 +94,8 @@ check_link_verdict() {
 check_link_verdict 0 0 "$rel" "$rel" skills/claude missing 0
 grep -q '배포 완료' "$fixture/output"
 check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
-grep -q '배포 거부' "$fixture/output"
+grep -q '정지 배포에서도 후보가 거부' "$fixture/output"
+if grep -q -- '--stopped' "$fixture/output"; then exit 1; fi
 check_link_verdict 4 1 "$old_rel" "$rel" skills/claude missing 0
 grep -q '상태 확인 필요' "$fixture/output"
 check_link_verdict 4 1 "$old_rel" missing skills/claude missing 0

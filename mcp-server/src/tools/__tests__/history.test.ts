@@ -46,12 +46,25 @@ import { registerHistory } from "../history.js";
 
 describe("jhw_history", () => {
   let handler: (args: any) => Promise<any>;
+  let idHandler: (args: any) => Promise<any>;
 
   beforeEach(() => {
     mockClient = createMockNotionClient();
     const { server, capturedTools } = createMockServer();
     registerHistory(server as any);
     handler = capturedTools.get("jhw_history")!.handler;
+    idHandler = capturedTools.get("jhw_history_by_id")!.handler;
+  });
+
+  it("기존 이름 조회 입력 계약과 별도 ID 조회 계약을 등록한다", () => {
+    const { server, capturedTools } = createMockServer();
+    registerHistory(server as any);
+
+    expect(Object.keys(capturedTools.get("jhw_history")!.schema)).toEqual(["project"]);
+    expect(capturedTools.get("jhw_history")!.schema.project.isOptional()).toBe(false);
+    expect(capturedTools.get("jhw_history")!.schema.project.description).toBe("프로젝트명 (검색 키워드)");
+    expect(Object.keys(capturedTools.get("jhw_history_by_id")!.schema)).toEqual(["project_id"]);
+    expect(capturedTools.get("jhw_history_by_id")!.schema.project_id.isOptional()).toBe(false);
   });
 
   it("프로젝트를 찾을 수 없으면 메시지를 반환한다", async () => {
@@ -153,7 +166,7 @@ describe("jhw_history", () => {
     mockClient.dataSources.query.mockResolvedValueOnce({
       results: [decisionPage("두 번째 프로젝트 결정")],
     });
-    const result = await handler({ project_id: "22222222222222222222222222222222" });
+    const result = await idHandler({ project_id: "22222222222222222222222222222222" });
     const parsed = JSON.parse(result.content[0].text);
     expect(parsed.project_id).toBe("22222222-2222-2222-2222-222222222222");
     expect(parsed.timeline[0].date).toBe("2026-02-01");
@@ -171,7 +184,7 @@ describe("jhw_history", () => {
       projectPage("11111111-1111-1111-1111-111111111111", "same-name")
     );
     mockClient.dataSources.query.mockResolvedValueOnce({ results: [] });
-    const parsed = JSON.parse((await handler({ project_id: "11111111111111111111111111111111" })).content[0].text);
+    const parsed = JSON.parse((await idHandler({ project_id: "11111111111111111111111111111111" })).content[0].text);
     expect(parsed.totalEvents).toBe(1);
     expect(mockClient.dataSources.query).toHaveBeenCalledTimes(1);
   });
@@ -181,7 +194,7 @@ describe("jhw_history", () => {
       ...projectPage("33333333-3333-3333-3333-333333333333", "foreign"),
       parent: { database_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" },
     });
-    const result = await handler({ project_id: "33333333-3333-3333-3333-333333333333" });
+    const result = await idHandler({ project_id: "33333333-3333-3333-3333-333333333333" });
     expect(result.content[0].text).toContain("Projects DB에서 찾을 수 없습니다");
     expect(mockClient.dataSources.query).not.toHaveBeenCalled();
   });
@@ -205,7 +218,7 @@ describe("jhw_history", () => {
       ...override,
     });
 
-    const result = await handler({ project_id: "33333333-3333-3333-3333-333333333333" });
+    const result = await idHandler({ project_id: "33333333-3333-3333-3333-333333333333" });
 
     expect(result.content[0].text).toContain("Projects DB에서 찾을 수 없습니다");
     expect(mockClient.dataSources.query).not.toHaveBeenCalled();
@@ -290,17 +303,9 @@ describe("jhw_history", () => {
     expect(mockClient.dataSources.query).toHaveBeenCalledTimes(1);
   });
 
-  it.each([{ project: "Alpha", project_id: "" }, { project: "  ", project_id: "1".repeat(32) }])(
-    "빈 인자라도 두 선택자를 함께 지정하면 거부한다", async (args) => {
-      expect((await handler(args)).content[0].text).toContain("하나만");
-      expect(mockClient.dataSources.query).not.toHaveBeenCalled();
-      expect(mockClient.pages.retrieve).not.toHaveBeenCalled();
-    }
-  );
-
-  it("project와 project_id를 함께 주면 조회를 거부한다", async () => {
-    const result = await handler({ project: "alpha", project_id: "11111111-1111-1111-1111-111111111111" });
-    expect(result.content[0].text).toContain("하나만");
-    expect(mockClient.dataSources.query).not.toHaveBeenCalled();
+  it("유효하지 않은 project_id를 거부한다", async () => {
+    const result = await idHandler({ project_id: "not-a-page-id" });
+    expect(result.content[0].text).toContain("유효한 Notion 페이지 URL 또는 UUID");
+    expect(mockClient.pages.retrieve).not.toHaveBeenCalled();
   });
 });
