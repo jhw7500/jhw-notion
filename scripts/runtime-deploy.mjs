@@ -1223,6 +1223,7 @@ async function reinstallCurrentWiring({repositoryRoot, home, environment, origin
   state.status = 'complete';
   state.phase = 'complete';
   checkpoint(directory, state);
+  return {unprotected: state.variables.INSTALL_UNPROTECTED === '1'};
 }
 
 export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,stopped=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,planTimeoutMs=45000,managedScope=null}) {
@@ -1260,6 +1261,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
         const wiringFile = path.join(runtime, 'wiring.json');
         const reinstall = Boolean(interrupted) || (exists(wiringFile) && privateRead(wiringFile).installed === false);
         let quietAfter = quietBefore;
+        let wiringResult;
         if (reinstall) {
           const validateUnlocked = async validate => {
             admission.close();
@@ -1272,10 +1274,10 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
               admission = next;
             }
           };
-          await reinstallCurrentWiring({repositoryRoot, home, environment, origin, phaseRunner, phaseTimeoutMs,
+          wiringResult = await reinstallCurrentWiring({repositoryRoot, home, environment, origin, phaseRunner, phaseTimeoutMs,
             planTimeoutMs, deployLease:writer, getAdmission:() => admission, validateUnlocked, interrupted});
         }
-        return {code:'DEPLOY_ACTIVATED',releaseId,previousReleaseId:recovery?.previousReleaseId??origin.releaseId,unchanged:!reinstall,
+        return {code:'DEPLOY_ACTIVATED',releaseId,previousReleaseId:recovery?.previousReleaseId??origin.releaseId,unchanged:!reinstall,...wiringResult,
           predecessorAvailable:origin.predecessorActivationId!==null,inventory:{before:quietBefore,after:quietAfter},recovery};
       }
     }
