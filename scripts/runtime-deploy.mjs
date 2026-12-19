@@ -437,6 +437,7 @@ save_phase_state() {
 trap save_phase_state EXIT
 case "$3" in
   verify) verify_wiring ;;
+  verify-host-transition) require_control_host; verify_wiring ;;
   wire) if [[ "$guard_action" = begin ]]; then begin_guard_observe_transition absent; else install_wiring; fi ;;
   validate) require_control_host; run_guard_preflight ;;
   finalize) finalize_wiring ;;
@@ -487,7 +488,8 @@ export async function wiringPhase({repositoryRoot,home,environment,phase,managed
  const selected=candidateReleaseId?{releaseId:candidateReleaseId}:managed?readActivation({repositoryRoot}):null;
  const scripts=selected?path.join(repositoryRoot,'.jhw-runtime/releases',selected.releaseId,'scripts'):path.join(repositoryRoot,'scripts');
  const library=path.join(scripts,'install-wiring.sh');const editor=path.join(scripts,'install-config.mjs');trustedFile(library);trustedFile(editor);
- const log=path.join(directory,`${phase}.${randomBytes(8).toString('hex')}.log`);
+ const logPhase=phase==='verify-host-transition'?'verify':phase;
+ const log=path.join(directory,`${logPhase}.${randomBytes(8).toString('hex')}.log`);
  const logDirectory=pinnedDirectory(directory);
  const logFd=fs.openSync(logDirectory.at(path.basename(log)),fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);fs.fchmodSync(logFd,0o600);
  let total=0;let output=Buffer.alloc(0);let policyOutput=Buffer.alloc(0);let overflow=false;let logging=true;let phaseTimer;
@@ -591,8 +593,22 @@ function verifyStoppedCandidate({repositoryRoot,home,origin,releaseId}) {
     'scripts/install-wiring.sh','scripts/install-config.mjs','scripts/jhw-control-hook']);
   const contracts=id=>privateRead(path.join(repositoryRoot,'.jhw-runtime/releases',id,'manifest.json'),
     {limit:32*1024*1024}).entries.filter(entry=>fixedPaths.has(entry.path));
-  if(!sameJson(contracts(origin.releaseId),contracts(releaseId)))
+  const previous=contracts(origin.releaseId), next=contracts(releaseId);
+  if(sameJson(previous,next))return false;
+  // These exact libraries differ only in the host contract accepted by the installer.
+  const wiring='scripts/install-wiring.sh';
+  const oldWire=previous.find(entry=>entry.path===wiring);
+  const newWire=next.find(entry=>entry.path===wiring);
+  if(oldWire?.sha256!=='2f85c7bf02a4b47da6c37e24941a4452dd6816173c1e8d02f0b021b1d3b3f97d' ||
+     newWire?.sha256!=='21ec9e0dcdaaf22ae3eca51c9620620c6c8763ec0ee0a64ad2a2414aa5bacf03' ||
+     oldWire.type!=='file' || newWire.type!=='file' || oldWire.mode!==newWire.mode ||
+     previous.length!==fixedPaths.size || next.length!==fixedPaths.size ||
+     !sameJson(previous.filter(entry=>entry.path!==wiring),next.filter(entry=>entry.path!==wiring)))
     fail('DEPLOY_COMPATIBILITY_MISMATCH','stopped_migration_required');
+  const wiringFile=path.join(repositoryRoot,'.jhw-runtime/wiring.json');
+  if(!exists(wiringFile)||privateRead(wiringFile).installed!==true)
+    fail('DEPLOY_WIRING_FAILED','host_transition_wiring_unverified');
+  return true;
 }
 // Validate the typed Tool surface without importing mutable SDK files at runtime.
 function validMcpTool(tool) {
@@ -657,7 +673,7 @@ function rejectMcpContractChange(comparison) {
   throw error;
 }
 
-async function verifyCandidateMcpContract({repositoryRoot,home,environment,origin,releaseId}) {
+async function verifyCandidateMcpContract({repositoryRoot,home,environment,origin,releaseId,hostTransition,phaseTimeoutMs}) {
   let writer;let directory;let logFd;
   try {
     writer=acquireLease(path.join(repositoryRoot,'.jhw-runtime/deploy.lock'));
@@ -666,6 +682,8 @@ async function verifyCandidateMcpContract({repositoryRoot,home,environment,origi
     validateRelease({repositoryRoot,releaseId:lockedOrigin.releaseId});
     validateRelease({repositoryRoot,releaseId});
     directory=createPairValidationDirectory(repositoryRoot);
+    if(hostTransition)await wiringPhase({repositoryRoot,home,environment,phase:'verify-host-transition',
+      managed:true,deployLease:writer,directory,state:{variables:{}},phaseTimeoutMs,candidateReleaseId:releaseId});
     const logName=`verify.${randomBytes(8).toString('hex')}.log`;
     const logDirectory=pinnedDirectory(directory);
     try {
@@ -1254,9 +1272,10 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const origin=readActivation({repositoryRoot});
     if(origin?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
     if (interrupted && !sameJson(interrupted.state.previous, origin)) fail('DEPLOY_RECOVERY_REQUIRED','reinstall_wiring_unverified');
+    let hostTransition=false;
     if(stopped){
       validateRelease({repositoryRoot,releaseId});
-      verifyStoppedCandidate({repositoryRoot,home,origin,releaseId});
+      hostTransition=verifyStoppedCandidate({repositoryRoot,home,origin,releaseId});
       if(origin.releaseId===releaseId){
         const wiringFile = path.join(runtime, 'wiring.json');
         const reinstall = Boolean(interrupted) || (exists(wiringFile) && privateRead(wiringFile).installed === false);
@@ -1303,7 +1322,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
       candidate,destination:null,witness:null,outcome:null};
     journalCandidate=createPairJournalCandidate(repositoryRoot,state);directory=journalCandidate.staging;
     validationDirectory=createPairValidationDirectory(repositoryRoot);const phaseState={variables:{}};
-    try{await phaseRunner({repositoryRoot,home,environment,phase:'verify',managed:true,deployLease:writer,directory:validationDirectory,state:phaseState,phaseTimeoutMs,
+    try{await phaseRunner({repositoryRoot,home,environment,phase:hostTransition?'verify-host-transition':'verify',managed:true,deployLease:writer,directory:validationDirectory,state:phaseState,phaseTimeoutMs,
       candidateReleaseId:candidate.releaseId});}
     catch(error){if(phaseState.workerDetached){state.phase='blocked';checkpoint(directory,state);directory=publishPairJournal(journalCandidate);validationDirectory=undefined;fail('DEPLOY_RECOVERY_REQUIRED','pair_validation_worker_detached');}throw error;}
     removePairValidationDirectory(validationDirectory);validationDirectory=undefined;directory=journalCandidate.staging;
@@ -1981,9 +2000,10 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
    if(managedScope!==null||hasManagedInvocationStore(repositoryRoot))fail('DEPLOY_MANAGED_MODE_REQUIRED');
    if(current?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
    const digest=releaseCompatibility({repositoryRoot,releaseId:command.releaseId});
-   verifyStoppedCandidate({repositoryRoot,home,origin:current,releaseId:command.releaseId});
-   await verifyCandidateMcpContract({repositoryRoot,home,environment,origin:current,releaseId:command.releaseId});
-   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped',mcpContractVerified:true};
+   const hostTransition=verifyStoppedCandidate({repositoryRoot,home,origin:current,releaseId:command.releaseId});
+   await verifyCandidateMcpContract({repositoryRoot,home,environment,origin:current,releaseId:command.releaseId,hostTransition,phaseTimeoutMs});
+   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped',mcpContractVerified:true,
+     ...(hostTransition?{hostWiringTransition:true}:{})};
   }
   return {code:'DEPLOY_STATUS',advisory:true,...(candidate?{candidate}:{}),releaseId:current?.releaseId??null,predecessorAvailable:current?.predecessorActivationId!==null&&current!==null,recoveryPending:pending(runtime).length+pendingPairJournalCount(repositoryRoot),inventory};
  }

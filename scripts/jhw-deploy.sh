@@ -487,9 +487,44 @@ if (status.get("code") != "DEPLOY_STATUS" or status.get("releaseId") != sys.argv
     sys.exit("후보·현재 release·복구 상태를 확인할 수 없습니다.")
 if candidate.get("mcpContractVerified") is not True:
     sys.exit("설치기가 기존 MCP 도구 계약 검증을 확인하지 않았습니다. 설치기 버전을 확인하세요.")
-print(mode)
+print("host-wiring" if mode == "stopped" and candidate.get("hostWiringTransition") is True else mode)
 PYMODE
 ) || { VERDICT="=== 상태 확인 필요: 후보 조회 결과를 다시 확인하세요."; exit 4; }
+# This transition publishes a release pointer only. Keep private comparison
+# evidence so both success and refusal can check the original HOME configuration.
+host_wiring_evidence() {
+  python3 - "$HOME" <<'PYWIRING'
+import hashlib, json, os, stat, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+evidence = {}
+for name in (".claude.json", ".claude/settings.json", ".codex/config.toml",
+             ".codex/hooks.json", ".gemini/settings.json", ".config/opencode/opencode.json"):
+    path = home / name
+    try:
+        fd = os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        evidence[name] = None
+        continue
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+            sys.exit(1)
+        evidence[name] = [info.st_mode, hashlib.sha256(stream.read(4 * 1024 * 1024 + 1)).hexdigest()]
+hook = home / ".local/bin/jhw-control-hook"
+if not hook.is_symlink() or not os.access(hook, os.X_OK):
+    sys.exit(1)
+evidence["hook"] = os.readlink(hook)
+print(json.dumps(evidence, sort_keys=True))
+PYWIRING
+}
+HOST_TRANSITION=0
+if [ "$detected" = host-wiring ]; then
+  HOST_TRANSITION=1
+  detected=stopped
+  host_wiring_evidence >"$TMP/wiring.before" || stop "기존 설정 보존을 확인할 수 없습니다." 4
+  echo "  host wiring 전환: 기존 연결과 설정을 유지합니다."
+fi
 [ "$MODE" != auto ] || MODE=$detected
 echo "  live release:   $LIVE"
 echo "  배포할 release: ${REL:-(없음)}"
@@ -724,6 +759,12 @@ after=$(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d
 cur=${after% *}; pend=${after#* }
 echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"
 links_ok=1
+if (( HOST_TRANSITION )); then
+  if ! host_wiring_evidence >"$TMP/wiring.after" || ! cmp -s "$TMP/wiring.before" "$TMP/wiring.after"; then
+    echo "  기존 설정 또는 제어 훅 보존을 확인할 수 없습니다."
+    links_ok=0
+  fi
+fi
 expected_link_release=$REL
 if [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ]; then
   expected_link_release=$LIVE

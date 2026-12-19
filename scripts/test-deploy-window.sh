@@ -84,7 +84,7 @@ check_link_verdict() {
     status_json() { printf '{"releaseId":"%s","recoveryPending":0}\n' "$current"; }
     A=$PWD REL=$rel LIVE=$old_rel rc=$activate_rc rc2=0 SKIP_ACTIVATE=0 NOTE="" MODE=stopped
     CLAUDE_LINK="$HOME/.claude/commands/jhw" CODEX_LINK="$HOME/.codex/skills/jhw-task"
-    CODEX_LINK_WAS_PRESENT=$codex_was_present
+    HOST_TRANSITION=0 CODEX_LINK_WAS_PRESENT=$codex_was_present
     short() { local release=${1#r-}; printf '%s' "${release:0:7}"; }
     trap 'printf "%s\n" "$VERDICT"' EXIT
     source "$fixture/link-verdict.sh"
