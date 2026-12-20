@@ -212,11 +212,11 @@ function temporaryCommand(command) {
     "SCOPE", scopeValues.length, "--scope ");
 }
 
-function expectedStartArgs(route, checkoutRoot) {
+function expectedStartArgs(route, checkoutRoot, adapter = originAdapter) {
   if (route === "formal") {
     return [
       "task", "start", "--resolve-from-checkout", "true", "--repo-path", checkoutRoot,
-      "--issue-url", issueUrl, "--origin-adapter", originAdapter, "--session", sessionValue,
+      "--issue-url", issueUrl, "--origin-adapter", adapter, "--session", sessionValue,
     ];
   }
   if (route === "temporary") {
@@ -226,12 +226,12 @@ function expectedStartArgs(route, checkoutRoot) {
     ];
     for (const done of doneValues) args.push("--done", done);
     for (const scope of scopeValues) args.push("--scope", scope);
-    args.push("--origin-adapter", originAdapter, "--session", sessionValue);
+    args.push("--origin-adapter", adapter, "--session", sessionValue);
     return args;
   }
   return [
     "task", "start", "--task", targetTaskId, "--repo-path", checkoutRoot,
-    "--origin-adapter", originAdapter, "--session", sessionValue,
+    "--origin-adapter", adapter, "--session", sessionValue,
   ];
 }
 
@@ -376,6 +376,7 @@ async function installFakeRawControl(root) {
 
 function launcherEnv({
   home,
+  adapter = originAdapter,
   log,
   rawLog,
   bashEnv,
@@ -399,7 +400,7 @@ function launcherEnv({
     JHW_TASK_CONTRACT_TASK_START_EXIT: String(taskStartExit),
     JHW_TASK_CONTRACT_TASK_START_ERROR: taskStartError,
     JHW_TASK_CONTRACT_TASK_START_PAYLOAD: JSON.stringify(startedTaskEnvelope),
-    JHW_TASK_CONTRACT_VALID_STARTS: JSON.stringify(routes.map(({ name }) => expectedStartArgs(name, checkoutRoot))),
+    JHW_TASK_CONTRACT_VALID_STARTS: JSON.stringify(routes.map(({ name }) => expectedStartArgs(name, checkoutRoot, adapter))),
     JHW_TASK_CONTRACT_FINISH_EXIT: String(finishExit),
     JHW_TASK_CONTRACT_FINISH_PAYLOAD: JSON.stringify(finishedTaskEnvelope),
     JHW_TASK_CONTRACT_VALID_FINISHES: JSON.stringify([expectedFinishArgs(finishInput)]),
@@ -421,7 +422,7 @@ function launcherEnv({
     JHW_TARGET_CHECKOUT: targetCheckout,
     JHW_TARGET_TASK_ID: targetTaskId,
     JHW_TARGET_ISSUE_URL: issueUrl,
-    JHW_ORIGIN_ADAPTER: originAdapter,
+    JHW_ORIGIN_ADAPTER: adapter,
     JHW_SESSION_VALUE: sessionValue,
     JHW_TEMP_ALIAS: tempAlias,
     JHW_TEMP_GOAL: tempGoal,
@@ -471,8 +472,8 @@ function finishContractBlock(markdown, adapter, validationCount) {
   return repeatField(lifecycleContractBlock(markdown, marker), "VALIDATION", validationCount);
 }
 
-function composedSwitchCommand(markdown, target, validationCount) {
-  const finish = finishContractBlock(markdown, originAdapter, validationCount);
+function composedSwitchCommand(markdown, target, adapter, validationCount) {
+  const finish = finishContractBlock(markdown, adapter, validationCount);
   const targetRoot = lifecycleContractBlock(markdown, "switch-target-root");
   const start = lifecycleContractBlock(markdown, `switch-${target}-start`);
   return [targetRoot, finish, target === "temporary" ? temporaryCommand(start) : start].join("\n");
@@ -553,7 +554,7 @@ async function runFinishWorkflow(markdown, { finishInput, finishExit = 0, adapte
     const bashEnv = await installFakeRawControl(root);
     const result = await execFileAsync("bash", ["-c", finishContractBlock(markdown, adapter, finishInput.validations.length)], {
       cwd: checkoutRoot,
-      env: { ...launcherEnv({ home, log, rawLog, bashEnv, checkoutRoot, finishExit, finishInput }), JHW_ORIGIN_ADAPTER: adapter },
+      env: launcherEnv({ home, log, rawLog, bashEnv, checkoutRoot, finishExit, finishInput, adapter }),
     }).then(
       ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
       (error) => ({ exitCode: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
@@ -571,6 +572,7 @@ async function runFinishWorkflow(markdown, { finishInput, finishExit = 0, adapte
 async function runSwitchWorkflow(markdown, {
   status,
   target,
+  adapter = originAdapter,
   finishExit = 0,
   taskStartExit = 0,
   taskStartError = "",
@@ -588,10 +590,10 @@ async function runSwitchWorkflow(markdown, {
       adversarialTargetRoot ? adversarialCheckoutName : "checkout",
     );
     const { home } = await installFakeLauncher(root);
-    if (!missingFinishRunner) await installFinishRunner(home);
+    if (!missingFinishRunner) await installFinishRunner(home, adapter);
     const bashEnv = await installFakeRawControl(root);
     const targetValue = invalidTargetRoot ? "relative-target" : checkoutRoot;
-    const command = composedSwitchCommand(markdown, target, finishInput.validations.length);
+    const command = composedSwitchCommand(markdown, target, adapter, finishInput.validations.length);
     const result = await execFileAsync(
       "bash",
       ["-c", command, "task-switch-contract"],
@@ -599,6 +601,7 @@ async function runSwitchWorkflow(markdown, {
         cwd: root,
         env: launcherEnv({
           home,
+          adapter,
           log,
           rawLog,
           bashEnv,
@@ -1343,6 +1346,16 @@ async function main() {
     assert.equal(finished.exitCode, 0, `${adapter}: documented finish command must forward both validations`);
     assert.deepEqual(finished.calls, [expectedFinishArgs(finishInput)], `${adapter}: installed runner must preserve exact argv and call once`);
     assert.deepEqual(finished.rawCalls, []);
+    for (const { name: target } of routes) {
+      const switched = await runSwitchWorkflow(task, { status: "handoff", target, adapter, finishInput });
+      const label = `${adapter} switch to ${target}`;
+      assert.equal(switched.exitCode, 0, label);
+      assert.deepEqual(switched.calls, [
+        expectedFinishArgs(finishInput),
+        expectedStartArgs(target, switched.checkoutRoot, adapter),
+      ], label);
+      assert.deepEqual(switched.rawCalls, [], label);
+    }
   }
   assertLauncherV3Fixtures();
   await assertStrictLauncherOracle();
