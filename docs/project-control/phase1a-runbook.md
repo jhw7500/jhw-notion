@@ -19,7 +19,7 @@ node --version
 jhw-control --help
 ```
 
-build server에서 manual/on-demand로만 실행한다. Actions workflow, schedule, heartbeat, cross-host retry를 만들지 않는다. 설치기는 `secure-store-only` host contract exact v5 또는 v6를 요구한다. v5는 `unlock`, `preflight`, `portfolio status`, 10개 `task` command, `board status`·`board acquire`·`board with`의 closed command 집합이다. v6는 같은 집합에 `repository register`만 추가한다. 구 v4나 각 버전의 command가 하나라도 빠지거나 추가된 계약은 거부한다.
+build server에서 manual/on-demand로만 실행한다. Actions workflow, schedule, heartbeat, cross-host retry를 만들지 않는다. 설치기는 `jhw-control-host`의 `secure-store-only` 계약 v5·v6·v7을 지원한다. v5의 명령 배열은 `unlock`, `preflight`, `portfolio status`, 10개 `task` 명령, `board status`·`board acquire`·`board with` 순이다. v6는 이 배열 끝에 `repository register`를, v7은 v6 배열 끝에 `project register`를 추가한다. 지원하지 않는 버전이나 해당 버전의 명령 배열과 내용·순서가 다른 계약은 거부한다.
 
 ## 2. 하나의 host identity와 credential 계약
 

@@ -13,13 +13,14 @@ Notion AI Workspace를 여러 AI TUI에서 사용할 수 있는 MCP 서버.
 
 `/jhw:task`가 사용하는 secure launcher는 `claude-config`가 소유한다. 먼저 해당 저장소의
 `install.sh`를 실행해 `$HOME/.local/bin/jhw-control-host`를 설치해야 한다. 이 저장소의
-설치기는 launcher의 공개 host contract가 지원되는 exact v5 또는 v6이고
+설치기는 launcher의 공개 host contract가 지원되는 v5, v6 또는 v7이고
 `secure-store-only`인지 확인한다. v5는 `unlock`,
 `preflight`, `portfolio status`, `task start`, `task child-start`, `task contract`,
 `task completion-ready`, `task promote`, `task status`, `task handoff`, `task finish`,
 `task recover`, `task assert-owner`, `board status`, `board acquire`, `board with`를 정확히
-포함한다. v6는 같은 명령에 `repository register`만 추가한다. 그 밖의 명령이 있거나
-각 버전의 명령이 누락되면 global wiring을 활성화하기 전에 중단한다. 공개 deployment CLI는
+포함한다. v6는 v5 배열 끝에 `repository register`를, v7은 v6 배열 끝에
+`project register`를 추가한다. 명령이나 순서가 해당 버전과 다르면 global wiring을
+활성화하기 전에 중단한다. 공개 deployment CLI는
 Linux `/proc`, Bash, 실행 가능한 `/usr/bin/flock`,
 Node.js 22 이상이 필요하다. Node가 없거나 22보다 오래되면 다른 module을 읽기 전에
 `DEPLOY_NODE_UNSUPPORTED`로 끝난다.

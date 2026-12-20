@@ -12,7 +12,7 @@ mkdir -p "$REPO_ROOT/mcp-server"
 cp -a "$SOURCE_REPO_ROOT/scripts" "$SOURCE_REPO_ROOT/skills" "$REPO_ROOT/"
 cp "$SOURCE_REPO_ROOT/mcp-server/package.json" "$REPO_ROOT/mcp-server/package.json"
 case "${JHW_INSTALL_TEST_ONLY:-all}" in
-  host-v5-offline|host-v6-offline|host-invalid-offline)
+  host-v5-offline|host-v6-offline|host-v7-offline|host-invalid-offline)
     mkdir -p "$REPO_ROOT/mcp-server/dist/control"
     : >"$REPO_ROOT/mcp-server/dist/index.js"
     cat >"$REPO_ROOT/mcp-server/dist/control/cli.js" <<'EOF'
@@ -31,7 +31,7 @@ EOF
 esac
 chmod -R go-w "$REPO_ROOT"
 case "${JHW_INSTALL_TEST_ONLY:-all}" in
-  host-v5-offline|host-v6-offline|host-invalid-offline) ;;
+  host-v5-offline|host-v6-offline|host-v7-offline|host-invalid-offline) ;;
   *)
     if [ ! -d "$SOURCE_REPO_ROOT/mcp-server/node_modules" ]; then
       echo "mcp-server/node_modules is required" >&2
@@ -565,6 +565,12 @@ provision_valid_v6_control_host() {
   local home="$1"
   provision_control_host_contract "$home" \
     '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}'
+}
+
+provision_valid_v7_control_host() {
+  local home="$1"
+  provision_control_host_contract "$home" \
+    '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","project register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":7}'
 }
 
 provision_control_host_contract() {
@@ -2755,6 +2761,22 @@ test_current_v6_control_host_contract_allows_activation() {
   [ -L "$home/.codex/skills/jhw-task" ] || return 1
 }
 
+test_current_v7_control_host_contract_allows_activation() {
+  local home="$ROOT/current-v7-control-host-home"
+  make_tui_roots "$home"
+  provision_valid_v7_control_host "$home"
+
+  if ! run_install "$home"; then
+    echo "current jhw-control-host v7 contract was rejected" >&2
+    cat "$home/install.log" >&2
+    return 1
+  fi
+
+  [ -L "$home/.local/bin/jhw-control" ] || return 1
+  [ -L "$home/.claude/commands/jhw" ] || return 1
+  [ -L "$home/.codex/skills/jhw-task" ] || return 1
+}
+
 test_missing_control_host_fails_before_activation() {
   local home="$ROOT/missing-control-host-home"
   make_tui_roots "$home"
@@ -2795,6 +2817,11 @@ missing-command|{"commands":["unlock","preflight","portfolio status","task start
 extra-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","task unexpected"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":5}
 v6-missing-register|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
 v6-extra-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","task unexpected"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
+v6-project-register|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","project register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}
+v7-missing-project-register|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":7}
+v7-missing-repository-register|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","project register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":7}
+v7-extra-command|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","project register","task unexpected"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":7}
+v7-swapped-register-order|{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","project register","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":7}
 malformed|not-json
 EOF
 }
@@ -3798,9 +3825,11 @@ case "${JHW_INSTALL_TEST_ONLY:-all}" in
   all) ;;
   host-v5) test_current_v5_control_host_contract_allows_activation; exit ;;
   host-v6) test_current_v6_control_host_contract_allows_activation; exit ;;
+  host-v7) test_current_v7_control_host_contract_allows_activation; exit ;;
   host-invalid) test_unsupported_control_host_contract_fails_before_activation; exit ;;
   host-v5-offline) test_current_v5_control_host_contract_allows_activation; exit ;;
   host-v6-offline) test_current_v6_control_host_contract_allows_activation; exit ;;
+  host-v7-offline) test_current_v7_control_host_contract_allows_activation; exit ;;
   host-invalid-offline) test_unsupported_control_host_contract_fails_before_activation; exit ;;
   npm-ci) test_installer_uses_lockfile_exact_npm_ci; exit ;;
   owned-round-trip) test_owned_round_trip; exit ;;
@@ -3891,6 +3920,7 @@ test_atomic_config_syncs_mode_before_content
 test_npm_pipeline_failure_stops_install
 test_current_v5_control_host_contract_allows_activation
 test_current_v6_control_host_contract_allows_activation
+test_current_v7_control_host_contract_allows_activation
 test_missing_control_host_fails_before_activation
 test_unsupported_control_host_contract_fails_before_activation
 test_installer_uses_lockfile_exact_npm_ci
