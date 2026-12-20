@@ -1345,6 +1345,11 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     directory=publishPairJournal(journalCandidate);
     const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,managedScope});
     publicationEvidence=before.prepared;
+    // Stopped writers hold admission.lock exclusively across this validated
+    // inventory and the pointer update. bindEntryPair requires shared admission
+    // and a generation lease, so a new binding cannot enter between the checks.
+    if((stopped||stoppedRollback)&&before.rows.some(row=>row.live))
+      fail('DEPLOY_CONSUMERS_ACTIVE','stopped_transition_required');
     if(managedScope===null&&rollback&&!stoppedRollback&&!active){
       admission=acquireLease(path.join(runtime,'admission.lock'),{create:true});
       const quiet=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
@@ -1360,7 +1365,10 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
       processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope});
       try{roots=requirePreparedRootMembership(before.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared:publicationEvidence,observer:phaseRunner.observe}));}
       catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
-      if(stopped||stoppedRollback)quietAtPublication=requireStoppedTransition(repositoryRoot,procRoot);
+      if(stopped||stoppedRollback){
+        quietAtPublication=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
+        requireIdleGenerations(repositoryRoot);
+      }
       current=publishPreparedActivation({repositoryRoot,destination:prepared,expectedCurrent:origin,evidence,publicationLease:publication,journalDirectory:directory,publicationStartedNs:started,
         onPointerIntent:(destination,intent)=>{
           if(!intent?.witness)fail('DEPLOY_RECOVERY_REQUIRED','pointer_identity_unavailable');
@@ -1603,6 +1611,10 @@ function requireStoppedTransition(repositoryRoot,procRoot) {
  const inventory=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
  if(inspectSessionBindings({repositoryRoot}).some(row=>row.live)||inspectSessionBindingsV2({repositoryRoot}).some(row=>row.live))
   fail('DEPLOY_CONSUMERS_ACTIVE','stopped_transition_required');
+ requireIdleGenerations(repositoryRoot);
+ return inventory;
+}
+function requireIdleGenerations(repositoryRoot) {
  const generations=path.join(repositoryRoot,'.jhw-runtime/v2/bootstraps');
  if(exists(generations)){
   const parent=pinnedDirectory(generations);
@@ -1614,7 +1626,6 @@ function requireStoppedTransition(repositoryRoot,procRoot) {
    }parent.verify();
   }finally{parent.close();}
  }
- return inventory;
 }
 function transitionObserver(phaseRunner,phase) {
  const result=phaseRunner.observe?.({phase,exclusive:true});if(result?.then)fail('DEPLOY_ARGUMENTS_INVALID');
