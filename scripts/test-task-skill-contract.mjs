@@ -160,15 +160,6 @@ function lifecycleContractBlock(markdown, name) {
   return match[1];
 }
 
-function optionalLifecycleContractBlock(markdown, name) {
-  const match = markdown.match(
-    new RegExp(`<!-- task-lifecycle-contract: ${name}:begin -->\\n` +
-      "```bash\\n([\\s\\S]*?)```\\n" +
-      `<!-- task-lifecycle-contract: ${name}:end -->`),
-  );
-  return match?.[1];
-}
-
 function reportContractBlock(markdown) {
   const match = markdown.match(
     /<!-- task-report-contract: start-success:begin -->\n```javascript\n([\s\S]*?)```\n<!-- task-report-contract: start-success:end -->/,
@@ -201,28 +192,24 @@ function materialize(command) {
     .replaceAll("<session-id>", sessionValue);
 }
 
-function materializeLegacyLifecycle(command, { status, checkoutRoot = "", finishInput }) {
+// Apply the documented count-based template to variable names only. Values
+// stay in the child environment, including whitespace and shell metacharacters.
+function repeatField(command, field, count, flag = "") {
+  if (count === 1) return command;
+  const prefix = "JHW_" + field;
+  const check = 'test -n "${' + prefix + '_1-}" || exit 1';
+  const operand = flag + '"$' + prefix + '_1"';
+  const copies = (example, separator) => Array.from({ length: count }, (_, i) =>
+    example.replace(prefix + "_1", prefix + "_" + (i + 1))).join(separator);
   return command
-    .replaceAll("<owner>", "example")
-    .replaceAll("<repo>", "consumer")
-    .replaceAll("<number>", "74")
-    .replaceAll("<temp-alias>", tempAlias)
-    .replaceAll("<goal>", tempGoal)
-    .replaceAll("<condition-1>", doneValues[0])
-    .replaceAll("<condition-2>", doneValues[1])
-    .replaceAll("<scope-1>", scopeValues[0])
-    .replaceAll("<scope-2>", scopeValues[1])
-    .replaceAll("<tsk-id>", currentTaskId)
-    .replaceAll("<claim-id>", currentClaimId)
-    .replaceAll("<validation>", finishInput.validations[0] ?? "")
-    .replaceAll("<result>", finishInput.outcome)
-    .replaceAll("<progress>", finishInput.progress)
-    .replaceAll("<failures>", finishInput.failures)
-    .replaceAll("<next-step>", finishInput.nextStep)
-    .replaceAll("<related-adr-and-evidence>", finishInput.relatedEvidence)
-    .replaceAll("<session-id>", sessionValue)
-    .replaceAll("<finish-status>", status)
-    .replaceAll("<absolute-target-checkout-root>", checkoutRoot);
+    .replace('"${' + prefix + '_COUNT-}" = 1', '"${' + prefix + '_COUNT-}" = ' + count)
+    .replace(check, copies(check, "\n"))
+    .replace(operand, copies(operand, " "));
+}
+
+function temporaryCommand(command) {
+  return repeatField(repeatField(command, "DONE", doneValues.length, "--done "),
+    "SCOPE", scopeValues.length, "--scope ");
 }
 
 function expectedStartArgs(route, checkoutRoot) {
@@ -428,6 +415,9 @@ function launcherEnv({
     JHW_HANDOFF_FAILURES: finishInput.failures,
     JHW_HANDOFF_NEXT_STEP: finishInput.nextStep,
     JHW_HANDOFF_RELATED_EVIDENCE: finishInput.relatedEvidence,
+    JHW_VALIDATION_COUNT: String(finishInput.validations.length),
+    ...Object.fromEntries(finishInput.validations.map((value, index) =>
+      [`JHW_VALIDATION_${index + 1}`, value])),
     JHW_TARGET_CHECKOUT: targetCheckout,
     JHW_TARGET_TASK_ID: targetTaskId,
     JHW_TARGET_ISSUE_URL: issueUrl,
@@ -476,20 +466,16 @@ async function pathExists(path) {
   });
 }
 
-function composedFinishCommand(markdown) {
-  return optionalLifecycleContractBlock(markdown, "finish") ??
-    lifecycleContractBlock(markdown, "finish-standalone");
+function finishContractBlock(markdown, adapter, validationCount) {
+  const marker = adapter === "codex" ? "finish" : `finish-${adapter}`;
+  return repeatField(lifecycleContractBlock(markdown, marker), "VALIDATION", validationCount);
 }
 
-function composedSwitchCommand(markdown, target, legacyValues) {
-  const finish = optionalLifecycleContractBlock(markdown, "finish");
-  const targetRoot = optionalLifecycleContractBlock(markdown, "switch-target-root");
-  const start = optionalLifecycleContractBlock(markdown, `switch-${target}-start`);
-  if (finish && targetRoot && start) return `${targetRoot}\n${finish}\n${start}`;
-  return materializeLegacyLifecycle(
-    lifecycleContractBlock(markdown, `switch-${target}`),
-    legacyValues,
-  );
+function composedSwitchCommand(markdown, target, validationCount) {
+  const finish = finishContractBlock(markdown, originAdapter, validationCount);
+  const targetRoot = lifecycleContractBlock(markdown, "switch-target-root");
+  const start = lifecycleContractBlock(markdown, `switch-${target}-start`);
+  return [targetRoot, finish, target === "temporary" ? temporaryCommand(start) : start].join("\n");
 }
 
 async function readCalls(path) {
@@ -522,7 +508,8 @@ async function runWorkflow(markdown, route, {
     const checkoutRoot = await createCheckout(root);
     const { home } = await installFakeLauncher(root);
     const bashEnv = await installFakeRawControl(root);
-    const command = `${contractBlock(markdown, "gate")}\n${contractBlock(markdown, route.name)}`;
+    const start = contractBlock(markdown, route.name);
+    const command = [contractBlock(markdown, "gate"), route.name === "temporary" ? temporaryCommand(start) : start].join("\n");
     const env = {
       ...launcherEnv({
         home, log, rawLog, bashEnv, checkoutRoot, preflightExit, taskStartExit, taskStartError,
@@ -562,9 +549,9 @@ async function runFinishWorkflow(markdown, { finishInput, finishExit = 0, adapte
     const rawLog = join(root, "raw-control.log");
     const checkoutRoot = await createCheckout(root);
     const { home } = await installFakeLauncher(root);
-    const installed = await installFinishRunner(home, adapter);
+    await installFinishRunner(home, adapter);
     const bashEnv = await installFakeRawControl(root);
-    const result = await execFileAsync("bash", [installed, ...finishInput.validations], {
+    const result = await execFileAsync("bash", ["-c", finishContractBlock(markdown, adapter, finishInput.validations.length)], {
       cwd: checkoutRoot,
       env: { ...launcherEnv({ home, log, rawLog, bashEnv, checkoutRoot, finishExit, finishInput }), JHW_ORIGIN_ADAPTER: adapter },
     }).then(
@@ -604,28 +591,24 @@ async function runSwitchWorkflow(markdown, {
     if (!missingFinishRunner) await installFinishRunner(home);
     const bashEnv = await installFakeRawControl(root);
     const targetValue = invalidTargetRoot ? "relative-target" : checkoutRoot;
-    const command = composedSwitchCommand(markdown, target, {
-      status,
-      checkoutRoot: targetValue,
-      finishInput,
-    });
+    const command = composedSwitchCommand(markdown, target, finishInput.validations.length);
     const result = await execFileAsync(
       "bash",
-      ["-c", command, "task-switch-contract", ...finishInput.validations],
+      ["-c", command, "task-switch-contract"],
       {
-      cwd: root,
-      env: launcherEnv({
-        home,
-        log,
-        rawLog,
-        bashEnv,
-        checkoutRoot,
-        finishExit,
-        taskStartExit,
-        taskStartError,
-        finishInput,
-        targetCheckout: targetValue,
-      }),
+        cwd: root,
+        env: launcherEnv({
+          home,
+          log,
+          rawLog,
+          bashEnv,
+          checkoutRoot,
+          finishExit,
+          taskStartExit,
+          taskStartError,
+          finishInput,
+          targetCheckout: targetValue,
+        }),
       },
     ).then(
       ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
@@ -1357,7 +1340,7 @@ async function main() {
   for (const adapter of Object.keys(finishRunnerPaths)) {
     const finishInput = makeFinishInput("handoff", { validations: validationValues, nextStep: nextStepValue });
     const finished = await runFinishWorkflow(task, { finishInput, adapter });
-    assert.equal(finished.exitCode, 0, `${adapter}: installed file execution must succeed without bash -c`);
+    assert.equal(finished.exitCode, 0, `${adapter}: documented finish command must forward both validations`);
     assert.deepEqual(finished.calls, [expectedFinishArgs(finishInput)], `${adapter}: installed runner must preserve exact argv and call once`);
     assert.deepEqual(finished.rawCalls, []);
   }

@@ -92,41 +92,23 @@ dependency 형식은 정확히 `blocked_by|observes|integrates:tsk-...`이며 �
 
 `--done`과 `--scope`는 각각 1개 이상이며 반복 가능하다. 모든 flag 값은 `--`로 시작하면 안 된다 — launcher가 option으로 보고 field 이름 없이 `INVALID_CLI_ARGUMENT`로 거부하며 `--done=<값>` 형태도 받지 않는다.
 
-위 authorization gate를 통과한 뒤에만 launcher로 다음 temporary registration fields를 사용한다. Project/Repository association을 caller가 고르거나 명시하지 않는다. scalar는 `JHW_TEMP_ALIAS`, `JHW_TEMP_GOAL`, `JHW_ORIGIN_ADAPTER`, `JHW_SESSION_VALUE`로 전달한다. repeatable 값은 leading-zero 없는 양의 10진수 `JHW_DONE_COUNT`·`JHW_SCOPE_COUNT`와 연속된 `JHW_DONE_1..N`·`JHW_SCOPE_1..N` process environment로 전달한다. 각 값은 비어 있지 않은 정확히 한 argv argument여야 하며 누락·gap·잘못된 count에서는 launcher를 호출하지 않는다. shell source, eval, delimiter join, bracket notation을 사용하지 않는다.
+위 authorization gate를 통과한 뒤에만 launcher로 다음 temporary registration fields를 사용한다. Project/Repository association을 caller가 고르거나 명시하지 않는다. scalar는 `JHW_TEMP_ALIAS`, `JHW_TEMP_GOAL`, `JHW_ORIGIN_ADAPTER`, `JHW_SESSION_VALUE`로 전달한다. repeatable 값은 leading-zero 없는 양의 10진수 `JHW_DONE_COUNT`·`JHW_SCOPE_COUNT`와 연속된 `JHW_DONE_1..N`·`JHW_SCOPE_1..N` process environment로 전달한다. 각 값은 비어 있지 않은 정확히 한 argv argument여야 하며 누락·gap·잘못된 count에서는 launcher를 호출하지 않는다. 아래 block은 done·scope가 각각 1개인 canonical 형식이다. 값이 여러 개면 count의 exact 값까지 정한 뒤 각 numbered variable의 `test -n`과 정규 호출의 `--done "$JHW_DONE_N"`·`--scope "$JHW_SCOPE_N"` pair를 번호순으로 직접 반복한다. count와 직접 적은 pair의 개수는 반드시 같아야 한다. shell source, eval, delimiter join, bracket notation, argv array를 사용하지 않는다.
 
 <!-- task-start-contract: temporary:begin -->
 ```bash
-done_count="${JHW_DONE_COUNT-}"
-scope_count="${JHW_SCOPE_COUNT-}"
-case "$done_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
-case "$scope_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
+test "${JHW_DONE_COUNT-}" = 1 || exit 1
+test "${JHW_SCOPE_COUNT-}" = 1 || exit 1
 test -n "${JHW_TEMP_ALIAS-}" || exit 1
 test -n "${JHW_TEMP_GOAL-}" || exit 1
 test -n "${JHW_ORIGIN_ADAPTER-}" || exit 1
 test -n "${JHW_SESSION_VALUE-}" || exit 1
-
-temporary_start_args=(
-  task start --resolve-from-checkout true --repo-path "$REPOSITORY_PATH"
-  --temp-alias "$JHW_TEMP_ALIAS" --goal "$JHW_TEMP_GOAL"
-)
-for ((index = 1; index <= done_count; index++)); do
-  key="JHW_DONE_$index"
-  declare -p "$key" >/dev/null 2>&1 || exit 1
-  value="${!key}"
-  test -n "$value" || exit 1
-  temporary_start_args+=(--done "$value")
-done
-for ((index = 1; index <= scope_count; index++)); do
-  key="JHW_SCOPE_$index"
-  declare -p "$key" >/dev/null 2>&1 || exit 1
-  value="${!key}"
-  test -n "$value" || exit 1
-  temporary_start_args+=(--scope "$value")
-done
-temporary_start_args+=(
+test -n "${JHW_DONE_1-}" || exit 1
+test -n "${JHW_SCOPE_1-}" || exit 1
+"$HOME/.local/bin/jhw-control-host" task start \
+  --resolve-from-checkout true --repo-path "$REPOSITORY_PATH" \
+  --temp-alias "$JHW_TEMP_ALIAS" --goal "$JHW_TEMP_GOAL" \
+  --done "$JHW_DONE_1" --scope "$JHW_SCOPE_1" \
   --origin-adapter "$JHW_ORIGIN_ADAPTER" --session "$JHW_SESSION_VALUE"
-)
-"$HOME/.local/bin/jhw-control-host" "${temporary_start_args[@]}"
 ```
 <!-- task-start-contract: temporary:end -->
 
@@ -290,7 +272,7 @@ parent의 required child는 `completed|abandoned` terminal이어야 한다. requ
 
 `PARENT_CHILDREN_INCOMPLETE`, `PARENT_DISPOSITION_REQUIRED`, `PARENT_INTEGRATION_VALIDATION_REQUIRED`, `INVALID_PARENT_COMPLETION`이면 증거나 child 상태를 정확히 수정한 뒤 재실행한다. `COMPLETION_EVIDENCE_CONFLICT`는 같은 Claim에 다른 evidence를 덮어쓰려는 시도다. completed formal finish의 `COMPLETION_EVIDENCE_REQUIRED|COMPLETION_EVIDENCE_MISMATCH`는 현재 Claim과 정확히 일치하는 evidence가 없다는 뜻이다. ordinary `task finish`나 다른 subcommand에 completion evidence flag를 붙이면 `INVALID_CLI_ARGUMENT`다.
 
-실제 status-sensitive finish contract의 정본은 `skills/claude/scripts/task-finish.sh`이며 standalone과 switch가 같은 설치 파일을 사용한다. 수집한 scalar는 shell source에 치환하지 않고 process environment의 각 named value로, validation은 `bash <설치된 task-finish.sh> <validation>...`의 positional argv로 전달한다. 긴 계약 본문을 복사하거나 `bash -c`로 실행하지 않는다. 현재 도구의 설치 경로는 다음과 같고 Claude 전용 경로를 다른 도구의 fallback으로 사용하지 않는다.
+실제 status-sensitive finish contract의 정본은 `skills/claude/scripts/task-finish.sh`이며 standalone과 switch가 같은 설치 파일을 사용한다. 수집한 scalar는 shell source에 치환하지 않고 process environment의 각 named value로, validation은 `<설치된 task-finish.sh> <validation>...`의 positional argv로 전달한다. 긴 계약 본문을 복사하거나 `bash -c`로 실행하지 않는다. 현재 도구의 설치 경로는 다음과 같고 Claude 전용 경로를 다른 도구의 fallback으로 사용하지 않는다.
 
 | 도구 | 설치된 실행 파일 |
 |---|---|
@@ -299,22 +281,51 @@ parent의 required child는 `completed|abandoned` terminal이어야 한다. requ
 | Gemini | `$HOME/.gemini/commands/jhw/scripts/task-finish.sh` |
 | OpenCode | `$HOME/.config/opencode/skills/jhw/scripts/task-finish.sh` |
 
-standalone은 현재 도구의 파일 경로를 확정해 직접 실행한다. 아래 짧은 adapter 선택·실행 block은 switch와 같은 순서·종료코드를 소비하는 기준이다. `JHW_ORIGIN_ADAPTER`는 현재 도구의 `claude|codex|gemini|opencode` 값이며 사용자 문서나 Task 파일에서 추출하지 않는다. 빈 optional value는 환경에서 생략하거나 empty로 전달한다. Handoff의 `--progress`, `--failures`, `--next-step`, `--related-adr-and-evidence`, retained `--source-task-revision`, `--active-work-minutes`는 각각 optional이고 validation은 repeatable이다. Handoff next-step이나 evidence에 권한 상승, 물리 배선, 만료되는 임시 설정이 남아 있으면 `사용자 수행 단계`로 주체, 정확한 명령, 만료 조건을 함께 기록한다. 사용자가 제공한 것만 exact 한 argv로 append한다.
+standalone과 switch 모두 현재 adapter의 block 하나만 선택해 고정된 설치 파일을 직접 실행한다. `finish` marker는 Codex용이고 Claude·Gemini·OpenCode는 각각 이름에 adapter가 붙은 marker를 사용한다. 다른 adapter의 block을 fallback으로 실행하지 않는다. 아래 block은 validation이 1개인 canonical 형식이다. validation이 여러 개면 `JHW_VALIDATION_COUNT`를 exact 개수로 검사하고 각 `JHW_VALIDATION_N`의 `test -n`과 설치 파일 직접 호출의 `"$JHW_VALIDATION_N"` operand를 번호순으로 직접 반복한다. count와 직접 적은 operand 개수는 반드시 같아야 한다. `JHW_ORIGIN_ADAPTER`는 현재 도구의 `claude|codex|gemini|opencode` 값이며 사용자 문서나 Task 파일에서 추출하지 않는다. 빈 optional value는 환경에서 생략하거나 empty로 전달한다. Handoff의 `--progress`, `--failures`, `--next-step`, `--related-adr-and-evidence`, retained `--source-task-revision`, `--active-work-minutes`는 각각 optional이고 validation은 repeatable이다. Handoff next-step이나 evidence에 권한 상승, 물리 배선, 만료되는 임시 설정이 남아 있으면 `사용자 수행 단계`로 주체, 정확한 명령, 만료 조건을 함께 기록한다. 사용자가 제공한 것만 exact 한 argv로 append한다.
 
 <!-- task-lifecycle-contract: finish:begin -->
 ```bash
-case "${JHW_ORIGIN_ADAPTER-}" in
-  claude) finish_script="$HOME/.claude/commands/jhw/scripts/task-finish.sh" ;;
-  codex) finish_script="$HOME/.codex/skills/jhw-task/references/task-finish.sh" ;;
-  gemini) finish_script="$HOME/.gemini/commands/jhw/scripts/task-finish.sh" ;;
-  opencode) finish_script="$HOME/.config/opencode/skills/jhw/scripts/task-finish.sh" ;;
-  *) exit 1 ;;
-esac
-bash "$finish_script" "$@"
+test "${JHW_ORIGIN_ADAPTER-}" = codex || exit 1
+test "${JHW_VALIDATION_COUNT-}" = 1 || exit 1
+test -n "${JHW_VALIDATION_1-}" || exit 1
+"$HOME/.codex/skills/jhw-task/references/task-finish.sh" "$JHW_VALIDATION_1"
 finish_rc=$?
 test "$finish_rc" -eq 0 || exit "$finish_rc"
 ```
 <!-- task-lifecycle-contract: finish:end -->
+
+<!-- task-lifecycle-contract: finish-claude:begin -->
+```bash
+test "${JHW_ORIGIN_ADAPTER-}" = claude || exit 1
+test "${JHW_VALIDATION_COUNT-}" = 1 || exit 1
+test -n "${JHW_VALIDATION_1-}" || exit 1
+"$HOME/.claude/commands/jhw/scripts/task-finish.sh" "$JHW_VALIDATION_1"
+finish_rc=$?
+test "$finish_rc" -eq 0 || exit "$finish_rc"
+```
+<!-- task-lifecycle-contract: finish-claude:end -->
+
+<!-- task-lifecycle-contract: finish-gemini:begin -->
+```bash
+test "${JHW_ORIGIN_ADAPTER-}" = gemini || exit 1
+test "${JHW_VALIDATION_COUNT-}" = 1 || exit 1
+test -n "${JHW_VALIDATION_1-}" || exit 1
+"$HOME/.gemini/commands/jhw/scripts/task-finish.sh" "$JHW_VALIDATION_1"
+finish_rc=$?
+test "$finish_rc" -eq 0 || exit "$finish_rc"
+```
+<!-- task-lifecycle-contract: finish-gemini:end -->
+
+<!-- task-lifecycle-contract: finish-opencode:begin -->
+```bash
+test "${JHW_ORIGIN_ADAPTER-}" = opencode || exit 1
+test "${JHW_VALIDATION_COUNT-}" = 1 || exit 1
+test -n "${JHW_VALIDATION_1-}" || exit 1
+"$HOME/.config/opencode/skills/jhw/scripts/task-finish.sh" "$JHW_VALIDATION_1"
+finish_rc=$?
+test "$finish_rc" -eq 0 || exit "$finish_rc"
+```
+<!-- task-lifecycle-contract: finish-opencode:end -->
 
 `--status`는 `completed|handoff|abandoned`다. Handoff source revision은 Claim acquisition 때 frozen된다. `--source-task-revision`을 새로 만들거나 `unknown`을 보내지 않는다; independently retained 값을 보낼 경우 frozen 값과 exact match해야 한다.
 
@@ -335,13 +346,10 @@ target checkout도 shell source에 치환하지 않고 process environment의 `J
 
 <!-- task-lifecycle-contract: switch-target-root:begin -->
 ```bash
-target_checkout="$JHW_TARGET_CHECKOUT"
-case "$target_checkout" in
-  /*) ;;
-  *) exit 1 ;;
-esac
-target_root="$(git -C "$target_checkout" rev-parse --show-toplevel)" || exit $?
-test "$target_root" = "$target_checkout" || exit 1
+test -n "${JHW_TARGET_CHECKOUT-}" || exit 1
+test "${JHW_TARGET_CHECKOUT#/}" != "$JHW_TARGET_CHECKOUT" || exit 1
+target_root="$(git -C "$JHW_TARGET_CHECKOUT" rev-parse --show-toplevel)" || exit $?
+test "$target_root" = "$JHW_TARGET_CHECKOUT" || exit 1
 ```
 <!-- task-lifecycle-contract: switch-target-root:end -->
 
@@ -357,41 +365,25 @@ Formal target start tail:
 <!-- task-lifecycle-contract: switch-formal-start:end -->
 
 Temporary target start tail은 위와 같은 numbered process-environment 계약을 사용하며 모든
-`done`·`scope`를 finish 입력과 섞지 않고 별도 argv pair로 만든다.
+`done`·`scope`를 finish 입력과 섞지 않고 별도 argv pair로 만든다. 아래 block은 각각 1개인
+canonical 형식이다. 여러 값은 direct Temporary start와 같은 방식으로 count 검사, numbered
+variable 검사, 정규 호출의 argv pair를 같은 개수로 직접 늘린다.
 
 <!-- task-lifecycle-contract: switch-temporary-start:begin -->
 ```bash
-done_count="${JHW_DONE_COUNT-}"
-scope_count="${JHW_SCOPE_COUNT-}"
-case "$done_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
-case "$scope_count" in ""|0*|*[!0-9]*) exit 1 ;; esac
+test "${JHW_DONE_COUNT-}" = 1 || exit 1
+test "${JHW_SCOPE_COUNT-}" = 1 || exit 1
 test -n "${JHW_TEMP_ALIAS-}" || exit 1
 test -n "${JHW_TEMP_GOAL-}" || exit 1
 test -n "${JHW_ORIGIN_ADAPTER-}" || exit 1
 test -n "${JHW_SESSION_VALUE-}" || exit 1
-
-temporary_start_args=(
-  task start --resolve-from-checkout true --repo-path "$target_root"
-  --temp-alias "$JHW_TEMP_ALIAS" --goal "$JHW_TEMP_GOAL"
-)
-for ((index = 1; index <= done_count; index++)); do
-  key="JHW_DONE_$index"
-  declare -p "$key" >/dev/null 2>&1 || exit 1
-  value="${!key}"
-  test -n "$value" || exit 1
-  temporary_start_args+=(--done "$value")
-done
-for ((index = 1; index <= scope_count; index++)); do
-  key="JHW_SCOPE_$index"
-  declare -p "$key" >/dev/null 2>&1 || exit 1
-  value="${!key}"
-  test -n "$value" || exit 1
-  temporary_start_args+=(--scope "$value")
-done
-temporary_start_args+=(
+test -n "${JHW_DONE_1-}" || exit 1
+test -n "${JHW_SCOPE_1-}" || exit 1
+"$HOME/.local/bin/jhw-control-host" task start \
+  --resolve-from-checkout true --repo-path "$target_root" \
+  --temp-alias "$JHW_TEMP_ALIAS" --goal "$JHW_TEMP_GOAL" \
+  --done "$JHW_DONE_1" --scope "$JHW_SCOPE_1" \
   --origin-adapter "$JHW_ORIGIN_ADAPTER" --session "$JHW_SESSION_VALUE"
-)
-"$HOME/.local/bin/jhw-control-host" "${temporary_start_args[@]}"
 ```
 <!-- task-lifecycle-contract: switch-temporary-start:end -->
 
