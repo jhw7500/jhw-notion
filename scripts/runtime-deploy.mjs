@@ -599,8 +599,13 @@ function verifyStoppedCandidate({repositoryRoot,home,origin,releaseId}) {
   const wiring='scripts/install-wiring.sh';
   const oldWire=previous.find(entry=>entry.path===wiring);
   const newWire=next.find(entry=>entry.path===wiring);
-  if(oldWire?.sha256!=='2f85c7bf02a4b47da6c37e24941a4452dd6816173c1e8d02f0b021b1d3b3f97d' ||
-     newWire?.sha256!=='21ec9e0dcdaaf22ae3eca51c9620620c6c8763ec0ee0a64ad2a2414aa5bacf03' ||
+  const wiringTransitions=[
+    ['2f85c7bf02a4b47da6c37e24941a4452dd6816173c1e8d02f0b021b1d3b3f97d',
+      '21ec9e0dcdaaf22ae3eca51c9620620c6c8763ec0ee0a64ad2a2414aa5bacf03'],
+    ['21ec9e0dcdaaf22ae3eca51c9620620c6c8763ec0ee0a64ad2a2414aa5bacf03',
+      '15b96db44ee0272d2f0ab1b335a97d8179239b9085171f9d3d6db1555985250a'],
+  ];
+  if(!wiringTransitions.some(([from,to])=>oldWire?.sha256===from&&newWire?.sha256===to) ||
      oldWire.type!=='file' || newWire.type!=='file' || oldWire.mode!==newWire.mode ||
      previous.length!==fixedPaths.size || next.length!==fixedPaths.size ||
      !sameJson(previous.filter(entry=>entry.path!==wiring),next.filter(entry=>entry.path!==wiring)))

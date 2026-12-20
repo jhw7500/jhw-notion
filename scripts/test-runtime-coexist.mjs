@@ -86,8 +86,9 @@ function seedV2Current(f,pair,priorCurrent=null) {
   const current=path.join(f.root,'.jhw-runtime/current');fs.unlinkSync(current);fs.symlinkSync(`v2/activations/${activationId}`,current);
   return readActivation({repositoryRoot:f.root});
 }
-async function v2Fixture(t) {
+async function v2Fixture(t,{originWiring}={}) {
   const f=await fixture(t);
+  if(originWiring!==undefined)write(f.root,'scripts/install-wiring.sh',originWiring);
   write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
   write(f.root,'mcp-server/src/index.ts','export const generation="v2-a";');
   const releaseA=await f.prepare();const deploy=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));
@@ -411,6 +412,43 @@ test('v2 candidate status rejects a stable router change without changing runtim
   assert.equal(fs.readlinkSync(currentPath),pointerBefore);
   const journalsRoot=path.join(f.root,'.jhw-runtime/v2/journals');
   assert.equal(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).filter(name=>name.startsWith('d-')).length:0,0);
+});
+
+test('v2 candidate status accepts the deployed v6 to v7 host wiring transition',async t=>{
+  const repositoryRoot=path.dirname(source);
+  const old=spawnSync('git',['show','68cd81d57c8924cc7dd7f01468e8b066003c0c29:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  assert.equal(old.status,0,old.stderr?.toString());
+  const f=await v2Fixture(t,{originWiring:old.stdout});
+  write(f.root,'scripts/install-wiring.sh',fs.readFileSync(path.join(source,'install-wiring.sh')));
+  const v6={commands:['unlock','preflight','portfolio status','task start','task child-start','task contract',
+    'task completion-ready','task promote','task status','task handoff','task finish','task recover',
+    'task assert-owner','board status','board acquire','board with','repository register'],
+    credential_policy:'secure-store-only',name:'jhw-control-host',version:6};
+  write(f.home,'.local/bin/jhw-control-host',`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(v6)}'\n`,0o755);
+  const candidate=await f.prepare();
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'stopped',
+    mcpContractVerified:true,hostWiringTransition:true});
+});
+
+test('v2 candidate status keeps the prior v5 to v6 host wiring transition',async t=>{
+  const repositoryRoot=path.dirname(source);
+  const old=spawnSync('git',['show','54b2253dfa54490d6af442f6253bac318a0c5943:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  const candidateWiring=spawnSync('git',
+    ['show','68cd81d57c8924cc7dd7f01468e8b066003c0c29:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  assert.equal(old.status,0,old.stderr?.toString());
+  assert.equal(candidateWiring.status,0,candidateWiring.stderr?.toString());
+  const f=await v2Fixture(t,{originWiring:old.stdout});
+  write(f.root,'scripts/install-wiring.sh',candidateWiring.stdout);
+  const candidate=await f.prepare();
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'stopped',
+    mcpContractVerified:true,hostWiringTransition:true});
 });
 
 test('v2 status and stopped activation reject a changed runtime entry router hash',async t=>{

@@ -248,7 +248,16 @@ default와 세션 binding은 유지한다. 비호환 변경은 그 변경에 별
 
 스크립트는 목표 커밋이 이미 live이면 종료한다. 그 외에는 checkout 이동과 후보 준비를 확인받고, 전체 release ID로 후보 상태를 조회한다. 후보가 하나면 ID를 자동 선택하고, 여러 개면 세션 종료 전에 목록을 표시한다. `compatible`이면 기존 세션과 서비스를 유지한 채 활성화 승인을 받는다. `stopped`일 때만 종료 대상과 y/n을 표시하고, 소비자와 복구 상태를 확인한 뒤 활성화·bootstrap 갱신을 진행한다. 이미 준비한 특정 후보는 `~/jhw-deploy.sh --release <전체-ID>`로 지정한다. 마지막 로그에서 활성 release, 링크, 중지한 서비스의 복원 결과를 확인한다. 스크립트는 세션 종료를 묻기 전에 두 MCP 번들의 초기화 결과와 기존 도구 계약을 비교한다. 계약이 다르거나 설치기가 비교 결과를 제공하지 않으면 이 단계에서 멈춘다. 활성화할 때도 현재 상태를 기준으로 다시 검증한다.
 
-`54b2253`의 host v5 wiring에서 v5·v6를 지원하는 wiring으로 옮길 때도 같은 SSH 명령 `~/jhw-deploy.sh --to origin/main`을 쓴다. 세션 종료를 묻기 전에 설치기가 두 wiring 파일의 해시, 나머지 고정 계약, host 계약과 기존 연결을 확인한다. 판정이 실패하면 live와 세션을 유지하고 표시된 오류를 확인한다. 지원되는 전환에서는 y/n 승인 뒤 기존 HOME 설정을 유지한 채 release 포인터를 전환한다. 배포 완료와 서비스 복원이 확인되면 세션을 재개한다. 복구 대기가 남거나 설정 보존을 확인할 수 없으면 세션을 멈춘 채 로그와 `./install.sh --status` 결과를 확인한다.
+`54b2253`의 host v5 wiring에서 v5·v6를 지원하는 wiring으로 옮기는 전환과, `68cd81d`의
+v5·v6 wiring에서 v7도 지원하는 wiring으로 옮기는 전환도 같은 SSH 명령
+`~/jhw-deploy.sh --to origin/main`을 쓴다. 두 번째 전환 중에는 현행 v6 host 계약을 유지하고
+jhw-notion 설치기를 먼저 활성화한다. 세션 종료를 묻기 전에 후보의 `./install.sh --status`가 두
+wiring 파일의 exact 해시 쌍, 나머지 고정 계약, host 계약과 기존 연결을 확인한다. 설치된
+`~/jhw-deploy.sh`가 이전 release의 복사본이어도 checkout 이동 뒤에는 후보의 status 구현을 호출한다.
+판정이 실패하면 live와 세션을 유지하고 표시된 오류를 확인한다. 지원되는 전환에서는 y/n 승인 뒤
+기존 HOME 설정을 유지한 채 release 포인터를 전환한다. 배포 완료와 서비스 복원이 확인되면 세션을
+재개한다. 복구 대기가 남거나 설정 보존을 확인할 수 없으면 세션을 멈춘 채 로그와
+`./install.sh --status` 결과를 확인한다.
 
 
 정지 배포의 종료 목록에는 설치기가 현재 소비자로 확인한 프로세스와 검증된 활성 lease를 실제로 열고 있는 프로세스가 들어간다. 세션 기록의 owner만 일치하면 참고용으로 표시한다. TERM과 KILL은 각각 승인할 때 PID와 종류를 표시한다. 스크립트는 표시 전에 Linux pidfd를 확보하고 승인 직후 소비자 목록을 다시 확인한다. 대상이 바뀌면 목록을 다시 조회하며, pidfd를 사용할 수 없으면 신호를 보내기 전에 중단한다.
@@ -963,6 +972,39 @@ python3 scripts/test-deploy-window-sessions.py -v
 첫 시험은 배포 방식 선택과 실패 시 서비스 복원을 검사한다. 두 번째 시험은 임시 세션 디렉터리와 시험용 자식 프로세스로 PID 시작 시각 대조, 재조회한 owner, 열린 lease, 격리 후보 선정을 확인한다. 승인 후에는 런타임 등록에 쓰는 인덱스 잠금을 획득하고 디렉터리·lease의 식별 정보와 내용을 다시 확인한다. 사용 중이거나 바뀐 항목은 보존한다. 시험은 세션과 invocation의 실제 격리 이동, 승인 대기 중 항목 교체, lease 사용, manifest 생성, 인덱스 잠금 충돌을 임시 디렉터리에서 확인한다.
 
 실제 설치기까지 검증하려면 빌드 서버에서 `bash scripts/test-deploy-candidate-integration.sh`를 실행한다. Docker 이미지 `jhw-notion-261-qa:node24`와 npm 레지스트리 접근이 필요하다. 시험은 `git archive HEAD`로 전달한 커밋을 사용하며 컨테이너 안에 임시 HOME, 배포 checkout, 로컬 bare origin을 만든다. 각 후보에 대해 운영 진입점의 `--to origin/main`을 실행하고 checkout 이동, prepare, 활성화 결과, 링크 및 최종 상태를 확인한다. 컨테이너에는 호스트의 Docker 소켓이나 운영 HOME을 마운트하지 않는다.
+
+공용 wiring 전환은 활성 release의 source revision과 준비된 후보를 명시해 별도 검증한다. 운영
+근거에는 아래처럼 `JHW_HOST_WIRING_INCLUDE_WORKTREE=0`과 두 release ID 및 전체 revision을
+사용한다. 커밋 전 확인은 `JHW_HOST_WIRING_INCLUDE_WORKTREE=1`로 실행할 수 있지만
+`worktree-preview` 결과는 운영 배포 근거가 아니다.
+
+```bash
+JHW_HOST_WIRING_ORIGIN_REVISION=<활성-release-sourceRevision> \
+JHW_HOST_WIRING_CANDIDATE_REVISION=<후보-sourceRevision> \
+JHW_HOST_WIRING_INCLUDE_WORKTREE=0 \
+JHW_HOST_WIRING_SCENARIO=deployment-readiness \
+JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE=<활성-releaseId> \
+JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE=<후보-releaseId> \
+JHW_HOST_WIRING_ORIGIN_CONTRACT=6 \
+JHW_HOST_WIRING_STATUS_CONTRACT=6 \
+bash scripts/test-host-wiring-transition.sh
+```
+
+시험은 시작할 때 resolved origin·candidate commit, committed/worktree-preview 구분, worktree patch
+SHA-256과 두 host 계약 버전을 출력한다. prepare 뒤에는 `sourceRevision`과 `contentDigest`로
+구성된 두 release ID를 출력하며, `sourceDigest`는 prepare 결과의 별도 필드다. clean mode는 원본
+Git commit identity를 bundle에 보존하며 expected release ID가
+다르면 후보 status 전에 실패한다. `deployment-readiness`는 명시한 임의의 출발·후보를 격리하되
+지원 여부는 후보 runtime의 exact transition 검사로 판정한다. 모든 시험을 마친 뒤 committed 입력과
+양쪽 expected release ID가 모두 일치한 경우에만 `DEPLOY_TRANSITION_VERIFIED`를 출력한다. preview나
+expected ID가 없는 실행은 `deployment_verdict=not-issued`다. 이 좌표가 다른 통과 로그는 현재
+배포 근거가 아니다.
+
+비루트 컨테이너의 공용 readiness 경로는 후보 status가 반환한 compatible 또는 stopped 방식으로
+설치된 driver를 실행하고 HOME 설정·제어 훅·명령 링크, 활성 release ID와 복구 대기 0건을 확인한다.
+host wiring 전환일 때는 여기에 훼손된 제어 훅의 세션 종료 전 거부, 비기본·기본 설정 보존, 검증
+실패 원복과 pointer 중단 뒤 복구 대기 검사를 추가한다. exact wiring 전환과 미등록 변경 거부는
+`test-runtime-coexist.mjs`에도 있어 PR과 main의 MCP CI에서 자동으로 실행된다.
 
 ### 독립 작업 트리에서 타입 검사 재현
 
