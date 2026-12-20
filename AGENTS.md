@@ -88,7 +88,10 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
 `scripts/test-host-wiring-transition.sh`의 `deployment-readiness` scenario에 명시해 비루트 격리
 시험을 통과시킨다. 시험이 출력한
 origin·candidate와 준비된 두 release ID가 실제 배포 쌍과 같고 `candidate_kind=committed`일 때만
-그 결과를 사용한다. `worktree-preview`와 다른 쌍의 과거 통과 결과를 운영 근거로 재사용하지 않는다.
+그 결과를 사용한다. committed 검증기는 후보 커밋에서 추출되어야 한다. 검증 계약이 없는 과거 후보의
+`historical-measurement`, `worktree-preview`와 다른 쌍의 과거 통과 결과를 운영 근거로 재사용하지 않는다.
+expected release ID를 지정한 실행은 후보 검증기를 가져오지 못하거나 실행 중인 outer 스크립트와 후보
+blob이 다르면 격리 시험 전에 실패해야 한다.
 설치된 `~/jhw-deploy.sh`는 checkout 이동
 뒤 후보의 `./install.sh --status`를 호출하므로 runtime의 새 exact 전환 판정은 반영되지만, 기존
 driver가 모르는 응답 형식이나 동작을 추가하면 먼저 driver 갱신 경로를 별도로 제공한다.

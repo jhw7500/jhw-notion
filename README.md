@@ -990,14 +990,16 @@ JHW_HOST_WIRING_STATUS_CONTRACT=6 \
 bash scripts/test-host-wiring-transition.sh
 ```
 
-시험은 시작할 때 resolved origin·candidate commit, committed/worktree-preview 구분, worktree patch
+시험은 시작할 때 resolved origin·candidate commit, committed/worktree-preview/historical-measurement 구분, worktree patch
 SHA-256과 두 host 계약 버전을 출력한다. prepare 뒤에는 `sourceRevision`과 `contentDigest`로
 구성된 두 release ID를 출력하며, `sourceDigest`는 prepare 결과의 별도 필드다. clean mode는 원본
-Git commit identity를 bundle에 보존하며 expected release ID가
-다르면 후보 status 전에 실패한다. `deployment-readiness`는 명시한 임의의 출발·후보를 격리하되
+Git commit identity와 후보 커밋에서 추출한 검증기를 bundle에 보존하며 expected release ID가
+다르거나 실행 중인 outer 스크립트가 후보 blob과 다르면 후보 status 전에 실패한다. 후보가 readiness
+검증 계약을 제공하지 않으면 expected release ID를 지정한 운영 증거 실행은 거부된다. `deployment-readiness`는 명시한 임의의 출발·후보를 격리하되
 지원 여부는 후보 runtime의 exact transition 검사로 판정한다. 모든 시험을 마친 뒤 committed 입력과
 양쪽 expected release ID가 모두 일치한 경우에만 `DEPLOY_TRANSITION_VERIFIED`를 출력한다. preview나
-expected ID가 없는 실행은 `deployment_verdict=not-issued`다. 이 좌표가 다른 통과 로그는 현재
+검증 계약이 없는 과거 후보의 `historical-measurement`, expected ID가 없는 실행은
+`deployment_verdict=not-issued`다. 이 좌표가 다른 통과 로그는 현재
 배포 근거가 아니다.
 
 비루트 컨테이너의 공용 readiness 경로는 후보 status가 반환한 compatible 또는 stopped 방식으로

@@ -15,6 +15,12 @@ import {recordDeploymentRetention} from './runtime-prune.mjs';
 import {assertNoBindingRecords} from './test-support/runtime-v2.mjs';
 import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
+const gitLocalEnvironment = spawnSync('git',['rev-parse','--local-env-vars'],{
+  encoding:'utf8',env:{PATH:process.env.PATH??'/usr/bin:/bin',LANG:'C',LC_ALL:'C'},
+});
+assert.equal(gitLocalEnvironment.status,0,gitLocalEnvironment.stderr);
+for(const name of gitLocalEnvironment.stdout.split('\n').filter(Boolean))delete process.env[name];
+
 const source = path.dirname(fileURLToPath(import.meta.url));
 const helpers = ['runtime-entry.mjs','runtime-safety.mjs','runtime-store.mjs','runtime-deploy.mjs','install-wiring.sh','install-config.mjs','jhw-runtime-entry','jhw-runtime-control','jhw-runtime-hook','jhw-control-hook'];
 function write(root, name, value, mode=0o644) {

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
+# jhw-host-wiring-readiness-contract: 1
 set -euo pipefail
 
 if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
+  git_local_environment=$(env -i PATH="${PATH:-/usr/bin:/bin}" LANG=C git rev-parse --local-env-vars)
+  while IFS= read -r name; do
+    [[ -z $name ]] || unset "$name"
+  done <<<"$git_local_environment"
+  unset git_local_environment name
   cd "$(git rev-parse --show-toplevel)"
   image=${JHW_DEPLOY_TEST_IMAGE:-jhw-notion-261-qa:node24}
   origin_revision=${JHW_HOST_WIRING_ORIGIN_REVISION:-68cd81d57c8924cc7dd7f01468e8b066003c0c29}
@@ -31,17 +37,37 @@ if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
   esac
   bundle=$(mktemp -d)
   trap 'rm -r "$bundle"' EXIT
+  executing_fixture=$(readlink -f "$0")
   if [[ $include_worktree == 1 ]]; then
     mkdir "$bundle/old" "$bundle/candidate"
     git archive "$origin_commit" | tar -x -C "$bundle/old"
     git archive "$candidate_commit" | tar -x -C "$bundle/candidate"
     git diff --binary "$candidate_commit" -- >"$bundle/candidate.patch"
     (cd "$bundle/candidate" && git apply --allow-empty --binary <"$bundle/candidate.patch")
+    fixture=$bundle/candidate/scripts/test-host-wiring-transition.sh
+    [[ -f $fixture ]]
     candidate_kind=worktree-preview
   else
     git bundle create --quiet "$bundle/repository.bundle" --all
     : >"$bundle/candidate.patch"
-    candidate_kind=committed
+    fixture=$bundle/candidate-fixture.sh
+    if git show "$candidate_commit:scripts/test-host-wiring-transition.sh" >"$fixture" 2>/dev/null &&
+       grep -Fqx '# jhw-host-wiring-readiness-contract: 1' "$fixture"; then
+      candidate_kind=committed
+    else
+      if [[ -n $expected_origin_release || -n $expected_candidate_release ]]; then
+        printf 'candidate verifier unavailable for deployment evidence: candidate=%s\n' "$candidate_commit" >&2
+        exit 1
+      fi
+      git show "HEAD:scripts/test-host-wiring-transition.sh" >"$fixture"
+      grep -Fqx '# jhw-host-wiring-readiness-contract: 1' "$fixture"
+      candidate_kind=historical-measurement
+    fi
+  fi
+  if ! cmp -s "$fixture" "$executing_fixture"; then
+    printf 'executing verifier differs from selected revision: candidate=%s kind=%s\n' \
+      "$candidate_commit" "$candidate_kind" >&2
+    exit 1
   fi
   patch_digest=$(sha256sum "$bundle/candidate.patch" | cut -d' ' -f1)
   printf 'host wiring transition inputs: origin=%s candidate=%s candidate_kind=%s worktree_patch_sha256=%s origin_contract=%s status_contract=%s\n' \
@@ -56,7 +82,7 @@ if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
     --env JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE="$expected_origin_release" \
     --env JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE="$expected_candidate_release" \
     --env JHW_HOST_WIRING_SCENARIO="$scenario" \
-    --mount "type=bind,source=$PWD/scripts/test-host-wiring-transition.sh,target=/fixture.sh,readonly" \
+    --mount "type=bind,source=$fixture,target=/fixture.sh,readonly" \
     "$image" bash /fixture.sh
   result=${PIPESTATUS[1]}
   rm -r "$bundle"
@@ -73,7 +99,8 @@ repo="$scratch/repo"
 mkdir -m 700 "$HOME"
 mkdir "$scratch/input"
 tar -xf - -C "$scratch/input"
-if [[ $JHW_HOST_WIRING_CANDIDATE_KIND == committed ]]; then
+if [[ $JHW_HOST_WIRING_CANDIDATE_KIND == committed ||
+      $JHW_HOST_WIRING_CANDIDATE_KIND == historical-measurement ]]; then
   git clone --quiet "$scratch/input/repository.bundle" "$repo"
   cd "$repo"
   old_commit=$JHW_HOST_WIRING_ORIGIN_COMMIT
