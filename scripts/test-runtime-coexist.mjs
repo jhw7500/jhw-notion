@@ -285,6 +285,36 @@ test('v2 activate publishes an incompatible candidate only while stopped and rol
   assert.equal((await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
     argv:['--status']})).recoveryPending,0);
 });
+test('stopped publication checks generation leases without walking invocation history under the publication lock',async t=>{
+  const f=await v2Fixture(t);
+  const origin=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="stopped-history";');
+  const candidate=await f.prepare();
+  const invocations=path.join(f.root,'.jhw-runtime/v2/invocations');
+  fs.mkdirSync(invocations,{recursive:true,mode:0o700});
+  let exclusive=false,walks=0,lateLease;
+  const opendir=fs.opendirSync;
+  t.mock.method(fs,'opendirSync',function(name,...args){
+    if(exclusive && fs.realpathSync(name)===invocations) walks++;
+    return opendir.call(this,name,...args);
+  });
+  const phase=async()=>{};
+  phase.observe=event=>{
+    if(event.phase==='publication_acquired'){
+      exclusive=true;
+      lateLease=acquireLease(path.join(f.root,'.jhw-runtime/v2/bootstraps',origin.bootstrapId,'lease'),{shared:true});
+    }
+    if(event.phase==='publication_released')exclusive=false;
+  };
+  try {
+    await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--activate',candidate.releaseId],phaseRunner:phase}),
+      {code:'DEPLOY_CONSUMERS_ACTIVE',reason:'orphan_generation_lease'});
+  } finally {lateLease?.close();}
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),origin);
+  assert.equal(walks,0);
+});
+
 test('v2 stopped activation preserves current when a consumer is active or inventory is uncertain',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
   write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="detached-source";');
