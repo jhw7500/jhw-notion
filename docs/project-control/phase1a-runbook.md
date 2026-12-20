@@ -171,10 +171,10 @@ dirty/ahead/diverged content의 의도와 소유 workflow를 operator가 확인�
   [--allow-public true]
 ```
 
-이 host 경로는 contract v6에서만 제공된다. v5 host에서 direct `jhw-control`로 우회하지
+이 host 경로는 contract v6와 v7에서 제공된다. v5 host에서 direct `jhw-control`로 우회하지
 않는다. 별도로 credential을 주입한 기존 Repository operator shell에서는 종전의 direct
 `jhw-control repository register ...` 절차를 유지할 수 있다. 그 operator shell이 없으면
-v6 host launcher를 설치한 뒤 실행한다.
+v6 또는 v7 host launcher를 설치한 뒤 실행한다.
 
 이 명령은 exact checkout root, 단 하나의 matching GitHub origin, private repository, GitHub node ID를 검증한 뒤 Repository Record를 만든다. public repository는 기본 거부(`REPOSITORY_NOT_PRIVATE`)이며, `--allow-public true`(정확한 리터럴)로만 opt-in할 수 있다 — opt-in은 Record에 영속되어 이후 task start 재검증에도 적용되고, 이때 추가 노출은 push되는 task 브랜치명과 formal Issue 내용뿐이다(Registry·Project는 여전히 private 필수). 동일 node/slug이면서 `--allow-public` 상태도 같은 재호출은 idempotent다. opt-in 상태가 달라지면 Record를 갱신하는 Registry commit이 한 건 생기되, 저장소가 여전히 public이면 무플래그 재호출은 `REPOSITORY_NOT_PRIVATE`로 실패하고 Record의 opt-in은 유지된다(소거는 private 복귀 후 무플래그 재등록에서만 일어난다). 저장소 rename 후 origin과 `--slug`가 새 이름을 가리키더라도 GitHub node ID가 같으면 Repository Record와 종속 formal Task의 Issue URL·현재 정식 alias를 한 Registry transaction에서 갱신한다. 이미 생성된 Claim·Handoff·worktree 좌표가 참조하는 이전 정식 alias는 같은 `task_id`의 호환 alias로 보존하므로 active 작업과 기존 Handoff를 계속 종료·재개할 수 있다. 다른 node 또는 전역 alias 충돌에서는 Registry를 바꾸지 않고 멈춘다.
 
@@ -296,8 +296,8 @@ jhw-control task handoff --task <tsk-id> [--claim <released-handoff-claim-id>]
 
 #### 현재 checkout의 current-context status
 
-현재 checkout에서 Task를 조회할 때는 다음 exact read-only command를 실행한다. `task status`는 지원되는 host contract v5/v6의 기존 allowlist 항목이다.
-이 mode가 처음 추가된 v4 시점에도 host contract v4 remains unchanged because the existing `task status` allowlist already includes this command. 지원 contract의 v5/v6 전환은 별도 launcher 기능 추가에 따른 것이다.
+현재 checkout에서 Task를 조회할 때는 다음 exact read-only command를 실행한다. `task status`는 지원되는 host contract v5·v6·v7의 기존 allowlist 항목이다.
+이 mode가 처음 추가된 v4 시점에도 host contract v4 remains unchanged because the existing `task status` allowlist already includes this command. 이후 launcher 기능이 추가된 v5·v6·v7 계약에서도 이 명령을 유지한다.
 
 ```bash
 REPOSITORY_PATH="$(git rev-parse --show-toplevel)" || exit $?
@@ -493,7 +493,7 @@ maintenance window에서 각각 gate를 통과하는 다음 절차를 쓴다.
 
 ### 성공 검증과 maintenance 종료
 
-`DEPLOY_ACTIVATED`는 requested/current release read-back, 지원되는 host contract exact v5/v6, Guard
+`DEPLOY_ACTIVATED`는 requested/current release read-back, 지원되는 host contract(v5·v6·v7)와의 정확한 일치, Guard
 preflight 실행, managed MCP `initialize`·`notifications/initialized`·`tools/list`, 마지막
 exclusive admission 재획득과 consumer inventory가 모두 끝난 뒤에만 반환된다. 성공 뒤에도
 TUI/app server 시작 금지를 유지하고 ordinary SSH shell에서 다음을 확인한다.
@@ -505,9 +505,8 @@ TUI/app server 시작 금지를 유지하고 ordinary SSH shell에서 다음을 
 ```
 
 - status의 `releaseId`가 승인한 exact ID이고 `recoveryPending`이 0인지 확인한다.
-- host contract가 지원되는 `version: 5` 또는 `version: 6`,
-  `credential_policy: secure-store-only`, 해당 버전의 documented closed command 집합과 exact
-  일치하는지 확인한다.
+- host contract의 `name`이 `jhw-control-host`이고 `version`이 5, 6, 7 중 하나인지 확인한다.
+  `credential_policy`는 `secure-store-only`여야 하며, `commands`는 해당 버전의 명령 배열과 순서까지 일치해야 한다.
 - `unprotected: true`는 Project Control 좌표가 전혀 없어 Guard group을 활성화하지 않은
   상태다. `guard preflight`의 `NO-GO`(exit 78)는 검증되지 않은 protection 축이 남았다는
   뜻이다. 둘 다 Guard 보호 완료가 아니며, 보호가 필요한 운영에서는 해결 전 TUI session을
