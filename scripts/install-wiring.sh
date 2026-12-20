@@ -44,7 +44,7 @@ validate_supported_tui_root() {
 require_control_host() {
   local contract
   if [ ! -x "$HOST_LAUNCHER" ]; then
-    fail "지원되는 jhw-control-host v5 또는 v6가 필요합니다. claude-config/install.sh를 먼저 실행하세요."
+    fail "지원되는 jhw-control-host v5, v6 또는 v7이 필요합니다. claude-config/install.sh를 먼저 실행하세요."
     exit 1
   fi
   if ! contract="$("$HOST_LAUNCHER" --contract 2>/dev/null)"; then
@@ -64,15 +64,20 @@ require_control_host() {
       commands: [...v5.commands, "repository register"],
       version: 6,
     };
+    const v7 = {
+      ...v6,
+      commands: [...v6.commands, "project register"],
+      version: 7,
+    };
     let actual;
     try {
       actual = JSON.parse(process.env.JHW_CONTROL_HOST_CONTRACT);
     } catch {
       process.exit(1);
     }
-    process.exit(isDeepStrictEqual(actual, v5) || isDeepStrictEqual(actual, v6) ? 0 : 1);
+    process.exit(isDeepStrictEqual(actual, v5) || isDeepStrictEqual(actual, v6) || isDeepStrictEqual(actual, v7) ? 0 : 1);
   '; then
-    fail "지원되는 jhw-control-host v5 또는 v6 secure-store-only 계약이 필요합니다. claude-config/install.sh를 다시 실행하세요."
+    fail "지원되는 jhw-control-host v5, v6 또는 v7 secure-store-only 계약이 필요합니다. claude-config/install.sh를 다시 실행하세요."
     exit 1
   fi
 }
