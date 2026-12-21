@@ -1336,9 +1336,9 @@ function appBudgetResult(attempt, index, options = {}) {
     schema: 1,
     reviewer: attempt.budgetState.reviewer,
     pr: 42,
-    request_comment_id: attempt.id,
-    head: attempt.budgetState.head,
-    base_oid: attempt.budgetState.base_oid,
+    request_comment_id: options.requestId || attempt.id,
+    head: options.head || attempt.budgetState.head,
+    base_oid: options.baseOid || attempt.budgetState.base_oid,
     diff_hash: attempt.budgetState.diff_hash,
     snapshot: attempt.budgetState.snapshot,
     status,
@@ -1346,6 +1346,9 @@ function appBudgetResult(attempt, index, options = {}) {
     blocking_count: blockingCount,
     finding_digest: options.findingDigest || (blockingCount > 0 ? String((index % 8) + 1).repeat(64) : "none"),
     elapsed_seconds: options.elapsedSeconds ?? 60,
+    ...(options.supersedesCommentId === undefined
+      ? {}
+      : { supersedes_comment_id: options.supersedesCommentId }),
   };
   return {
     id: options.id || 10300 + index,
@@ -1356,6 +1359,12 @@ function appBudgetResult(attempt, index, options = {}) {
       encodedMarker("jhw-pr:app-review-result-state", state),
     ].join("\n"),
   };
+}
+
+function appBudgetResultState(comment) {
+  const encoded = comment.body.match(/jhw-pr:app-review-result-state:([A-Za-z0-9+/]+=*)/)?.[1];
+  assert.ok(encoded, "App result fixture must contain one encoded state marker");
+  return JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
 }
 
 function appBudgetHistory(completed, options = {}) {
@@ -4106,6 +4115,358 @@ async function main() {
     );
     assert.match(providerFailureSeparated.stdout, /attempts=1 completed=0 provider_failures=1 timeouts=0/,
       "provider failures must not consume the normal completed-review threshold");
+
+    const recoveredAttempt = appBudgetAttempt(94, {
+      id: 9494,
+      head: currentHead,
+      baseOid: currentBaseOid,
+      diffHash: appBudgetDiffHash,
+      snapshot: "8".repeat(64),
+    });
+    recoveredAttempt.createdAt = requestCreatedAt;
+    const codexReviewCoordinates = [
+      "ROUND_PLANNED_REVIEWERS=codex; ROUND_EXPECTED_REVIEWERS=codex; ROUND_UNAVAILABLE_REVIEWERS=''",
+      "export ROUND_PLANNED_REVIEWERS ROUND_EXPECTED_REVIEWERS ROUND_UNAVAILABLE_REVIEWERS",
+    ];
+    const injectedLookupFailure = await run(
+      baseState({
+        prHead: currentHead,
+        nextId: 10500,
+        issueComments: [recoveredAttempt],
+        failEndpoints: ["/pulls/42/reviews?"],
+      }),
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        "printf 'status=%s reason=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+      ].join("\n"),
+    );
+    assert.equal(injectedLookupFailure.stdout, "status=FAILED reason=signal_lookup_failed\n");
+    assert.equal(countPosts(injectedLookupFailure), 1,
+      "the official collector wrapper must record the injected lookup failure");
+    const transientFailure = injectedLookupFailure.state.issueComments.at(-1);
+    assert.deepEqual(
+      { ...appBudgetResultState(transientFailure), elapsed_seconds: 0 },
+      {
+        schema: 1,
+        reviewer: "codex",
+        pr: 42,
+        request_comment_id: recoveredAttempt.id,
+        head: currentHead,
+        base_oid: currentBaseOid,
+        diff_hash: appBudgetDiffHash,
+        snapshot: "8".repeat(64),
+        status: "FAILED",
+        reason: "signal_lookup_failed",
+        blocking_count: 0,
+        finding_digest: "none",
+        elapsed_seconds: 0,
+      },
+      "the injected endpoint failure must produce the exact recoverable receipt shape",
+    );
+    assert.ok(recoveredAttempt.id < transientFailure.id,
+      "the transient failure receipt must follow its request comment");
+    const cleanSignal = {
+      id: 7494,
+      actor: "chatgpt-codex-connector[bot]",
+      content: "+1",
+      createdAt: "2026-08-29T00:03:00Z",
+    };
+    const recoveredClean = await run(
+      {
+        ...injectedLookupFailure.state,
+        prHead: currentHead,
+        failEndpoints: [],
+        commentReactions: [cleanSignal],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        "printf 'first=%s,%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+        `jhw_pr_request_app_review codex ${currentHead}`,
+        "ship_codex_signal_status",
+        "printf 'second=%s,%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500",
+        "printf 'budget=%s\\n' \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.match(recoveredClean.stdout, /^first=CLEAN,\nsecond=CLEAN,\n/m);
+    assert.match(recoveredClean.stdout,
+      /budget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/,
+      "a successful recheck must replace the transient failure only in the effective budget verdict");
+    assert.equal(countPosts(recoveredClean), 1,
+      "rechecking and rereading one request must append one recovery receipt without posting another request");
+    assert.equal(recoveredClean.state.prMerged, true,
+      "the formal reviewed-head merge path must accept the recovered CLEAN verdict");
+    assert.equal(
+      recoveredClean.state.issueComments.find((item) => item.id === transientFailure.id)?.body,
+      transientFailure.body,
+      "the original transient-failure receipt must remain byte-for-byte preserved",
+    );
+    const cleanRecoveryState = appBudgetResultState(recoveredClean.state.issueComments.at(-1));
+    assert.equal(cleanRecoveryState.supersedes_comment_id, transientFailure.id);
+    assert.ok(recoveredClean.state.issueComments.at(-1).id > transientFailure.id,
+      "a recovery receipt must be newer than the transient failure it supersedes");
+
+    const existingClean = appBudgetResult(recoveredAttempt, 95, {
+      id: 10510,
+      status: "CLEAN",
+      reason: "none",
+      blockingCount: 0,
+      findingDigest: "none",
+    });
+    const existingReceiptMerge = await run(
+      baseState({
+        prHead: currentHead,
+        nextId: 10511,
+        issueComments: [recoveredAttempt, existingClean],
+        commentReactions: [cleanSignal],
+      }),
+      [
+        "ROUND_PLANNED_REVIEWERS=codex; ROUND_EXPECTED_REVIEWERS=codex; ROUND_UNAVAILABLE_REVIEWERS=''",
+        "export ROUND_PLANNED_REVIEWERS ROUND_EXPECTED_REVIEWERS ROUND_UNAVAILABLE_REVIEWERS",
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500",
+        "printf 'status=%s budget=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.match(existingReceiptMerge.stdout,
+      /^status=CLEAN budget=attempts=1 completed=1 provider_failures=0 timeouts=0/m);
+    assert.equal(countPosts(existingReceiptMerge), 0,
+      "an existing v1 terminal receipt must remain idempotent");
+    assert.equal(existingReceiptMerge.state.prMerged, true,
+      "the writer, budget reader, and formal merge path must retain the existing v1 CLEAN verdict");
+
+    const legacyReceiptMerge = await run(
+      baseState({
+        prHead: currentHead,
+        issueComments: [{ id: 9493, actor: "jhw7500", createdAt: requestCreatedAt, body: requestBody }],
+        commentReactions: [cleanSignal],
+      }),
+      [
+        "ROUND_PLANNED_REVIEWERS=codex; ROUND_EXPECTED_REVIEWERS=codex; ROUND_UNAVAILABLE_REVIEWERS=''",
+        "export ROUND_PLANNED_REVIEWERS ROUND_EXPECTED_REVIEWERS ROUND_UNAVAILABLE_REVIEWERS",
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.equal(countPosts(legacyReceiptMerge), 0,
+      "legacy requests without App budget receipts must remain readable without backfilling a result");
+    assert.equal(legacyReceiptMerge.state.prMerged, true,
+      "the formal merge path must preserve legacy clean-request compatibility");
+
+    const recoveredFeedback = await runResult(
+      {
+        ...injectedLookupFailure.state,
+        prHead: currentHead,
+        failEndpoints: [],
+        reviews: [{
+          id: 5295,
+          actor: "chatgpt-codex-connector[bot]",
+          commitId: currentHead,
+          submittedAt: "2026-08-29T00:03:00Z",
+          blocking: true,
+        }],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500",
+        "printf 'status=%s budget=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.notEqual(recoveredFeedback.code, 0);
+    assert.match(recoveredFeedback.stdout,
+      /^status=FEEDBACK budget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=1/m);
+    assert.equal(countPosts(recoveredFeedback), 1);
+    assert.equal(recoveredFeedback.state.prMerged, false,
+      "a recovered FEEDBACK verdict must remain blocked by the formal merge path");
+    assert.equal(
+      appBudgetResultState(recoveredFeedback.state.issueComments.at(-1)).supersedes_comment_id,
+      transientFailure.id,
+    );
+
+    const duplicateRecoveries = [
+      appBudgetResult(recoveredAttempt, 97, {
+        id: 10501,
+        status: "CLEAN",
+        reason: "none",
+        blockingCount: 0,
+        findingDigest: "none",
+        supersedesCommentId: transientFailure.id,
+      }),
+      appBudgetResult(recoveredAttempt, 98, {
+        id: 10502,
+        status: "FEEDBACK",
+        reason: "none",
+        blockingCount: 1,
+        supersedesCommentId: transientFailure.id,
+      }),
+    ];
+    const conflictedRecovery = await runResult(
+      {
+        ...injectedLookupFailure.state,
+        prHead: currentHead,
+        failEndpoints: [],
+        nextId: 10503,
+        issueComments: [...injectedLookupFailure.state.issueComments, ...duplicateRecoveries],
+        commentReactions: [cleanSignal],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "set +e",
+        "ship_codex_signal_status; signal_rc=$?",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
+        "set -e",
+        "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.notEqual(conflictedRecovery.code, 0);
+    assert.match(conflictedRecovery.stdout,
+      /^signal_rc=1 budget_rc=1 status=FAILED reason=result_record_failed$/m,
+      "conflicting recovery receipts must produce the same fail-closed writer and budget verdict");
+    assert.equal(countPosts(conflictedRecovery), 0);
+    assert.equal(conflictedRecovery.state.prMerged, false,
+      "conflicting recovery evidence must keep the formal merge path closed");
+
+    const invalidRecoveryFixtures = [
+      ["missing superseded receipt", { supersedesCommentId: 999999 }],
+      ["different request", { requestId: 9497, supersedesCommentId: transientFailure.id }],
+      ["different head", { head: oldHead, supersedesCommentId: transientFailure.id }],
+      ["different base", { baseOid: oldBaseOid, supersedesCommentId: transientFailure.id }],
+    ];
+    for (const [name, recoveryOverrides] of invalidRecoveryFixtures) {
+      const invalidRecovery = appBudgetResult(recoveredAttempt, 99, {
+        id: 10501,
+        status: "CLEAN",
+        reason: "none",
+        blockingCount: 0,
+        findingDigest: "none",
+        ...recoveryOverrides,
+      });
+      const rejectedRecovery = await runResult(
+        {
+          ...injectedLookupFailure.state,
+          prHead: currentHead,
+          failEndpoints: [],
+          nextId: 10502,
+          issueComments: [...injectedLookupFailure.state.issueComments, invalidRecovery],
+          commentReactions: [cleanSignal],
+        },
+        [
+          ...codexReviewCoordinates,
+          "ship_codex_trigger",
+          "set +e",
+          "ship_codex_signal_status; signal_rc=$?",
+          `jhw_pr_app_snapshot codex ${currentHead}`,
+          "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
+          "set -e",
+          "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+          `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+        ].join("\n"),
+      );
+      assert.notEqual(rejectedRecovery.code, 0, name);
+      assert.match(rejectedRecovery.stdout,
+        /^signal_rc=1 budget_rc=1 status=FAILED reason=result_record_failed$/m,
+        name);
+      assert.equal(rejectedRecovery.state.prMerged, false, name);
+    }
+
+    for (const [name, liveState] of [
+      ["live head drift", { prHead: oldHead }],
+      ["live base drift", { prBaseOid: oldBaseOid }],
+    ]) {
+      const driftedRecovery = await runResult(
+        {
+          ...injectedLookupFailure.state,
+          ...liveState,
+          failEndpoints: [],
+          commentReactions: [cleanSignal],
+        },
+        [
+          ...codexReviewCoordinates,
+          "ship_codex_trigger",
+          "set +e",
+          "ship_codex_signal_status; signal_rc=$?",
+          `jhw_pr_app_snapshot codex ${currentHead}`,
+          "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
+          "set -e",
+          "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+          `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+        ].join("\n"),
+      );
+      assert.notEqual(driftedRecovery.code, 0, name);
+      assert.match(driftedRecovery.stdout,
+        /^signal_rc=1 budget_rc=0 status=FAILED reason=result_record_failed$/m,
+        name);
+      assert.equal(countPosts(driftedRecovery), 0, name);
+      assert.equal(driftedRecovery.state.prMerged, false, name);
+    }
+
+    const nonLookupFailureRun = await run(
+      baseState({
+        prHead: currentHead,
+        nextId: 10600,
+        issueComments: [
+          recoveredAttempt,
+          {
+            id: 10400,
+            actor: "chatgpt-codex-connector[bot]",
+            createdAt: "2026-08-29T00:03:00Z",
+            body: "You have reached your Codex usage limits for code reviews.",
+          },
+        ],
+      }),
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        "printf 'status=%s reason=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+      ].join("\n"),
+    );
+    assert.equal(nonLookupFailureRun.stdout, "status=FAILED reason=reviewer_response_failed\n");
+    assert.equal(countPosts(nonLookupFailureRun), 1,
+      "the official collector wrapper must record the non-recoverable reviewer failure");
+    const rejectedNonLookupRecovery = await runResult(
+      {
+        ...nonLookupFailureRun.state,
+        issueComments: nonLookupFailureRun.state.issueComments.filter((item) =>
+          item.actor !== "chatgpt-codex-connector[bot]"),
+        commentReactions: [cleanSignal],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "set +e",
+        "ship_codex_signal_status; signal_rc=$?",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
+        "set -e",
+        "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s summary=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\" \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.notEqual(rejectedNonLookupRecovery.code, 0);
+    assert.match(rejectedNonLookupRecovery.stdout,
+      /^signal_rc=1 budget_rc=0 status=FAILED reason=result_record_failed summary=attempts=1 completed=0 provider_failures=1/m);
+    assert.equal(countPosts(rejectedNonLookupRecovery), 0,
+      "a reviewer failure must not be overwritten by a later clean signal");
+    assert.equal(rejectedNonLookupRecovery.state.prMerged, false,
+      "a non-lookup failure must keep the formal merge path closed");
 
     assert.match(prText, /--approve-app-review/);
     assert.match(prText, /--override-app-review/);

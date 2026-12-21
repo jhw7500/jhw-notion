@@ -2247,13 +2247,9 @@ jhw_pr_app_comment_rows() {
     --jq '.[] | [.id, .user.login, .created_at, ((.body // "") | @base64)] | @tsv'
 }
 
-jhw_pr_app_budget_load() {
-  local reviewer="${1}" actor="${2}" raw parsed now_epoch
-  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending extra
-  now_epoch="$(ship_now_epoch)" || return 1
-  raw="$(jhw_pr_app_comment_rows 2>/dev/null)" || return 1
-  parsed="$(printf '%s\n' "$raw" | JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
-    JHW_APP_NOW_EPOCH="$now_epoch" JHW_APP_TIMEOUT_SECONDS="$(( SHIP_TIMEOUT_MIN * 60 ))" node -e '
+# Resolve the immutable attempt and its effective result before either consumer uses it.
+jhw_pr_app_ledger() {
+  node -e '
     const reviewer = process.env.JHW_APP_REVIEWER;
     const actor = process.env.JHW_APP_ACTOR;
     const pr = Number(process.env.JHW_APP_PR);
@@ -2272,13 +2268,28 @@ jhw_pr_app_budget_load() {
       };
       const comments = input.split(/\n/).filter(Boolean).map(line => {
         const fields = line.split("\t");
-        if (fields.length !== 4 || !/^[1-9][0-9]*$/.test(fields[0])) throw new Error("invalid comment row");
+        if (fields.length !== 4 || !/^[1-9][0-9]*$/.test(fields[0]) ||
+            !Number.isSafeInteger(Number(fields[0]))) throw new Error("invalid comment row");
         return { id: Number(fields[0]), actor: fields[1], createdAt: fields[2], body: decode(fields[3]) };
       }).filter(item => item.actor === actor);
       const attempts = new Map();
       const results = new Map();
+      const originals = new Map();
+      const rechecks = new Map();
+      const otherReviewerRequests = new Set();
+      const isLookupFailure = r => r.status === "FAILED" && r.reason === "signal_lookup_failed" &&
+        r.blocking_count === 0 && r.finding_digest === "none";
+      const isRecheckVerdict = r => r.reason === "none" && (
+        (r.status === "CLEAN" && r.blocking_count === 0 && r.finding_digest === "none") ||
+        (r.status === "FEEDBACK" && r.blocking_count > 0 && /^[0-9a-f]{64}$/.test(r.finding_digest))
+      );
       for (const item of comments) {
-        if (item.body.includes("<!-- jhw-pr:app-review-attempt:v1 -->")) {
+        const isAttempt = item.body.includes("<!-- jhw-pr:app-review-attempt:v1 -->");
+        const isResult = item.body.includes("<!-- jhw-pr:app-review-result:v1 -->");
+        if ((isAttempt && isResult) ||
+            isAttempt !== item.body.includes("<!-- jhw-pr:app-review-attempt-state:") ||
+            isResult !== item.body.includes("<!-- jhw-pr:app-review-result-state:")) throw new Error("incomplete ledger marker");
+        if (isAttempt) {
           const state = markerState(item.body, "jhw-pr:app-review-attempt-state");
           if (!state) throw new Error("invalid attempt state");
           if (state.reviewer !== reviewer) continue;
@@ -2291,24 +2302,78 @@ jhw_pr_app_budget_load() {
           if (!item.body.includes(requestMarker) || attempts.has(item.id)) throw new Error("invalid attempt marker");
           attempts.set(item.id, { ...item, state });
         }
-        if (item.body.includes("<!-- jhw-pr:app-review-result:v1 -->")) {
+        if (isResult) {
           const state = markerState(item.body, "jhw-pr:app-review-result-state");
           if (!state) throw new Error("invalid result state");
-          if (state.reviewer !== reviewer) continue;
+          if (state.reviewer !== reviewer) {
+            otherReviewerRequests.add(state.request_comment_id);
+            continue;
+          }
           if (state.schema !== 1 || state.pr !== pr ||
-              !Number.isInteger(state.request_comment_id) || state.request_comment_id < 1 ||
+              !Number.isSafeInteger(state.request_comment_id) || state.request_comment_id < 1 ||
               !["CLEAN", "FEEDBACK", "FAILED", "TRIGGER_FAILED", "TIMEOUT"].includes(state.status) ||
               !Number.isInteger(state.blocking_count) || state.blocking_count < 0 ||
               !(state.finding_digest === "none" || /^[0-9a-f]{64}$/.test(state.finding_digest)) ||
               !Number.isInteger(state.elapsed_seconds) || state.elapsed_seconds < 0) throw new Error("invalid result state");
-          if (results.has(state.request_comment_id)) throw new Error("duplicate result state");
-          results.set(state.request_comment_id, state);
+          const records = Object.hasOwn(state, "supersedes_comment_id") ? rechecks : originals;
+          if (records.has(state.request_comment_id)) throw new Error("duplicate result state");
+          records.set(state.request_comment_id, { id: item.id, state });
         }
       }
-      for (const [requestId, result] of results) {
-        const attempt = attempts.get(requestId);
-        if (!attempt || result.head !== attempt.state.head || result.base_oid !== attempt.state.base_oid ||
-            result.diff_hash !== attempt.state.diff_hash || result.snapshot !== attempt.state.snapshot) throw new Error("orphan result state");
+      const sameScope = (a, b) => a.head === b.head && a.base_oid === b.base_oid &&
+        a.diff_hash === b.diff_hash && a.snapshot === b.snapshot;
+      for (const id of otherReviewerRequests) {
+        if (attempts.has(id)) throw new Error("result reviewer mismatch");
+      }
+      for (const [id, original] of originals) {
+        const attempt = attempts.get(id);
+        if (!attempt || !sameScope(original.state, attempt.state)) throw new Error("orphan result state");
+        results.set(id, original.state);
+      }
+      for (const [id, recheck] of rechecks) {
+        const original = originals.get(id);
+        if (reviewer !== "codex" || !original || original.id <= id || !isLookupFailure(original.state) ||
+            recheck.state.supersedes_comment_id !== original.id || recheck.id <= original.id ||
+            !sameScope(original.state, recheck.state) || !isRecheckVerdict(recheck.state)) throw new Error("invalid recheck");
+        results.set(id, recheck.state);
+      }
+      if (process.argv[1] === "record") {
+        const id = Number(process.env.JHW_APP_REQUEST_ID);
+        const requests = comments.filter(item => item.id === id);
+        if (requests.length !== 1) throw new Error("request comment missing or ambiguous");
+        const request = requests[0];
+        const attempt = attempts.get(id);
+        const verdict = {
+          status: process.env.JHW_APP_STATUS, reason: process.env.JHW_APP_REASON,
+          blocking_count: Number(process.env.JHW_APP_BLOCKING_COUNT), finding_digest: process.env.JHW_APP_FINDING_DIGEST,
+        };
+        const collected = process.env.JHW_APP_COLLECTED === "true";
+        if (collected && (["CLEAN", "FEEDBACK"].includes(verdict.status) || isLookupFailure(verdict))) {
+          const marker = `<!-- jhw-pr:review-request reviewer=codex head=${process.env.JHW_APP_HEAD} base=${process.env.JHW_APP_BASE} -->`;
+          if (!request.body.includes(marker) || comments.filter(c => c.body.includes(marker)).length !== 1 ||
+              request.createdAt !== process.env.JHW_APP_REQUESTED_AT ||
+              (attempt && (attempt.state.head !== process.env.JHW_APP_HEAD || attempt.state.base_oid !== process.env.JHW_APP_BASE))) {
+            throw new Error("collector scope mismatch");
+          }
+        }
+        if (!attempt) {
+          if (request.body.includes("<!-- jhw-pr:app-review-attempt:v1 -->") || results.has(id)) throw new Error("request mismatch");
+          process.stdout.write("LEGACY");
+          return;
+        }
+        const existing = results.get(id);
+        if (existing && Object.keys(verdict).every(k => existing[k] === verdict[k])) {
+          if (rechecks.has(id) && (existing.head !== process.env.JHW_APP_HEAD ||
+              existing.base_oid !== process.env.JHW_APP_BASE)) throw new Error("recheck scope mismatch");
+          process.stdout.write(rechecks.has(id) ? "RECHECKED" : "EXISTING");
+          return;
+        }
+        if (existing && !(collected && reviewer === "codex" && !rechecks.has(id) &&
+            originals.get(id).id > id && isLookupFailure(existing) && isRecheckVerdict(verdict))) throw new Error("result conflict");
+        const state = attempt.state;
+        process.stdout.write(["CREATE", state.head, state.base_oid, state.diff_hash, state.snapshot,
+          request.createdAt, existing ? originals.get(id).id : "-"].join("\t"));
+        return;
       }
       let completed = 0;
       let providerFailures = 0;
@@ -2350,7 +2415,16 @@ jhw_pr_app_budget_load() {
       process.stdout.write([attempts.size, completed, providerFailures, timeouts, pending, remaining, novelty, elapsed,
         expiredPending.length > 0 ? expiredPending.join(",") : "-"].join("\t"));
     });
-  ')" || return 1
+  ' "${1}"
+}
+
+jhw_pr_app_budget_load() {
+  local reviewer="${1}" actor="${2}" raw parsed now_epoch
+  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending extra
+  now_epoch="$(ship_now_epoch)" || return 1
+  raw="$(jhw_pr_app_comment_rows 2>/dev/null)" || return 1
+  parsed="$(printf '%s\n' "$raw" | JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
+    JHW_APP_NOW_EPOCH="$now_epoch" JHW_APP_TIMEOUT_SECONDS="$(( SHIP_TIMEOUT_MIN * 60 ))" jhw_pr_app_ledger budget)" || return 1
   IFS=$'\t' read -r attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending extra <<<"$parsed"
   [[ "$attempts" =~ ^[0-9]+$ && "$completed" =~ ^[0-9]+$ && "$provider_failures" =~ ^[0-9]+$ &&
     "$timeouts" =~ ^[0-9]+$ && "$pending" =~ ^[0-9]+$ && "$remaining" =~ ^[0-9]+$ &&
@@ -2600,9 +2674,22 @@ $marker
   JHW_PR_APP_REQUEST_BASE_OID="$ROUND_BASE_OID"
 }
 
+jhw_pr_app_recheck_scope() {
+  local head base_oid
+  head="$("${JHW_PR_GH_BIN:-gh}" pr view "$PR" --repo "$REPO_NWO" --json headRefOid -q .headRefOid)" || return 1
+  base_oid="$("${JHW_PR_GH_BIN:-gh}" pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)" || return 1
+  [[ "$head" == "${1}" && "$base_oid" == "${2}" ]]
+}
+
 jhw_pr_record_app_review_result() {
+  (( $# == 6 )) || return 2
+  _jhw_pr_record_app_review_result "$@" false
+}
+
+_jhw_pr_record_app_review_result() {
   local reviewer="${1}" request_id="${2}" status="${3}" reason="${4}" blocking_count="${5}" finding_digest="${6}"
   local actor endpoint raw parsed action head base_oid diff_hash snapshot requested_at elapsed state_b64 body
+  local supersedes collected="${7}"
   [[ "$reviewer" != gemini-assist ]] || reviewer=gemini-code-assist
   [[ "$reviewer" == codex || "$reviewer" == gemini-code-assist ]] || return 2
   [[ "$request_id" =~ ^[1-9][0-9]*$ ]] || return 2
@@ -2614,61 +2701,29 @@ jhw_pr_record_app_review_result() {
   [[ "$actor" =~ ^[A-Za-z0-9-]+$ ]] || return 1
   endpoint="repos/$REPO_NWO/issues/$PR/comments?per_page=100"
   raw="$(jhw_pr_app_comment_rows 2>/dev/null)" || return 1
-  parsed="$(printf '%s\n' "$raw" | JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
-    JHW_APP_REQUEST_ID="$request_id" JHW_APP_STATUS="$status" JHW_APP_REASON="$reason" \
-    JHW_APP_BLOCKING_COUNT="$blocking_count" JHW_APP_FINDING_DIGEST="$finding_digest" node -e '
-      const reviewer = process.env.JHW_APP_REVIEWER;
-      const actor = process.env.JHW_APP_ACTOR;
-      const pr = Number(process.env.JHW_APP_PR);
-      const requestId = Number(process.env.JHW_APP_REQUEST_ID);
-      let input = "";
-      process.stdin.setEncoding("utf8");
-      process.stdin.on("data", chunk => input += chunk);
-      process.stdin.on("end", () => {
-        const decode = value => Buffer.from(value, "base64").toString("utf8");
-        const stateOf = (body, name) => {
-          const matches = [...body.matchAll(new RegExp(`<!-- ${name}:([A-Za-z0-9+/]+=*) -->`, "g"))];
-          if (matches.length !== 1) throw new Error("invalid state marker");
-          return JSON.parse(decode(matches[0][1]));
-        };
-        const comments = input.split(/\n/).filter(Boolean).map(line => {
-          const fields = line.split("\t");
-          if (fields.length !== 4) throw new Error("invalid row");
-          return { id: Number(fields[0]), actor: fields[1], createdAt: fields[2], body: decode(fields[3]) };
-        }).filter(item => item.actor === actor);
-        const requestComments = comments.filter(item => item.id === requestId);
-        if (requestComments.length !== 1) throw new Error("request comment missing");
-        const attempts = requestComments.filter(item => item.body.includes("<!-- jhw-pr:app-review-attempt:v1 -->"));
-        if (attempts.length === 0) { process.stdout.write("LEGACY"); return; }
-        if (attempts.length !== 1) throw new Error("request attempt ambiguous");
-        const attempt = attempts[0];
-        const state = stateOf(attempt.body, "jhw-pr:app-review-attempt-state");
-        if (state.schema !== 1 || state.reviewer !== reviewer || state.pr !== pr) throw new Error("request mismatch");
-        const matchingResults = comments.filter(item => item.body.includes("<!-- jhw-pr:app-review-result:v1 -->"))
-          .map(item => stateOf(item.body, "jhw-pr:app-review-result-state"))
-          .filter(result => result.request_comment_id === requestId);
-        if (matchingResults.length > 1) throw new Error("duplicate result");
-        if (matchingResults.length === 1) {
-          const result = matchingResults[0];
-          const same = result.status === process.env.JHW_APP_STATUS && result.reason === process.env.JHW_APP_REASON &&
-            result.blocking_count === Number(process.env.JHW_APP_BLOCKING_COUNT) && result.finding_digest === process.env.JHW_APP_FINDING_DIGEST;
-          if (!same) throw new Error("result conflict");
-          process.stdout.write("EXISTING");
-          return;
-        }
-        process.stdout.write(["CREATE", state.head, state.base_oid, state.diff_hash, state.snapshot, attempt.createdAt].join("\t"));
-      });
-    ' 2>/dev/null)" || return 1
+  # Only the collector can request a correction to an existing lookup failure.
+  local -x JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR"
+  local -x JHW_APP_REQUEST_ID="$request_id" JHW_APP_STATUS="$status" JHW_APP_REASON="$reason"
+  local -x JHW_APP_BLOCKING_COUNT="$blocking_count" JHW_APP_FINDING_DIGEST="$finding_digest"
+  local -x JHW_APP_COLLECTED="$collected" JHW_APP_HEAD="${ROUND_HEAD:-}" JHW_APP_BASE="${ROUND_BASE_OID:-}"
+  local -x JHW_APP_REQUESTED_AT="${SHIP_CODEX_REQUESTED_AT:-}"
+  parsed="$(jhw_pr_app_ledger record <<<"$raw")" || return 1
   [[ "$parsed" != EXISTING && "$parsed" != LEGACY ]] || return 0
-  IFS=$'\t' read -r action head base_oid diff_hash snapshot requested_at <<<"$parsed"
+  if [[ "$parsed" == RECHECKED ]]; then
+    jhw_pr_app_recheck_scope "$ROUND_HEAD" "$ROUND_BASE_OID"
+    return
+  fi
+  IFS=$'\t' read -r action head base_oid diff_hash snapshot requested_at supersedes <<<"$parsed"
   [[ "$action" == CREATE && "$head" =~ ^[0-9a-f]{40}$ && "$base_oid" =~ ^[0-9a-f]{40}$ &&
     "$diff_hash" =~ ^[0-9a-f]{64}$ && "$snapshot" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if [[ "$supersedes" != - ]]; then
+    [[ "$supersedes" =~ ^[1-9][0-9]*$ ]] || return 1
+    jhw_pr_app_recheck_scope "$head" "$base_oid" || return 1
+  fi
   elapsed="$(( $(ship_now_epoch) - $(ship_timestamp_epoch "$requested_at") ))" || return 1
   (( elapsed >= 0 )) || elapsed=0
-  state_b64="$(JHW_APP_REVIEWER="$reviewer" JHW_APP_PR="$PR" JHW_APP_REQUEST_ID="$request_id" \
-    JHW_APP_HEAD="$head" JHW_APP_BASE="$base_oid" JHW_APP_DIFF_HASH="$diff_hash" JHW_APP_SNAPSHOT="$snapshot" \
-    JHW_APP_STATUS="$status" JHW_APP_REASON="$reason" JHW_APP_BLOCKING_COUNT="$blocking_count" \
-    JHW_APP_FINDING_DIGEST="$finding_digest" JHW_APP_ELAPSED="$elapsed" node -e '
+  state_b64="$(JHW_APP_HEAD="$head" JHW_APP_BASE="$base_oid" JHW_APP_DIFF_HASH="$diff_hash" JHW_APP_SNAPSHOT="$snapshot" \
+    JHW_APP_ELAPSED="$elapsed" JHW_APP_SUPERSEDES="$supersedes" node -e '
       const state = {
         schema: 1, reviewer: process.env.JHW_APP_REVIEWER, pr: Number(process.env.JHW_APP_PR),
         request_comment_id: Number(process.env.JHW_APP_REQUEST_ID), head: process.env.JHW_APP_HEAD,
@@ -2677,11 +2732,17 @@ jhw_pr_record_app_review_result() {
         reason: process.env.JHW_APP_REASON, blocking_count: Number(process.env.JHW_APP_BLOCKING_COUNT),
         finding_digest: process.env.JHW_APP_FINDING_DIGEST, elapsed_seconds: Number(process.env.JHW_APP_ELAPSED),
       };
+      if (process.env.JHW_APP_SUPERSEDES !== "-") state.supersedes_comment_id = Number(process.env.JHW_APP_SUPERSEDES);
       process.stdout.write(Buffer.from(JSON.stringify(state)).toString("base64"));
     ')" || return 1
   body="<!-- jhw-pr:app-review-result:v1 -->
 <!-- jhw-pr:app-review-result-state:$state_b64 -->"
   "${JHW_PR_GH_BIN:-gh}" api "$endpoint" -X POST -f "body=$body" --jq '[.id, .created_at] | @tsv' >/dev/null || return 1
+  if [[ "$supersedes" != - ]]; then
+    raw="$(jhw_pr_app_comment_rows)" || return 1
+    [[ "$(jhw_pr_app_ledger record <<<"$raw")" == RECHECKED ]] || return 1
+    jhw_pr_app_recheck_scope "$head" "$base_oid" || return 1
+  fi
 }
 
 ship_write_codex_trigger_state() {
@@ -3648,9 +3709,9 @@ ship_codex_signal_status() {
       fi
       reason="${SHIP_CODEX_REVIEW_REASON:-}"
       [[ -n "$reason" ]] || reason=none
-      jhw_pr_record_app_review_result codex "$SHIP_CODEX_REQUEST_COMMENT_ID" \
+      _jhw_pr_record_app_review_result codex "$SHIP_CODEX_REQUEST_COMMENT_ID" \
         "$SHIP_CODEX_REVIEW_STATUS" "$reason" "${SHIP_CODEX_BLOCKING_COUNT:-0}" \
-        "${SHIP_CODEX_FINDING_DIGEST:-none}" || {
+        "${SHIP_CODEX_FINDING_DIGEST:-none}" true || {
           SHIP_CODEX_REVIEW_STATUS=FAILED
           SHIP_CODEX_REVIEW_REASON=result_record_failed
           return 1
@@ -3893,7 +3954,7 @@ esac
 ```
 <!-- pr-round-contract: execute:end -->
 
-`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 한 번만 append한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. blocker가 0이면 `STOP_RECOMMENDED`로 추가 리뷰보다 PR 진행을 권고한다.
+`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 기록한다. Codex의 최초 `FAILED/signal_lookup_failed`(blocker 0) 뒤에는 같은 요청을 `ship_codex_signal_status`로 다시 조회한다. 수집기가 같은 요청·HEAD·base에서 CLEAN 또는 FEEDBACK을 확인하면 최초 결과 댓글 ID를 `supersedes_comment_id`로 참조하는 결과를 한 번 덧붙인다. 기록기와 예산 판독기는 이 두 댓글을 요청 하나의 최종 결과로 계산한다. 같은 판정은 재사용하고, 원본이 없거나 결과가 충돌하면 머지를 차단한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. blocker가 0이면 `STOP_RECOMMENDED`로 추가 리뷰보다 PR 진행을 권고한다.
 
 Codex 행은 다음 App을 요청하기 전에 request comment ID·요청 시각·head·base OID를 Codex 폴링 및 라운드 상태에 즉시 복사하므로 Gemini 결과가 generic 변수를 덮어써도 좌표가 유지된다. 같은 head라도 base OID가 바뀌면 기존 요청과 결과를 재사용하지 않으며 poll과 merge가 모두 scope drift로 실패한다. `eyes`는 요청 시작 확인일 뿐이라 PENDING이며, current-head review/inline comment 또는 요청 이후 `+1`만 terminal 신호다. PR 루트 reaction은 요청 좌표가 없으므로 요청 시각보다 엄격히 나중인 초만 인정하고, 정확한 요청 댓글 endpoint의 reaction은 같은 초도 그 요청에 귀속한다. inline comment는 `commit_id`와 `original_commit_id`가 모두 현재 HEAD여야 하므로 과거 diff에서 재매핑된 코멘트는 무시한다. 중앙 workflow가 `UNAVAILABLE`이면 보고하고 다른 planned reviewer를 계속하되, 유예 안에 run이 없거나 모호한 같은-head run은 `TRIGGER_FAILED`다. 시작된 run이 `SHIP_TIMEOUT_MIN`을 넘기면 `TIMEOUT`이다.
 
