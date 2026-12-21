@@ -2280,7 +2280,7 @@ jhw_pr_app_ledger() {
       const isLookupFailure = r => r.status === "FAILED" && r.reason === "signal_lookup_failed" &&
         r.blocking_count === 0 && r.finding_digest === "none";
       const isRecheckVerdict = r => r.reason === "none" && (
-        (r.status === "CLEAN" && r.blocking_count === 0 && r.finding_digest === "none") ||
+        (["CLEAN", "FEEDBACK"].includes(r.status) && r.blocking_count === 0 && r.finding_digest === "none") ||
         (r.status === "FEEDBACK" && r.blocking_count > 0 && /^[0-9a-f]{64}$/.test(r.finding_digest))
       );
       for (const item of comments) {

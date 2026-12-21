@@ -4297,6 +4297,41 @@ async function main() {
       transientFailure.id,
     );
 
+    for (const source of ["issueReactions", "commentReactions"]) {
+      for (const content of ["-1", "confused"]) {
+        const label = `${source} ${content}`;
+        const observed = await runResult({
+          ...injectedLookupFailure.state,
+          failEndpoints: [],
+          [source]: [{ ...cleanSignal, content }],
+        }, [
+          "set -e",
+          ...codexReviewCoordinates,
+          "for poll in first retry; do",
+          "  ship_codex_trigger",
+          "  ship_codex_signal_status",
+          '  echo "$poll=$SHIP_CODEX_REVIEW_STATUS"',
+          "done",
+          `jhw_pr_app_snapshot codex ${currentHead}`,
+          "jhw_pr_app_budget_load codex jhw7500",
+          'echo "$JHW_PR_APP_BUDGET_SUMMARY"',
+          `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+        ].join("\n"));
+        assert.match(observed.stdout, /^first=FEEDBACK\nretry=FEEDBACK\nattempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/m, label);
+        assert.equal(observed.code, 1, label);
+        assert.match(observed.stderr, /PR reviewer is not CLEAN: codex=FEEDBACK/, label);
+        assert.equal(observed.state.prMerged, false, label);
+        assert.equal(countPosts(observed), 1, label);
+        assert.deepEqual(observed.state.issueComments.slice(0, -1), injectedLookupFailure.state.issueComments, label);
+        const result = appBudgetResultState(observed.state.issueComments.at(-1));
+        assert.equal(result.supersedes_comment_id, transientFailure.id, label);
+        assert.equal(result.request_comment_id, recoveredAttempt.id, label);
+        assert.equal(result.status, "FEEDBACK", label);
+        assert.equal(result.blocking_count, 0, label);
+        assert.equal(result.finding_digest, "none", label);
+      }
+    }
+
     const duplicateRecoveries = [
       appBudgetResult(recoveredAttempt, 97, {
         id: 10501,
@@ -4344,6 +4379,8 @@ async function main() {
       "conflicting recovery evidence must keep the formal merge path closed");
 
     const invalidRecoveryFixtures = [
+      ["FEEDBACK digest without blockers", { status: "FEEDBACK", findingDigest: "a".repeat(64), supersedesCommentId: transientFailure.id }],
+      ["FEEDBACK blockers without digest", { status: "FEEDBACK", blockingCount: 1, supersedesCommentId: transientFailure.id }],
       ["missing superseded receipt", { supersedesCommentId: 999999 }],
       ["different request", { requestId: 9497, supersedesCommentId: transientFailure.id }],
       ["different head", { head: oldHead, supersedesCommentId: transientFailure.id }],
