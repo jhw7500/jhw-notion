@@ -34,6 +34,9 @@ const startEpoch = Date.parse(roundStartedAt) / 1000;
 const requestEpoch = Date.parse(requestCreatedAt) / 1000;
 const appBudgetDiff = "diff --git a/file b/file\n+review budget change\n";
 const appBudgetDiffHash = createHash("sha256").update(appBudgetDiff).digest("hex");
+const appBudgetSnapshot = createHash("sha256").update([
+  "v1", "example/repo", "42", "codex", currentHead, currentBaseOid, appBudgetDiffHash,
+].join("\0")).digest("hex");
 const validPrBody = [
   "### Contract version",
   "v1",
@@ -1378,6 +1381,30 @@ function appBudgetHistory(completed, options = {}) {
     }));
   }
   return comments;
+}
+
+function directCodexMergeComments() {
+  const attempt = appBudgetAttempt(120, {
+    id: 9200,
+    head: currentHead,
+    baseOid: currentBaseOid,
+    diffHash: appBudgetDiffHash,
+    snapshot: appBudgetSnapshot,
+  });
+  return [attempt, appBudgetResult(attempt, 120, {
+    id: 10200,
+    status: "CLEAN",
+    reason: "none",
+    blockingCount: 0,
+    findingDigest: "none",
+  })];
+}
+
+function withDirectCodexReceipt(state = {}) {
+  return {
+    ...state,
+    issueComments: [...directCodexMergeComments(), ...(state.issueComments || [])],
+  };
 }
 
 async function main() {
@@ -4146,7 +4173,7 @@ async function main() {
       head: currentHead,
       baseOid: currentBaseOid,
       diffHash: appBudgetDiffHash,
-      snapshot: "8".repeat(64),
+      snapshot: appBudgetSnapshot,
     });
     recoveredAttempt.createdAt = requestCreatedAt;
     const codexReviewCoordinates = [
@@ -4181,7 +4208,7 @@ async function main() {
         head: currentHead,
         base_oid: currentBaseOid,
         diff_hash: appBudgetDiffHash,
-        snapshot: "8".repeat(64),
+        snapshot: appBudgetSnapshot,
         status: "FAILED",
         reason: "signal_lookup_failed",
         blocking_count: 0,
@@ -4232,7 +4259,7 @@ async function main() {
     assert.notEqual(secondRacedCorrection.id, firstRacedCorrection.id,
       "GitHub assigns the two concurrent POSTs distinct comment identities");
 
-    const duplicateCorrectionRace = await run(
+    const duplicateCorrectionRace = await runResult(
       {
         ...correctionRacePreState,
         nextId: secondRacedCorrection.id + 1,
@@ -4256,8 +4283,9 @@ async function main() {
       /^status=CLEAN budget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/m);
     assert.equal(countPosts(duplicateCorrectionRace), 0,
       "rereading the same raced correction must not append a third result");
-    assert.equal(duplicateCorrectionRace.state.prMerged, true,
-      "same validated raced corrections must retain the formal reviewed-head merge path");
+    assert.notEqual(duplicateCorrectionRace.code, 0);
+    assert.equal(duplicateCorrectionRace.state.prMerged, false,
+      "same validated raced corrections remain one budget verdict but lack a shared final authority for auto merge");
 
     const invalidDuplicateIdentity = await runResult(
       {
@@ -4281,7 +4309,7 @@ async function main() {
     assert.equal(invalidDuplicateIdentity.state.prMerged, false,
       "matching correction payloads with a repeated GitHub comment identity must fail closed");
 
-    const recoveredClean = await run(
+    const recoveredClean = await runResult(
       {
         ...injectedLookupFailure.state,
         prHead: currentHead,
@@ -4308,8 +4336,9 @@ async function main() {
       "a successful recheck must replace the transient failure only in the effective budget verdict");
     assert.equal(countPosts(recoveredClean), 1,
       "rechecking and rereading one request must append one recovery receipt without posting another request");
-    assert.equal(recoveredClean.state.prMerged, true,
-      "the formal reviewed-head merge path must accept the recovered CLEAN verdict");
+    assert.notEqual(recoveredClean.code, 0);
+    assert.equal(recoveredClean.state.prMerged, false,
+      "a recovered CLEAN remains effective for budget accounting but cannot authorize auto merge without shared final authority");
     assert.equal(
       recoveredClean.state.issueComments.find((item) => item.id === transientFailure.id)?.body,
       transientFailure.body,
@@ -4319,6 +4348,98 @@ async function main() {
     assert.equal(cleanRecoveryState.supersedes_comment_id, transientFailure.id);
     assert.ok(recoveredClean.state.issueComments.at(-1).id > transientFailure.id,
       "a recovery receipt must be newer than the transient failure it supersedes");
+
+    const latestRecoveredBudgetTriplet = [
+      { ...recoveredAttempt, createdAt: "2026-08-29T00:20:00Z" },
+      { ...transientFailure, createdAt: "2026-08-29T00:21:00Z" },
+      { ...recoveredClean.state.issueComments.at(-1), createdAt: "2026-08-29T00:22:00Z" },
+    ];
+
+    const twoDirectThenRecovered = [
+      ...appBudgetHistory(2),
+      ...latestRecoveredBudgetTriplet,
+    ];
+    const fourthAfterRecoveredClean = await run(
+      baseState({ issueComments: twoDirectThenRecovered }),
+      [
+        "set +e",
+        `jhw_pr_app_budget_gate codex jhw7500 ${currentHead}`,
+        "rc=$?",
+        "set -e",
+        "printf 'rc=%s status=%s reason=%s completed=%s latest=%s\\n' \"$rc\" \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_REQUEST_REASON\" \"$JHW_PR_APP_COMPLETED\" \"$JHW_PR_APP_LATEST_NORMAL_STATUS\"",
+      ].join("\n"),
+    );
+    assert.equal(countPosts(fourthAfterRecoveredClean), 0);
+    assert.match(fourthAfterRecoveredClean.stdout,
+      /^rc=4 status=APPROVAL_REQUIRED reason=app_review_approval_required completed=3 latest=CLEAN$/m,
+      "a third completed recovered CLEAN must preserve the budget count without recommending PR progress");
+
+    const threeDirectThenRecovered = [
+      ...appBudgetHistory(3),
+      ...latestRecoveredBudgetTriplet,
+    ];
+    const fifthAfterRecoveredClean = await run(
+      baseState({ issueComments: threeDirectThenRecovered }),
+      [
+        "set +e",
+        `jhw_pr_app_budget_gate codex jhw7500 ${currentHead}`,
+        "rc=$?",
+        "set -e",
+        "printf 'rc=%s status=%s reason=%s completed=%s token=%s\\n' \"$rc\" \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_REQUEST_REASON\" \"$JHW_PR_APP_COMPLETED\" \"$JHW_PR_APP_APPROVAL_TOKEN\"",
+      ].join("\n"),
+    );
+    assert.equal(countPosts(fifthAfterRecoveredClean), 0);
+    assert.match(fifthAfterRecoveredClean.stdout,
+      /^rc=4 status=APPROVAL_REQUIRED reason=app_review_approval_required completed=4 token=app-review-approve-v1-[0-9a-f]{64}$/m,
+      "a fourth completed recovered CLEAN must retain the standard approval boundary");
+    const recoveredApprovalToken = fifthAfterRecoveredClean.stdout.match(/token=(app-review-approve-v1-[0-9a-f]{64})/)?.[1];
+    assert.ok(recoveredApprovalToken);
+    const approvedAfterRecoveredClean = await run(
+      baseState({ issueComments: threeDirectThenRecovered }),
+      [
+        `jhw_pr_app_budget_gate codex jhw7500 ${currentHead}`,
+        "printf 'status=%s level=%s completed=%s\\n' \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_APPROVAL_LEVEL\" \"$JHW_PR_APP_COMPLETED\"",
+      ].join("\n"),
+      { JHW_PR_APP_REVIEW_APPROVAL: `codex:${recoveredApprovalToken}` },
+    );
+    assert.equal(countPosts(approvedAfterRecoveredClean), 0);
+    assert.match(approvedAfterRecoveredClean.stdout, /^status=ALLOWED level=standard completed=4$/m,
+      "standard approval must still authorize the budget gate after a recovered fourth completion");
+
+    const fourDirectThenRecovered = [
+      ...appBudgetHistory(4),
+      ...latestRecoveredBudgetTriplet,
+    ];
+    const sixthAfterRecoveredClean = await run(
+      baseState({ issueComments: fourDirectThenRecovered }),
+      [
+        "set +e",
+        `jhw_pr_app_budget_gate codex jhw7500 ${currentHead}`,
+        "rc=$?",
+        "set -e",
+        "printf 'rc=%s status=%s reason=%s completed=%s token=%s\\n' \"$rc\" \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_REQUEST_REASON\" \"$JHW_PR_APP_COMPLETED\" \"$JHW_PR_APP_OVERRIDE_TOKEN\"",
+      ].join("\n"),
+    );
+    assert.equal(countPosts(sixthAfterRecoveredClean), 0);
+    assert.match(sixthAfterRecoveredClean.stdout,
+      /^rc=4 status=OVERRIDE_REQUIRED reason=app_review_override_required completed=5 token=app-review-override-v1-[0-9a-f]{64}$/m,
+      "five completions must require the existing override even when the latest one is a recovered CLEAN");
+    const recoveredOverrideToken = sixthAfterRecoveredClean.stdout.match(/token=(app-review-override-v1-[0-9a-f]{64})/)?.[1];
+    assert.ok(recoveredOverrideToken);
+    const overriddenAfterRecoveredClean = await run(
+      baseState({ issueComments: fourDirectThenRecovered }),
+      [
+        `jhw_pr_app_budget_gate codex jhw7500 ${currentHead}`,
+        "printf 'status=%s level=%s completed=%s\\n' \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_APPROVAL_LEVEL\" \"$JHW_PR_APP_COMPLETED\"",
+      ].join("\n"),
+      {
+        JHW_PR_APP_REVIEW_OVERRIDE: `codex:${recoveredOverrideToken}`,
+        JHW_PR_APP_REVIEW_OVERRIDE_REASON: "재현된 복구 판정을 독립 확인한다",
+      },
+    );
+    assert.equal(countPosts(overriddenAfterRecoveredClean), 0);
+    assert.match(overriddenAfterRecoveredClean.stdout, /^status=ALLOWED level=override completed=5$/m,
+      "the existing reason-bound override must remain usable after a recovered fifth completion");
 
     const existingClean = appBudgetResult(recoveredAttempt, 95, {
       id: 10510,
@@ -4352,7 +4473,49 @@ async function main() {
     assert.equal(existingReceiptMerge.state.prMerged, true,
       "the writer, budget reader, and formal merge path must retain the existing v1 CLEAN verdict");
 
-    const legacyReceiptMerge = await run(
+    const staleDirectAttempt = appBudgetAttempt(121, {
+      id: 9511,
+      head: currentHead,
+      baseOid: currentBaseOid,
+      diffHash: appBudgetDiffHash,
+      snapshot: "9".repeat(64),
+    });
+    const staleDirectClean = appBudgetResult(staleDirectAttempt, 121, {
+      id: 10511,
+      status: "CLEAN",
+      reason: "none",
+      blockingCount: 0,
+      findingDigest: "none",
+    });
+    const directFeedback = appBudgetResult(recoveredAttempt, 122, {
+      id: 10512,
+      status: "FEEDBACK",
+      reason: "none",
+      blockingCount: 1,
+      findingDigest: "a".repeat(64),
+    });
+    for (const [label, state] of [
+      ["stale direct CLEAN", baseState({ prHead: currentHead, issueComments: [staleDirectAttempt, staleDirectClean] })],
+      ["direct FEEDBACK passed as CLEAN", baseState({ prHead: currentHead, issueComments: [recoveredAttempt, directFeedback] })],
+      ["conflicting direct results", baseState({
+        prHead: currentHead,
+        issueComments: [recoveredAttempt, existingClean, { ...existingClean, id: existingClean.id + 1 }],
+      })],
+      ["unreadable receipt ledger", baseState({
+        prHead: currentHead,
+        issueComments: [recoveredAttempt, existingClean],
+        failEndpoints: ["/issues/42/comments?"],
+      })],
+    ]) {
+      const denied = await runResult(
+        state,
+        `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+      );
+      assert.notEqual(denied.code, 0, label);
+      assert.equal(denied.state.prMerged, false, `${label} must fail closed at the formal merge entry point`);
+    }
+
+    const legacyReceiptMerge = await runResult(
       baseState({
         prHead: currentHead,
         issueComments: [{ id: 9493, actor: "jhw7500", createdAt: requestCreatedAt, body: requestBody }],
@@ -4368,8 +4531,9 @@ async function main() {
     );
     assert.equal(countPosts(legacyReceiptMerge), 0,
       "legacy requests without App budget receipts must remain readable without backfilling a result");
-    assert.equal(legacyReceiptMerge.state.prMerged, true,
-      "the formal merge path must preserve legacy clean-request compatibility");
+    assert.notEqual(legacyReceiptMerge.code, 0);
+    assert.equal(legacyReceiptMerge.state.prMerged, false,
+      "a legacy marker-only CLEAN remains readable but cannot prove shared final authority for auto merge");
 
     const recoveredFeedback = await runResult(
       {
@@ -4902,6 +5066,18 @@ async function main() {
       "explicit review must not merge when no reviewer reached CLEAN");
     assert.equal(emptyReviewMerge.state.prMerged, false);
 
+    const unbackedCodexClean = await runResult(
+      baseState({ prHead: currentHead }),
+      [
+        "ROUND_EXPECTED_REVIEWERS=codex; ROUND_PLANNED_REVIEWERS=codex",
+        "export ROUND_EXPECTED_REVIEWERS ROUND_PLANNED_REVIEWERS",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+      ].join("\n"),
+    );
+    assert.notEqual(unbackedCodexClean.code, 0,
+      "a caller-supplied Codex CLEAN without an ordinary v1 result receipt must fail closed");
+    assert.equal(unbackedCodexClean.state.prMerged, false);
+
     const anonymousManagedStatus = await runResult(
       baseState({ prHead: currentHead }),
       `ROUND_EXPECTED_REVIEWERS=gemini; export ROUND_EXPECTED_REVIEWERS; jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request CLEAN`,
@@ -4997,7 +5173,7 @@ async function main() {
     assert.equal(autoDisabledMerge.state.prMerged, false);
 
     const atomicMerge = await run(
-      baseState({ prHead: currentHead, prHeadRefName: "feature/reviewed-head" }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, prHeadRefName: "feature/reviewed-head" })),
       `ROUND_EXPECTED_REVIEWERS=$'codex\nclaude'; ROUND_PLANNED_REVIEWERS="$ROUND_EXPECTED_REVIEWERS"; export ROUND_EXPECTED_REVIEWERS ROUND_PLANNED_REVIEWERS; jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN claude=CLEAN`,
     );
     assert.equal(atomicMerge.state.prMerged, true);
@@ -5025,7 +5201,7 @@ async function main() {
     assert.equal(atomicMerge.state.remoteBranchDeleted, true);
 
     const taskRetainedMerge = await run(
-      baseState({ prHead: currentHead }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead })),
       `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
     );
     assert.equal(taskRetainedMerge.state.prMerged, true);
@@ -5034,7 +5210,7 @@ async function main() {
     assert.match(taskRetainedMerge.stdout, /head branch retained for completion evidence/);
 
     const explicitlyRetainedMerge = await run(
-      baseState({ prHead: currentHead, prHeadRefName: "feature/task-evidence" }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, prHeadRefName: "feature/task-evidence" })),
       `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true; export JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK; ${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
     );
     assert.equal(explicitlyRetainedMerge.state.prMerged, true);
@@ -5063,7 +5239,7 @@ async function main() {
         args.includes(":refs/heads/task/f28bfecee9de-jhw7500-jhw-notion-99"));
 
     const delayedConfirmation = await run(
-      baseState({ prHead: currentHead, mergeConfirmDelayPolls: 2 }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, mergeConfirmDelayPolls: 2 })),
       mergeAndReport,
     );
     assert.notEqual(delayedConfirmation.state.remoteBranchDeleted, true,
@@ -5074,7 +5250,7 @@ async function main() {
       [["sleep", "3"], ["sleep", "3"]]);
 
     const rejectedCleanup = await run(
-      baseState({ prHead: currentHead, prHeadRefName: "feature/reviewed-head", failBranchDelete: true }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, prHeadRefName: "feature/reviewed-head", failBranchDelete: true })),
       mergeAndReport,
     );
     assert.equal(rejectedCleanup.state.prMerged, true);
@@ -5089,7 +5265,7 @@ async function main() {
       ["GitHub merge state is unavailable", { failMergeConfirmQuery: true }],
       ["GitHub records a different merge commit", { confirmedMergeCommit: "f".repeat(40) }],
     ]) {
-      const unconfirmed = await run(baseState({ prHead: currentHead, ...overrides }), mergeAndReport);
+      const unconfirmed = await run(baseState(withDirectCodexReceipt({ prHead: currentHead, ...overrides })), mergeAndReport);
       assert.match(unconfirmed.stdout, new RegExp(`^rc=4 delete=RETAINED commit=${mergeCommit}$`, "m"),
         `${name} must not be reported as a completed merge`);
       assert.equal(unconfirmed.state.prBaseOid, mergeCommit,
@@ -5180,7 +5356,7 @@ async function main() {
     }
 
     const mergeRace = await runResult(
-      baseState({ prHead: currentHead, headBeforeAtomicPush: oldHead }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, headBeforeAtomicPush: oldHead })),
       `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
     );
     assert.notEqual(mergeRace.code, 0,
@@ -5196,7 +5372,7 @@ async function main() {
     assert.equal(baseOidMergeRace.state.prMerged, false);
 
     const baseOidAtMergeRace = await runResult(
-      baseState({ prHead: currentHead, baseOidBeforeAtomicPush: oldBaseOid }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, baseOidBeforeAtomicPush: oldBaseOid })),
       `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
     );
     assert.notEqual(baseOidAtMergeRace.code, 0,
@@ -5205,7 +5381,7 @@ async function main() {
       "the merge path must bind the reviewed base OID atomically");
 
     const staleMergeRef = await runResult(
-      baseState({ prHead: currentHead, mergeParents: [currentBaseOid, oldHead] }),
+      baseState(withDirectCodexReceipt({ prHead: currentHead, mergeParents: [currentBaseOid, oldHead] })),
       `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
     );
     assert.equal(staleMergeRef.code, 3,
@@ -5223,7 +5399,7 @@ async function main() {
       }],
     ]) {
       const unsafeAtomicRemote = await runResult(
-        baseState({ prHead: currentHead, ...overrides }),
+        baseState(withDirectCodexReceipt({ prHead: currentHead, ...overrides })),
         `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
       );
       assert.notEqual(unsafeAtomicRemote.code, 0, `${name} must fail closed`);
@@ -7265,10 +7441,10 @@ async function main() {
     });
     const opencodeRun = workflowRun({ id: 9951, name: "OpenCode Auto PR Review" });
     const opencodeMerge = (reviewers, rows) => runResult(
-      baseState({
+      baseState(withDirectCodexReceipt({
         prHead: currentHead, runs: [opencodeRun],
         issueComments: [opencodeSticky(reviewers.reason ? { reason: reviewers.reason } : {})],
-      }),
+      })),
       [
         roundPlan(reviewers.expected),
         "ship_opencode_provider_failure 9951 1 || true",
@@ -7369,10 +7545,10 @@ async function main() {
       result.state.issueComments.filter((item) => (item.body || "").includes(exclusionMarker));
     const exclusionMerge = ({ expected = "codex\\ngemini", runs = [workflowRun()], before = "", rows = "codex=CLEAN", state = {} } = {}) =>
       runResult(
-        baseState({
+        baseState(withDirectCodexReceipt({
           prHead: currentHead, runs, issueComments: [geminiSticky()],
           providerErrorArtifacts: geminiArtifacts(geminiErrors.provider_overloaded), ...state,
-        }),
+        })),
         [
           roundPlan(expected),
           "ship_gemini_provider_failure 9901 1 || true",
@@ -7482,10 +7658,10 @@ async function main() {
     ], "the exclusion comment must be posted once per head");
 
     const twoExcluded = await runResult(
-      baseState({
+      baseState(withDirectCodexReceipt({
         prHead: currentHead, runs: [workflowRun(), opencodeRun], issueComments: [geminiSticky(), opencodeSticky()],
         providerErrorArtifacts: geminiArtifacts(geminiErrors.provider_overloaded),
-      }),
+      })),
       [
         roundPlan("codex\\ngemini\\nopencode"),
         "ship_gemini_provider_failure 9901 1",
