@@ -3955,6 +3955,31 @@ async function main() {
     const approvalToken = fourthBlocked.stdout.match(/token=(app-review-approve-v1-[0-9a-f]{64})/)?.[1];
     assert.ok(approvalToken);
 
+    const thirdZeroBlockerFeedbackAttempt = appBudgetAttempt(3);
+    const threeCompletedLatestZeroBlockerFeedback = [
+      ...appBudgetHistory(2),
+      thirdZeroBlockerFeedbackAttempt,
+      appBudgetResult(thirdZeroBlockerFeedbackAttempt, 3, {
+        status: "FEEDBACK",
+        blockingCount: 0,
+        findingDigest: "none",
+      }),
+    ];
+    const fourthAfterZeroBlockerFeedback = await run(
+      baseState({ issueComments: threeCompletedLatestZeroBlockerFeedback }),
+      [
+        "set +e",
+        `jhw_pr_request_app_review codex ${currentHead}`,
+        "rc=$?",
+        "set -e",
+        "printf 'rc=%s status=%s reason=%s token=%s\\n' \"$rc\" \"$JHW_PR_APP_BUDGET_STATUS\" \"$JHW_PR_APP_REQUEST_REASON\" \"$JHW_PR_APP_APPROVAL_TOKEN\"",
+      ].join("\n"),
+    );
+    assert.equal(countPosts(fourthAfterZeroBlockerFeedback), 0);
+    assert.match(fourthAfterZeroBlockerFeedback.stdout,
+      /^rc=4 status=APPROVAL_REQUIRED reason=app_review_approval_required token=app-review-approve-v1-[0-9a-f]{64}$/m,
+      "a latest completed FEEDBACK verdict needs approval even when its normalized blocker count is zero");
+
     const threeCompletedWithoutBlockers = appBudgetHistory(3);
     const fourthNotWorthwhile = await run(
       baseState({ issueComments: threeCompletedWithoutBlockers }),
@@ -4173,6 +4198,89 @@ async function main() {
       content: "+1",
       createdAt: "2026-08-29T00:03:00Z",
     };
+    const correctionWriterCommand = [
+      ...codexReviewCoordinates,
+      "ship_codex_trigger",
+      "ship_codex_signal_status",
+    ].join("\n");
+    const correctionRacePreState = {
+      ...injectedLookupFailure.state,
+      prHead: currentHead,
+      failEndpoints: [],
+      nextId: 10501,
+      commentReactions: [cleanSignal],
+    };
+    const [firstCorrectionWriter, secondCorrectionWriter] = [
+      await run(correctionRacePreState, correctionWriterCommand),
+      await run(correctionRacePreState, correctionWriterCommand, {
+        SHIP_NOW_EPOCH: String(startEpoch + 120),
+      }),
+    ];
+    assert.equal(countPosts(firstCorrectionWriter), 1);
+    assert.equal(countPosts(secondCorrectionWriter), 1);
+    const firstRacedCorrection = firstCorrectionWriter.state.issueComments.at(-1);
+    const secondRacedCorrection = {
+      ...secondCorrectionWriter.state.issueComments.at(-1),
+      id: firstRacedCorrection.id + 1,
+    };
+    const { elapsed_seconds: firstElapsed, ...firstCorrectionVerdict } = appBudgetResultState(firstRacedCorrection);
+    const { elapsed_seconds: secondElapsed, ...secondCorrectionVerdict } = appBudgetResultState(secondRacedCorrection);
+    assert.deepEqual(secondCorrectionVerdict, firstCorrectionVerdict,
+      "both official writers must independently produce the same validated correction verdict");
+    assert.ok(secondElapsed > firstElapsed,
+      "the duplicate correction race must tolerate independently measured elapsed times");
+    assert.notEqual(secondRacedCorrection.id, firstRacedCorrection.id,
+      "GitHub assigns the two concurrent POSTs distinct comment identities");
+
+    const duplicateCorrectionRace = await run(
+      {
+        ...correctionRacePreState,
+        nextId: secondRacedCorrection.id + 1,
+        issueComments: [
+          ...injectedLookupFailure.state.issueComments,
+          secondRacedCorrection,
+          firstRacedCorrection,
+        ],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500",
+        "printf 'status=%s budget=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.match(duplicateCorrectionRace.stdout,
+      /^status=CLEAN budget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/m);
+    assert.equal(countPosts(duplicateCorrectionRace), 0,
+      "rereading the same raced correction must not append a third result");
+    assert.equal(duplicateCorrectionRace.state.prMerged, true,
+      "same validated raced corrections must retain the formal reviewed-head merge path");
+
+    const invalidDuplicateIdentity = await runResult(
+      {
+        ...correctionRacePreState,
+        issueComments: [
+          ...injectedLookupFailure.state.issueComments,
+          firstRacedCorrection,
+          { ...secondRacedCorrection, id: firstRacedCorrection.id },
+        ],
+      },
+      [
+        ...codexReviewCoordinates,
+        "ship_codex_trigger",
+        "ship_codex_signal_status",
+        `jhw_pr_app_snapshot codex ${currentHead}`,
+        "jhw_pr_app_budget_load codex jhw7500",
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+      ].join("\n"),
+    );
+    assert.notEqual(invalidDuplicateIdentity.code, 0);
+    assert.equal(invalidDuplicateIdentity.state.prMerged, false,
+      "matching correction payloads with a repeated GitHub comment identity must fail closed");
+
     const recoveredClean = await run(
       {
         ...injectedLookupFailure.state,
@@ -4332,51 +4440,70 @@ async function main() {
       }
     }
 
-    const duplicateRecoveries = [
-      appBudgetResult(recoveredAttempt, 97, {
-        id: 10501,
-        status: "CLEAN",
-        reason: "none",
-        blockingCount: 0,
-        findingDigest: "none",
-        supersedesCommentId: transientFailure.id,
-      }),
-      appBudgetResult(recoveredAttempt, 98, {
-        id: 10502,
-        status: "FEEDBACK",
-        reason: "none",
-        blockingCount: 1,
-        supersedesCommentId: transientFailure.id,
-      }),
-    ];
-    const conflictedRecovery = await runResult(
+    const feedbackCorrectionWriter = await run(
       {
-        ...injectedLookupFailure.state,
-        prHead: currentHead,
-        failEndpoints: [],
-        nextId: 10503,
-        issueComments: [...injectedLookupFailure.state.issueComments, ...duplicateRecoveries],
-        commentReactions: [cleanSignal],
+        ...correctionRacePreState,
+        commentReactions: [{ ...cleanSignal, content: "-1" }],
       },
-      [
-        ...codexReviewCoordinates,
-        "ship_codex_trigger",
-        "set +e",
-        "ship_codex_signal_status; signal_rc=$?",
-        `jhw_pr_app_snapshot codex ${currentHead}`,
-        "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
-        "set -e",
-        "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
-        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
-      ].join("\n"),
+      correctionWriterCommand,
     );
-    assert.notEqual(conflictedRecovery.code, 0);
-    assert.match(conflictedRecovery.stdout,
-      /^signal_rc=1 budget_rc=1 status=FAILED reason=result_record_failed$/m,
-      "conflicting recovery receipts must produce the same fail-closed writer and budget verdict");
-    assert.equal(countPosts(conflictedRecovery), 0);
-    assert.equal(conflictedRecovery.state.prMerged, false,
-      "conflicting recovery evidence must keep the formal merge path closed");
+    assert.equal(countPosts(feedbackCorrectionWriter), 1);
+    const feedbackRacedCorrection = {
+      ...feedbackCorrectionWriter.state.issueComments.at(-1),
+      id: secondRacedCorrection.id,
+    };
+    assert.deepEqual(
+      {
+        status: appBudgetResultState(feedbackRacedCorrection).status,
+        blocking_count: appBudgetResultState(feedbackRacedCorrection).blocking_count,
+      },
+      { status: "FEEDBACK", blocking_count: 0 },
+      "the conflicting writer payload must come from the official zero-blocker FEEDBACK collector path",
+    );
+    const positiveBlockerCorrection = appBudgetResult(recoveredAttempt, 98, {
+      id: secondRacedCorrection.id,
+      status: "FEEDBACK",
+      reason: "none",
+      blockingCount: 1,
+      supersedesCommentId: transientFailure.id,
+    });
+    for (const [label, conflictingCorrection] of [
+      ["official zero-blocker FEEDBACK", feedbackRacedCorrection],
+      ["positive-blocker FEEDBACK", positiveBlockerCorrection],
+    ]) {
+      const conflictedRecovery = await runResult(
+        {
+          ...injectedLookupFailure.state,
+          prHead: currentHead,
+          failEndpoints: [],
+          nextId: 10503,
+          issueComments: [
+            ...injectedLookupFailure.state.issueComments,
+            firstRacedCorrection,
+            conflictingCorrection,
+          ],
+          commentReactions: [cleanSignal],
+        },
+        [
+          ...codexReviewCoordinates,
+          "ship_codex_trigger",
+          "set +e",
+          "ship_codex_signal_status; signal_rc=$?",
+          `jhw_pr_app_snapshot codex ${currentHead}`,
+          "jhw_pr_app_budget_load codex jhw7500; budget_rc=$?",
+          "set -e",
+          "printf 'signal_rc=%s budget_rc=%s status=%s reason=%s\\n' \"$signal_rc\" \"$budget_rc\" \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+          `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+        ].join("\n"),
+      );
+      assert.notEqual(conflictedRecovery.code, 0, label);
+      assert.match(conflictedRecovery.stdout,
+        /^signal_rc=1 budget_rc=1 status=FAILED reason=result_record_failed$/m,
+        `${label} must produce the same fail-closed writer and budget verdict`);
+      assert.equal(countPosts(conflictedRecovery), 0, label);
+      assert.equal(conflictedRecovery.state.prMerged, false,
+        `${label} must keep the formal merge path closed`);
+    }
 
     const invalidRecoveryFixtures = [
       ["FEEDBACK digest without blockers", { status: "FEEDBACK", findingDigest: "a".repeat(64), supersedesCommentId: transientFailure.id }],

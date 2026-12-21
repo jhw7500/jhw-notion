@@ -2276,6 +2276,9 @@ jhw_pr_app_ledger() {
       const results = new Map();
       const originals = new Map();
       const rechecks = new Map();
+      const receiptIds = new Set();
+      const sameVerdict = (a, b) => a.status === b.status && a.reason === b.reason &&
+        a.blocking_count === b.blocking_count && a.finding_digest === b.finding_digest;
       const otherReviewerRequests = new Set();
       const isLookupFailure = r => r.status === "FAILED" && r.reason === "signal_lookup_failed" &&
         r.blocking_count === 0 && r.finding_digest === "none";
@@ -2289,6 +2292,10 @@ jhw_pr_app_ledger() {
         if ((isAttempt && isResult) ||
             isAttempt !== item.body.includes("<!-- jhw-pr:app-review-attempt-state:") ||
             isResult !== item.body.includes("<!-- jhw-pr:app-review-result-state:")) throw new Error("incomplete ledger marker");
+        if (isAttempt || isResult) {
+          if (receiptIds.has(item.id)) throw new Error("duplicate receipt ID");
+          receiptIds.add(item.id);
+        }
         if (isAttempt) {
           const state = markerState(item.body, "jhw-pr:app-review-attempt-state");
           if (!state) throw new Error("invalid attempt state");
@@ -2315,9 +2322,15 @@ jhw_pr_app_ledger() {
               !Number.isInteger(state.blocking_count) || state.blocking_count < 0 ||
               !(state.finding_digest === "none" || /^[0-9a-f]{64}$/.test(state.finding_digest)) ||
               !Number.isInteger(state.elapsed_seconds) || state.elapsed_seconds < 0) throw new Error("invalid result state");
-          const records = Object.hasOwn(state, "supersedes_comment_id") ? rechecks : originals;
-          if (records.has(state.request_comment_id)) throw new Error("duplicate result state");
-          records.set(state.request_comment_id, { id: item.id, state });
+          const id = state.request_comment_id;
+          const receipt = { id: item.id, state };
+          if (Object.hasOwn(state, "supersedes_comment_id")) {
+            if (!rechecks.has(id)) rechecks.set(id, []);
+            rechecks.get(id).push(receipt);
+          } else {
+            if (originals.has(id)) throw new Error("duplicate result state");
+            originals.set(id, receipt);
+          }
         }
       }
       const sameScope = (a, b) => a.head === b.head && a.base_oid === b.base_oid &&
@@ -2330,12 +2343,17 @@ jhw_pr_app_ledger() {
         if (!attempt || !sameScope(original.state, attempt.state)) throw new Error("orphan result state");
         results.set(id, original.state);
       }
-      for (const [id, recheck] of rechecks) {
+      for (const [id, receipts] of rechecks) {
         const original = originals.get(id);
-        if (reviewer !== "codex" || !original || original.id <= id || !isLookupFailure(original.state) ||
-            recheck.state.supersedes_comment_id !== original.id || recheck.id <= original.id ||
-            !sameScope(original.state, recheck.state) || !isRecheckVerdict(recheck.state)) throw new Error("invalid recheck");
-        results.set(id, recheck.state);
+        if (reviewer !== "codex" || !original || original.id <= id || !isLookupFailure(original.state)) throw new Error("invalid recheck");
+        let first = receipts[0];
+        for (const receipt of receipts) {
+          if (receipt.state.supersedes_comment_id !== original.id || receipt.id <= original.id ||
+              !sameScope(original.state, receipt.state) || !isRecheckVerdict(receipt.state)) throw new Error("invalid recheck");
+          if (!sameVerdict(first.state, receipt.state)) throw new Error("conflicting rechecks");
+          if (receipt.id < first.id) first = receipt;
+        }
+        results.set(id, first.state);
       }
       if (process.argv[1] === "record") {
         const id = Number(process.env.JHW_APP_REQUEST_ID);
@@ -2362,7 +2380,7 @@ jhw_pr_app_ledger() {
           return;
         }
         const existing = results.get(id);
-        if (existing && Object.keys(verdict).every(k => existing[k] === verdict[k])) {
+        if (existing && sameVerdict(existing, verdict)) {
           if (rechecks.has(id) && (existing.head !== process.env.JHW_APP_HEAD ||
               existing.base_oid !== process.env.JHW_APP_BASE)) throw new Error("recheck scope mismatch");
           process.stdout.write(rechecks.has(id) ? "RECHECKED" : "EXISTING");
@@ -2413,28 +2431,29 @@ jhw_pr_app_ledger() {
         novelty = previousDigests.has(latestNormal.result.finding_digest) ? "repeated" : "new_or_changed";
       }
       process.stdout.write([attempts.size, completed, providerFailures, timeouts, pending, remaining, novelty, elapsed,
-        expiredPending.length > 0 ? expiredPending.join(",") : "-"].join("\t"));
+        expiredPending.length > 0 ? expiredPending.join(",") : "-", latestNormal?.result.status ?? "none"].join("\t"));
     });
   ' "${1}"
 }
 
 jhw_pr_app_budget_load() {
   local reviewer="${1}" actor="${2}" raw parsed now_epoch
-  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending extra
+  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status extra
   now_epoch="$(ship_now_epoch)" || return 1
   raw="$(jhw_pr_app_comment_rows 2>/dev/null)" || return 1
   parsed="$(printf '%s\n' "$raw" | JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
     JHW_APP_NOW_EPOCH="$now_epoch" JHW_APP_TIMEOUT_SECONDS="$(( SHIP_TIMEOUT_MIN * 60 ))" jhw_pr_app_ledger budget)" || return 1
-  IFS=$'\t' read -r attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending extra <<<"$parsed"
+  IFS=$'\t' read -r attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status extra <<<"$parsed"
   [[ "$attempts" =~ ^[0-9]+$ && "$completed" =~ ^[0-9]+$ && "$provider_failures" =~ ^[0-9]+$ &&
     "$timeouts" =~ ^[0-9]+$ && "$pending" =~ ^[0-9]+$ && "$remaining" =~ ^[0-9]+$ &&
     "$novelty" =~ ^(none|repeated|new_or_changed)$ && "$elapsed" =~ ^[0-9]+$ &&
-    "$expired_pending" =~ ^(-|[1-9][0-9]*(,[1-9][0-9]*)*)$ && -z "$extra" ]] || return 1
+    "$expired_pending" =~ ^(-|[1-9][0-9]*(,[1-9][0-9]*)*)$ && "$latest_status" =~ ^(none|CLEAN|FEEDBACK)$ && -z "$extra" ]] || return 1
   JHW_PR_APP_ATTEMPTS="$attempts"
   JHW_PR_APP_COMPLETED="$completed"
   JHW_PR_APP_PROVIDER_FAILURES="$provider_failures"
   JHW_PR_APP_TIMEOUTS="$timeouts"
   JHW_PR_APP_PENDING="$pending"
+  JHW_PR_APP_LATEST_NORMAL_STATUS="$latest_status"
   JHW_PR_APP_REMAINING_BLOCKERS="$remaining"
   JHW_PR_APP_NOVELTY="$novelty"
   JHW_PR_APP_ELAPSED_SECONDS="$elapsed"
@@ -2442,7 +2461,7 @@ jhw_pr_app_budget_load() {
   JHW_PR_APP_BUDGET_SUMMARY="attempts=$attempts completed=$completed provider_failures=$provider_failures timeouts=$timeouts remaining_blockers=$remaining novelty=$novelty changed_lines=$JHW_PR_APP_CHANGED_LINES changed_files=$JHW_PR_APP_CHANGED_FILES elapsed_seconds=$elapsed"
   export JHW_PR_APP_ATTEMPTS JHW_PR_APP_COMPLETED JHW_PR_APP_PROVIDER_FAILURES JHW_PR_APP_TIMEOUTS
   export JHW_PR_APP_PENDING JHW_PR_APP_REMAINING_BLOCKERS JHW_PR_APP_NOVELTY JHW_PR_APP_ELAPSED_SECONDS
-  export JHW_PR_APP_EXPIRED_PENDING
+  export JHW_PR_APP_EXPIRED_PENDING JHW_PR_APP_LATEST_NORMAL_STATUS
   export JHW_PR_APP_BUDGET_SUMMARY
 }
 
@@ -2516,7 +2535,7 @@ jhw_pr_app_budget_gate() {
   elif (( JHW_PR_APP_COMPLETED >= 3 )); then
     expected="$reviewer:$JHW_PR_APP_APPROVAL_TOKEN"
     if [[ -z "${JHW_PR_APP_REVIEW_APPROVAL:-}" ]]; then
-      if (( JHW_PR_APP_REMAINING_BLOCKERS == 0 )); then
+      if [[ "$JHW_PR_APP_LATEST_NORMAL_STATUS" == CLEAN ]] && (( JHW_PR_APP_REMAINING_BLOCKERS == 0 )); then
         jhw_pr_app_budget_blocked STOP_RECOMMENDED app_review_not_worthwhile
       else
         jhw_pr_app_budget_blocked APPROVAL_REQUIRED app_review_approval_required
@@ -3954,7 +3973,7 @@ esac
 ```
 <!-- pr-round-contract: execute:end -->
 
-`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 기록한다. Codex의 최초 `FAILED/signal_lookup_failed`(blocker 0) 뒤에는 같은 요청을 `ship_codex_signal_status`로 다시 조회한다. 수집기가 같은 요청·HEAD·base에서 CLEAN 또는 FEEDBACK을 확인하면 최초 결과 댓글 ID를 `supersedes_comment_id`로 참조하는 결과를 한 번 덧붙인다. 기록기와 예산 판독기는 이 두 댓글을 요청 하나의 최종 결과로 계산한다. 같은 판정은 재사용하고, 원본이 없거나 결과가 충돌하면 머지를 차단한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. blocker가 0이면 `STOP_RECOMMENDED`로 추가 리뷰보다 PR 진행을 권고한다.
+`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 기록한다. Codex의 최초 `FAILED/signal_lookup_failed`(blocker 0) 뒤에는 같은 요청을 `ship_codex_signal_status`로 다시 조회한다. 수집기가 같은 요청·HEAD·base에서 CLEAN 또는 FEEDBACK을 확인하면 최초 결과 댓글 ID를 `supersedes_comment_id`로 참조하는 결과를 한 번 덧붙인다. 기록기와 예산 판독기는 각 후속 영수증의 원본·요청·리뷰어·snapshot을 검증한다. 동시에 기록한 동일 판정은 가장 이른 댓글 ID의 영수증으로 한 번 집계하고 재조회 때 재사용한다. 원본이 없거나 범위 또는 판정이 충돌하면 머지를 차단한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. 정상 완료가 3·4회이고 승인 token이 없을 때, 최신 정상 판정이 CLEAN이고 blocker가 0이면 `STOP_RECOMMENDED`로 PR 진행을 권고한다. 최신 FEEDBACK은 blocker가 0이어도 추가 리뷰에 승인이 필요하다.
 
 Codex 행은 다음 App을 요청하기 전에 request comment ID·요청 시각·head·base OID를 Codex 폴링 및 라운드 상태에 즉시 복사하므로 Gemini 결과가 generic 변수를 덮어써도 좌표가 유지된다. 같은 head라도 base OID가 바뀌면 기존 요청과 결과를 재사용하지 않으며 poll과 merge가 모두 scope drift로 실패한다. `eyes`는 요청 시작 확인일 뿐이라 PENDING이며, current-head review/inline comment 또는 요청 이후 `+1`만 terminal 신호다. PR 루트 reaction은 요청 좌표가 없으므로 요청 시각보다 엄격히 나중인 초만 인정하고, 정확한 요청 댓글 endpoint의 reaction은 같은 초도 그 요청에 귀속한다. inline comment는 `commit_id`와 `original_commit_id`가 모두 현재 HEAD여야 하므로 과거 diff에서 재매핑된 코멘트는 무시한다. 중앙 workflow가 `UNAVAILABLE`이면 보고하고 다른 planned reviewer를 계속하되, 유예 안에 run이 없거나 모호한 같은-head run은 `TRIGGER_FAILED`다. 시작된 run이 `SHIP_TIMEOUT_MIN`을 넘기면 `TIMEOUT`이다.
 
