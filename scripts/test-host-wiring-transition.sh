@@ -224,7 +224,7 @@ elif [[ $transition_kind != stopped-host ]]; then
   before_hook=$(readlink "$HOME/.local/bin/jhw-control-hook")
   printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
     'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --release '"$candidate_release" /dev/null \
-    >"$scratch/readiness.log" 2>&1
+    >"$scratch/readiness.log" 2>&1 || { driver_rc=$?; cat "$scratch/readiness.log" >&2; exit "$driver_rc"; }
   [[ $(sha256sum "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
     "$HOME/.config/opencode/opencode.json" "$HOME/.claude.json") == "$before_settings" ]]
   [[ $(readlink "$HOME/.local/bin/jhw-control-hook") == "$before_hook" ]]
@@ -293,7 +293,17 @@ assert_links() {
 }
 run_driver() {
   printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
-    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --to origin/main' /dev/null >"$1" 2>&1
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --to origin/main' /dev/null >"$1" 2>&1 || {
+      local driver_rc=$?
+      cat "$1" >&2
+      return "$driver_rc"
+    }
+}
+rollback_release() {
+  local output rollback_rc=0
+  output=$(./install.sh --rollback 2>&1) || rollback_rc=$?
+  [[ $rollback_rc -eq 0 ]] || printf '%s\n' "$output" >&2
+  return "$rollback_rc"
 }
 run_driver_release() {
   printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
@@ -317,7 +327,7 @@ fi
 [[ $secret_rc -eq 1 ]]
 echo '비기본 MCP 환경값 보존 전환 통과'
 
-./install.sh --rollback >/dev/null
+rollback_release
 python3 - "$HOME" <<'PY'
 import json, pathlib, re, sys
 h=pathlib.Path(sys.argv[1]); c=h/'.codex/config.toml'
@@ -338,7 +348,7 @@ mv install.real.sh install.sh
 grep -Fq '=== 배포 완료' "$scratch/default.log"
 echo '기본 MCP 설정 대조 전환 통과'
 
-./install.sh --rollback >/dev/null
+rollback_release
 before=$(config_digest)
 git mv install.sh install.real.sh
 cat >install.sh <<'INJECT'

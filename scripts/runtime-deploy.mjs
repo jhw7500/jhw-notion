@@ -1374,7 +1374,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
         quietAtPublication=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
         requireIdleGenerations(repositoryRoot);
       }
-      current=publishPreparedActivation({repositoryRoot,destination:prepared,expectedCurrent:origin,evidence,publicationLease:publication,journalDirectory:directory,publicationStartedNs:started,
+      current=publishPreparedActivation({repositoryRoot,destination:prepared,expectedCurrent:origin,evidence,publicationLease:publication,admissionLease:admission??null,journalDirectory:directory,publicationStartedNs:started,
         onPointerIntent:(destination,intent)=>{
           if(!intent?.witness)fail('DEPLOY_RECOVERY_REQUIRED','pointer_identity_unavailable');
           state.destination=destination;state.witness=intent.witness;state.phase='pointer_intent';checkpoint(directory,state);

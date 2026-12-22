@@ -632,6 +632,49 @@ test('v2 publication aborts over-budget caller recheck before pointer rename',as
     argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase}),{code:'DEPLOY_SOURCE_CHANGED'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
 });
+function slowPublication(milliseconds) {
+  const phase=async()=>{};phase.observe=value=>{
+    if(value.phase==='publication_acquired'){const until=Date.now()+milliseconds;while(Date.now()<until){}}
+  };
+  return phase;
+}
+test('stopped v2 activation completes when publication takes longer than one second',async t=>{
+  const f=await v2Fixture(t);
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="slow-activation";');const candidate=await f.prepare();
+  const activated=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(1050)});
+  assert.equal(activated.code,'DEPLOY_ACTIVATED');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,candidate.releaseId);
+});
+for(const [kind,file] of [['incompatible','mcp-server/src/control/worktree.ts'],['compatible','mcp-server/src/index.ts']])
+  test(`v2 rollback without sessions completes when publication takes longer than one second: ${kind}`,async t=>{
+    const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+    write(f.root,file,`export const generation="slow-rollback-${kind}";`);const candidate=await f.prepare();
+    await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}});
+    const rolled=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--rollback'],phaseRunner:slowPublication(1050)});
+    assert.equal(rolled.code,'DEPLOY_ROLLED_BACK');
+    assert.equal(readActivation({repositoryRoot:f.root}).releaseId,before.releaseId);
+  });
+test('v2 rollback that keeps a live session stays within the one-second publication budget',async t=>{
+  const f=await v2Fixture(t);
+  write(f.root,'mcp-server/src/index.ts','export const generation="live-rollback";');const candidate=await f.prepare();
+  await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate-compatible',candidate.releaseId],phaseRunner:async()=>{}});
+  const client=startClient(t,f);await client.ready();snapshotConsumer(f,client.child.pid);
+  const selected=readActivation({repositoryRoot:f.root});
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--rollback'],phaseRunner:slowPublication(1050)}),{code:'DEPLOY_SOURCE_CHANGED'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),selected);
+});
+test('stopped v2 activation still rejects publication longer than five seconds',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="over-budget";');const candidate=await f.prepare();
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(5050)}),{code:'DEPLOY_SOURCE_CHANGED'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+});
 test('v2 rollback reconstructs a reclaimed predecessor generation from catalog source',async t=>{
   const f=await v2Fixture(t);fs.appendFileSync(path.join(f.root,'scripts/runtime-entry.mjs'),'\n// v2-reconstruct-b\n');write(f.root,'mcp-server/src/index.ts','export const generation="v2-reconstruct-b";');const candidate=await f.prepare();
   await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate-compatible',candidate.releaseId],phaseRunner:async()=>{}});
