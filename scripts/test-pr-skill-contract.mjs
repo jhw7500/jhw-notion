@@ -1401,9 +1401,16 @@ function directCodexMergeComments() {
 }
 
 function withDirectCodexReceipt(state = {}) {
+  const receipts = directCodexMergeComments();
   return {
+    commentReactions: [{
+      id: 7120,
+      actor: "chatgpt-codex-connector[bot]",
+      content: "+1",
+      createdAt: receipts[0].createdAt,
+    }],
     ...state,
-    issueComments: [...directCodexMergeComments(), ...(state.issueComments || [])],
+    issueComments: [...receipts, ...(state.issueComments || [])],
   };
 }
 
@@ -4283,9 +4290,9 @@ async function main() {
       /^status=CLEAN budget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/m);
     assert.equal(countPosts(duplicateCorrectionRace), 0,
       "rereading the same raced correction must not append a third result");
-    assert.notEqual(duplicateCorrectionRace.code, 0);
-    assert.equal(duplicateCorrectionRace.state.prMerged, false,
-      "same validated raced corrections remain one budget verdict but lack a shared final authority for auto merge");
+    assert.equal(duplicateCorrectionRace.code, 0, duplicateCorrectionRace.stderr);
+    assert.equal(duplicateCorrectionRace.state.prMerged, true,
+      "same validated raced corrections must be one CLEAN verdict for the budget and the formal merge path");
 
     const invalidDuplicateIdentity = await runResult(
       {
@@ -4336,9 +4343,9 @@ async function main() {
       "a successful recheck must replace the transient failure only in the effective budget verdict");
     assert.equal(countPosts(recoveredClean), 1,
       "rechecking and rereading one request must append one recovery receipt without posting another request");
-    assert.notEqual(recoveredClean.code, 0);
-    assert.equal(recoveredClean.state.prMerged, false,
-      "a recovered CLEAN remains effective for budget accounting but cannot authorize auto merge without shared final authority");
+    assert.equal(recoveredClean.code, 0, recoveredClean.stderr);
+    assert.equal(recoveredClean.state.prMerged, true,
+      "the writer, budget reader, and formal merge path must agree on a recovered CLEAN verdict");
     assert.equal(
       recoveredClean.state.issueComments.find((item) => item.id === transientFailure.id)?.body,
       transientFailure.body,
@@ -4495,14 +4502,24 @@ async function main() {
       findingDigest: "a".repeat(64),
     });
     for (const [label, state] of [
-      ["stale direct CLEAN", baseState({ prHead: currentHead, issueComments: [staleDirectAttempt, staleDirectClean] })],
-      ["direct FEEDBACK passed as CLEAN", baseState({ prHead: currentHead, issueComments: [recoveredAttempt, directFeedback] })],
+      ["stale direct CLEAN", baseState({
+        prHead: currentHead,
+        commentReactions: [{ ...cleanSignal, createdAt: staleDirectAttempt.createdAt }],
+        issueComments: [staleDirectAttempt, staleDirectClean],
+      })],
+      ["direct FEEDBACK passed as CLEAN", baseState({
+        prHead: currentHead,
+        commentReactions: [cleanSignal],
+        issueComments: [recoveredAttempt, directFeedback],
+      })],
       ["conflicting direct results", baseState({
         prHead: currentHead,
+        commentReactions: [cleanSignal],
         issueComments: [recoveredAttempt, existingClean, { ...existingClean, id: existingClean.id + 1 }],
       })],
       ["unreadable receipt ledger", baseState({
         prHead: currentHead,
+        commentReactions: [cleanSignal],
         issueComments: [recoveredAttempt, existingClean],
         failEndpoints: ["/issues/42/comments?"],
       })],
@@ -4513,6 +4530,63 @@ async function main() {
       );
       assert.notEqual(denied.code, 0, label);
       assert.equal(denied.state.prMerged, false, `${label} must fail closed at the formal merge entry point`);
+      assert.doesNotMatch(denied.stderr, /at merge time/, `${label} must be refused by the receipt ledger itself`);
+    }
+
+    const mergeCleanRow =
+      `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`;
+    const lateAt = "2026-08-29T00:04:00Z";
+    for (const [receipt, issueComments] of [
+      ["ordinary CLEAN", [recoveredAttempt, existingClean]],
+      ["recovered CLEAN", [...injectedLookupFailure.state.issueComments, firstRacedCorrection]],
+    ]) {
+      const recordedClean = (overrides = {}) => baseState({
+        prHead: currentHead,
+        nextId: 10600,
+        issueComments,
+        commentReactions: [cleanSignal],
+        ...overrides,
+      });
+      const stillClean = await runResult(recordedClean(), mergeCleanRow);
+      assert.equal(stillClean.code, 0, `${receipt}: ${stillClean.stderr}`);
+      assert.equal(stillClean.state.prMerged, true, `${receipt} must merge while Codex still reports no findings`);
+      assert.equal(countPosts(stillClean), 0, `${receipt} must not append a receipt while merging`);
+      const inheritedClean = await runResult(recordedClean(),
+        `SHIP_CODEX_REVIEW_STATUS=CLEAN; _ship_codex_signal_status() { return 1; }; ${mergeCleanRow}`);
+      assert.notEqual(inheritedClean.code, 0, receipt);
+      assert.equal(inheritedClean.state.prMerged, false,
+        `${receipt} must not reuse an earlier CLEAN when the merge-time lookup returns nothing`);
+
+      for (const [label, overrides, verdict] of [
+        ["late blocking review", {
+          reviews: [{ id: 5296, actor: cleanSignal.actor, commitId: currentHead, submittedAt: lateAt, blocking: true }],
+        }, "FEEDBACK/none"],
+        ["late negative reaction", {
+          commentReactions: [cleanSignal, { ...cleanSignal, id: 7495, content: "-1", createdAt: lateAt }],
+        }, "FEEDBACK/none"],
+        ["late reviewer failure", {
+          issueComments: [...issueComments, {
+            id: 10590, actor: cleanSignal.actor, createdAt: lateAt,
+            body: "You have reached your Codex usage limits for code reviews.",
+          }],
+        }, "FAILED/reviewer_response_failed"],
+        ["withdrawn clean reaction", { commentReactions: [] }, "PENDING/none"],
+        ["unreadable reviews", { failEndpoints: ["/pulls/42/reviews?"] }, "FAILED/signal_lookup_failed"],
+        ["unreadable request reactions", {
+          failEndpoints: [`/issues/comments/${recoveredAttempt.id}/reactions?`],
+        }, "FAILED/signal_lookup_failed"],
+      ]) {
+        const refused = await runResult(recordedClean(overrides), mergeCleanRow);
+        const name = `${receipt} with ${label}`;
+        assert.notEqual(refused.code, 0, name);
+        assert.equal(refused.state.prMerged, false, `${name} must not merge`);
+        assert.ok(refused.stderr.includes(`Codex is not CLEAN at merge time: ${verdict}`), `${name}: ${refused.stderr}`);
+        assert.equal(countPosts(refused), 0, `${name} must not record the merge-time verdict`);
+        if (verdict !== "FAILED/signal_lookup_failed") continue;
+        const retried = await runResult({ ...refused.state, failEndpoints: [] }, mergeCleanRow);
+        assert.equal(retried.code, 0, `${name}: ${retried.stderr}`);
+        assert.equal(retried.state.prMerged, true, `${name} must merge once the lookup works again`);
+      }
     }
 
     const legacyReceiptMerge = await runResult(
@@ -7566,6 +7640,16 @@ async function main() {
       "",
       `${exclusionMarker}head=${currentHead} excluded=gemini:provider_overloaded -->`,
     ].join("\n")], "the merge must leave one head-bound comment with reviewer and reason codes only");
+    const lateFeedbackWithExclusion = await exclusionMerge({
+      state: { reviews: [{
+        id: 5297, actor: "chatgpt-codex-connector[bot]", commitId: currentHead,
+        submittedAt: "2026-08-30T00:00:00Z", blocking: true,
+      }] },
+    });
+    assert.notEqual(lateFeedbackWithExclusion.code, 0);
+    assert.equal(lateFeedbackWithExclusion.state.prMerged, false);
+    assert.deepEqual(exclusionComments(lateFeedbackWithExclusion), [],
+      "a Codex refusal at merge time must come before the public exclusion comment");
     const newerSkippedRun = await exclusionMerge({ runs: [workflowRun(), workflowRun({ id: 9902, conclusion: "skipped" })] });
     assert.equal(newerSkippedRun.code, 0, newerSkippedRun.stderr);
     assert.equal(newerSkippedRun.state.prMerged, true,

@@ -2377,8 +2377,9 @@ jhw_pr_app_ledger() {
             (expectedId && expectedId !== String(id)) || attempt.head !== process.env.JHW_APP_HEAD ||
             attempt.base_oid !== process.env.JHW_APP_BASE || attempt.diff_hash !== process.env.JHW_PR_APP_DIFF_HASH ||
             attempt.snapshot !== process.env.JHW_PR_APP_SNAPSHOT) throw new Error("missing or mismatched Codex merge receipt");
-        if (rechecks.has(id)) throw new Error("recovered Codex verdict lacks a sealed generation and atomic consumer");
-        if (!originalClean(id)) throw new Error("original Codex receipt is not clean");
+        const recoveredClean = rechecks.has(id) && results.get(id).status === "CLEAN";
+        if (!originalClean(id) && !recoveredClean) throw new Error("Codex receipt is not clean");
+        process.stdout.write([id, matches[0].createdAt].join("\t"));
         return;
       }
       if (process.argv[1] === "record") {
@@ -2465,17 +2466,30 @@ jhw_pr_app_ledger() {
   ' "${1}"
 }
 
-# Read the same actor-scoped ledger even when merge resumes in a fresh shell.
+# Read the same actor-scoped ledger even when merge resumes in a fresh shell, then ask Codex's
+# live signals once more: a recorded CLEAN does not show a finding that arrived after it.
 jhw_pr_verify_codex_merge_receipt() (
   set -o pipefail
-  local PR="${1}" head="${2}" ROUND_BASE_OID="${3}" actor raw
+  local PR="${1}" head="${2}" ROUND_BASE_OID="${3}" actor raw request
   actor="$("${JHW_PR_GH_BIN:-gh}" api user --jq '.login')" || return 1
   [[ "$actor" =~ ^[A-Za-z0-9-]+$ ]] || return 1
   jhw_pr_app_snapshot codex "$head" || return 1
   raw="$(jhw_pr_app_comment_rows)" || return 1
-  JHW_APP_REVIEWER=codex JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
+  request="$(JHW_APP_REVIEWER=codex JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
     JHW_APP_HEAD="$head" JHW_APP_BASE="$ROUND_BASE_OID" JHW_APP_REQUEST_ID="${SHIP_CODEX_REQUEST_COMMENT_ID:-}" \
-    jhw_pr_app_ledger merge <<<"$raw"
+    jhw_pr_app_ledger merge <<<"$raw")" || return 1
+  IFS=$'\t' read -r SHIP_CODEX_REQUEST_COMMENT_ID SHIP_CODEX_REQUESTED_AT <<<"$request"
+  ROUND_HEAD="$head"
+  SHIP_CODEX_TARGET_HEAD="$head"
+  SHIP_CODEX_TARGET_BASE_OID="$ROUND_BASE_OID"
+  SHIP_CODEX_TRIGGER_STATUS=STARTED
+  # The caller's shell may still hold an earlier CLEAN.
+  SHIP_CODEX_REVIEW_STATUS=''
+  _ship_codex_signal_status
+  [[ "$SHIP_CODEX_REVIEW_STATUS" == CLEAN ]] || {
+    echo "Codex is not CLEAN at merge time: ${SHIP_CODEX_REVIEW_STATUS:-UNKNOWN}/${SHIP_CODEX_REVIEW_REASON:-none}" >&2
+    return 1
+  }
 )
 
 jhw_pr_app_budget_load() {
@@ -4017,7 +4031,7 @@ esac
 ```
 <!-- pr-round-contract: execute:end -->
 
-`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 기록한다. Codex의 최초 `FAILED/signal_lookup_failed`(blocker 0) 뒤에는 같은 요청을 `ship_codex_signal_status`로 다시 조회한다. 수집기가 같은 요청·HEAD·base에서 CLEAN 또는 FEEDBACK을 확인하면 최초 결과 댓글 ID를 `supersedes_comment_id`로 참조하는 결과를 한 번 덧붙인다. 기록기와 예산 판독기는 각 후속 영수증의 원본·요청·리뷰어·snapshot을 검증한다. 동시에 기록한 동일 판정은 가장 이른 댓글 ID의 영수증으로 한 번 집계하고 재조회 때 재사용한다. 재조회 결과는 리뷰·예산에 남긴다. 복구 CLEAN도 완료 1회이며 3·4회 경계에서는 다음 리뷰에 표준 승인이 필요하다. 정식 머지 helper는 Codex CLEAN 행에 대해 현재 actor의 댓글 원장과 실제 diff·snapshot을 다시 읽고, 같은 요청의 최초 v1 CLEAN(차단 0, digest none)만 기존 일반 리뷰 경로로 통과시킨다. 후속 판정, 최초 결과가 없는 구형 요청, 범위 불일치와 충돌은 자동 머지를 차단한다. 후속 판정에 대해 writer 마감과 세대 소비를 Git ref 갱신과 함께 강제하는 권한은 현재 제품에 없다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. 정상 완료가 3·4회이고 승인 token이 없을 때, 최신 정상 판정이 재조회 없이 기록한 최초 CLEAN이고 blocker가 0이면 `STOP_RECOMMENDED`로 PR 진행을 권고한다. 최신 FEEDBACK은 blocker가 0이어도 추가 리뷰에 승인이 필요하다.
+`jhw_pr_request_eligible_apps`는 각 요청을 `reviewer/status/reason/comment_id/requested_at/created/head/base_oid` 행으로 보존한다. 새 Codex/Gemini Code Assist 요청 코멘트에는 `app-review-attempt:v1` 영수증을 함께 넣고, terminal 판정 직후 `jhw_pr_record_app_review_result <reviewer> <request_comment_id> <status> <reason> <blocking_count> <finding_digest>`로 `app-review-result:v1`을 기록한다. Codex의 최초 `FAILED/signal_lookup_failed`(blocker 0) 뒤에는 같은 요청을 `ship_codex_signal_status`로 다시 조회한다. 수집기가 같은 요청·HEAD·base에서 CLEAN 또는 FEEDBACK을 확인하면 최초 결과 댓글 ID를 `supersedes_comment_id`로 참조하는 결과를 한 번 덧붙인다. 기록기와 예산 판독기는 각 후속 영수증의 원본·요청·리뷰어·snapshot을 검증한다. 동시에 기록한 동일 판정은 가장 이른 댓글 ID의 영수증으로 한 번 집계하고 재조회 때 재사용한다. 재조회 결과는 리뷰·예산에 남긴다. 복구 CLEAN도 완료 1회이며 3·4회 경계에서는 다음 리뷰에 표준 승인이 필요하다. 정식 머지 helper는 Codex CLEAN 행에 대해 현재 actor의 댓글 원장과 실제 diff·snapshot을 다시 읽고, 같은 요청의 최종 판정이 최초 v1 CLEAN이나 재조회로 복구한 CLEAN(차단 0, digest none)일 때만 그 요청의 좌표로 Codex 신호를 한 번 더 조회한다. 이 조회도 CLEAN이어야 머지하며, 결과는 원장에 기록하지 않는다. 기록 뒤에 차단 지적·부정 반응·실패 응답이 왔거나 CLEAN 신호가 사라졌거나 조회에 실패하면 `Codex is not CLEAN at merge time`으로 머지를 거부한다. 조회 실패는 같은 머지 명령을 다시 실행하면 풀리고, 새 지적은 고쳐서 새 HEAD로 다시 리뷰받는다. 최초 결과가 없는 구형 요청, 범위 불일치와 충돌은 자동 머지를 차단한다. 마지막 조회와 Git ref 갱신을 하나로 묶을 수단이 없어 그 사이에 도착한 지적은 막지 못한다. 이 원장은 세션과 HEAD 변경을 넘어 `(repo, PR, reviewer)`별 정상 완료·provider 실패·timeout·잔여 blocker·novelty·변경량·소요 시간을 분리 집계한다. 정상 완료 3회 뒤에는 현재 reviewer/PR/head/base OID/diff hash에 결합된 `--approve-app-review` token, 5회부터는 `--override-app-review` token과 `--override-reason`이 필요하다. 승인 token은 요청 코멘트 자체에 소비 영수증으로 원자 기록되며 다른 snapshot이나 다음 요청에 재사용할 수 없다. 정상 완료가 3·4회이고 승인 token이 없을 때, 최신 정상 판정이 재조회 없이 기록한 최초 CLEAN이고 blocker가 0이면 `STOP_RECOMMENDED`로 PR 진행을 권고한다. 최신 FEEDBACK은 blocker가 0이어도 추가 리뷰에 승인이 필요하다.
 
 Codex 행은 다음 App을 요청하기 전에 request comment ID·요청 시각·head·base OID를 Codex 폴링 및 라운드 상태에 즉시 복사하므로 Gemini 결과가 generic 변수를 덮어써도 좌표가 유지된다. 같은 head라도 base OID가 바뀌면 기존 요청과 결과를 재사용하지 않으며 poll과 merge가 모두 scope drift로 실패한다. `eyes`는 요청 시작 확인일 뿐이라 PENDING이며, current-head review/inline comment 또는 요청 이후 `+1`만 terminal 신호다. PR 루트 reaction은 요청 좌표가 없으므로 요청 시각보다 엄격히 나중인 초만 인정하고, 정확한 요청 댓글 endpoint의 reaction은 같은 초도 그 요청에 귀속한다. inline comment는 `commit_id`와 `original_commit_id`가 모두 현재 HEAD여야 하므로 과거 diff에서 재매핑된 코멘트는 무시한다. 중앙 workflow가 `UNAVAILABLE`이면 보고하고 다른 planned reviewer를 계속하되, 유예 안에 run이 없거나 모호한 같은-head run은 `TRIGGER_FAILED`다. 시작된 run이 `SHIP_TIMEOUT_MIN`을 넘기면 `TIMEOUT`이다.
 
