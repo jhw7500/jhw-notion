@@ -1,18 +1,88 @@
 #!/usr/bin/env bash
+# jhw-host-wiring-readiness-contract: 1
 set -euo pipefail
 
 if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
+  git_local_environment=$(env -i PATH="${PATH:-/usr/bin:/bin}" LANG=C git rev-parse --local-env-vars)
+  while IFS= read -r name; do
+    [[ -z $name ]] || unset "$name"
+  done <<<"$git_local_environment"
+  unset git_local_environment name
+  executing_fixture=$(readlink -f "$0")
   cd "$(git rev-parse --show-toplevel)"
   image=${JHW_DEPLOY_TEST_IMAGE:-jhw-notion-261-qa:node24}
+  origin_revision=${JHW_HOST_WIRING_ORIGIN_REVISION:-68cd81d57c8924cc7dd7f01468e8b066003c0c29}
+  candidate_revision=${JHW_HOST_WIRING_CANDIDATE_REVISION:-HEAD}
+  include_worktree=${JHW_HOST_WIRING_INCLUDE_WORKTREE:-1}
+  origin_contract=${JHW_HOST_WIRING_ORIGIN_CONTRACT:-6}
+  status_contract=${JHW_HOST_WIRING_STATUS_CONTRACT:-6}
+  expected_origin_release=${JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE:-}
+  expected_candidate_release=${JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE:-}
+  scenario=${JHW_HOST_WIRING_SCENARIO:-deployment-readiness}
+  [[ $include_worktree == 0 || $include_worktree == 1 ]]
+  [[ $origin_contract =~ ^[567]$ && $status_contract =~ ^[567]$ ]]
+  origin_commit=$(git rev-parse --verify "$origin_revision^{commit}")
+  candidate_commit=$(git rev-parse --verify "$candidate_revision^{commit}")
+  case "$scenario" in
+    deployment-readiness) ;;
+    issue-313-v6-to-v7)
+      [[ $origin_commit == 68cd81d57c8924cc7dd7f01468e8b066003c0c29 ]]
+      [[ $origin_contract == 6 && $status_contract == 6 ]]
+      ;;
+    issue-307-v5-to-v6)
+      [[ $origin_commit == 54b2253dfa54490d6af442f6253bac318a0c5943 ]]
+      [[ $candidate_commit == 68cd81d57c8924cc7dd7f01468e8b066003c0c29 ]]
+      [[ $origin_contract == 5 && $status_contract == 6 ]]
+      ;;
+    *) exit 2 ;;
+  esac
   bundle=$(mktemp -d)
   trap 'rm -r "$bundle"' EXIT
-  mkdir "$bundle/old" "$bundle/candidate"
-  git archive 54b2253dfa54490d6af442f6253bac318a0c5943 | tar -x -C "$bundle/old"
-  git archive HEAD | tar -x -C "$bundle/candidate"
-  git diff --binary HEAD | (cd "$bundle/candidate" && git apply --allow-empty --binary)
-  tar -C "$bundle" -cf - old candidate | docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges \
+  if [[ $include_worktree == 1 ]]; then
+    mkdir "$bundle/old" "$bundle/candidate"
+    git archive "$origin_commit" | tar -x -C "$bundle/old"
+    git archive "$candidate_commit" | tar -x -C "$bundle/candidate"
+    git diff --binary "$candidate_commit" -- >"$bundle/candidate.patch"
+    (cd "$bundle/candidate" && git apply --allow-empty --binary <"$bundle/candidate.patch")
+    fixture=$bundle/candidate/scripts/test-host-wiring-transition.sh
+    [[ -f $fixture ]]
+    candidate_kind=worktree-preview
+  else
+    git bundle create --quiet "$bundle/repository.bundle" --all
+    : >"$bundle/candidate.patch"
+    fixture=$bundle/candidate-fixture.sh
+    if git show "$candidate_commit:scripts/test-host-wiring-transition.sh" >"$fixture" 2>/dev/null &&
+       grep -Fqx '# jhw-host-wiring-readiness-contract: 1' "$fixture"; then
+      candidate_kind=committed
+    else
+      if [[ -n $expected_origin_release || -n $expected_candidate_release ]]; then
+        printf 'candidate verifier unavailable for deployment evidence: candidate=%s\n' "$candidate_commit" >&2
+        exit 1
+      fi
+      git show "HEAD:scripts/test-host-wiring-transition.sh" >"$fixture"
+      grep -Fqx '# jhw-host-wiring-readiness-contract: 1' "$fixture"
+      candidate_kind=historical-measurement
+    fi
+  fi
+  if ! cmp -s "$fixture" "$executing_fixture"; then
+    printf 'executing verifier differs from selected revision: candidate=%s kind=%s\n' \
+      "$candidate_commit" "$candidate_kind" >&2
+    exit 1
+  fi
+  patch_digest=$(sha256sum "$bundle/candidate.patch" | cut -d' ' -f1)
+  printf 'host wiring transition inputs: origin=%s candidate=%s candidate_kind=%s worktree_patch_sha256=%s origin_contract=%s status_contract=%s\n' \
+    "$origin_commit" "$candidate_commit" "$candidate_kind" "$patch_digest" "$origin_contract" "$status_contract"
+  tar -C "$bundle" -cf - . | docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges \
     --pids-limit 256 --tmpfs /tmp:exec,mode=1777 --env JHW_HOST_WIRING_TRANSITION_INNER=1 \
-    --mount "type=bind,source=$PWD/scripts/test-host-wiring-transition.sh,target=/fixture.sh,readonly" \
+    --env JHW_HOST_WIRING_ORIGIN_CONTRACT="$origin_contract" \
+    --env JHW_HOST_WIRING_STATUS_CONTRACT="$status_contract" \
+    --env JHW_HOST_WIRING_ORIGIN_COMMIT="$origin_commit" \
+    --env JHW_HOST_WIRING_CANDIDATE_COMMIT="$candidate_commit" \
+    --env JHW_HOST_WIRING_CANDIDATE_KIND="$candidate_kind" \
+    --env JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE="$expected_origin_release" \
+    --env JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE="$expected_candidate_release" \
+    --env JHW_HOST_WIRING_SCENARIO="$scenario" \
+    --mount "type=bind,source=$fixture,target=/fixture.sh,readonly" \
     "$image" bash /fixture.sh
   result=${PIPESTATUS[1]}
   rm -r "$bundle"
@@ -29,47 +99,104 @@ repo="$scratch/repo"
 mkdir -m 700 "$HOME"
 mkdir "$scratch/input"
 tar -xf - -C "$scratch/input"
-cp -a "$scratch/input/old" "$repo"
-cd "$repo"
-git init -q -b main
+if [[ $JHW_HOST_WIRING_CANDIDATE_KIND == committed ||
+      $JHW_HOST_WIRING_CANDIDATE_KIND == historical-measurement ]]; then
+  git clone --quiet "$scratch/input/repository.bundle" "$repo"
+  cd "$repo"
+  old_commit=$JHW_HOST_WIRING_ORIGIN_COMMIT
+  candidate_commit=$JHW_HOST_WIRING_CANDIDATE_COMMIT
+  git checkout -q --detach "$old_commit"
+else
+  cp -a "$scratch/input/old" "$repo"
+  cd "$repo"
+  git init -q -b main
+  git config user.email fixture@example.invalid
+  git config user.name "Host wiring transition fixture"
+  git add .
+  git commit -qm 'old release'
+  old_commit=$(git rev-parse HEAD)
+  git rm -qr .
+  cp -a "$scratch/input/candidate/." .
+  git add .
+  git commit -qm 'candidate implementation'
+  candidate_commit=$(git rev-parse HEAD)
+  git checkout -q --detach "$old_commit"
+fi
 git config user.email fixture@example.invalid
 git config user.name "Host wiring transition fixture"
-git add .
-git commit -qm 'old release'
-old_commit=$(git rev-parse HEAD)
-git rm -qr .
-cp -a "$scratch/input/candidate/." .
-git add .
-git commit -qm 'candidate implementation'
-candidate_commit=$(git rev-parse HEAD)
-git checkout -q --detach "$old_commit"
 git clone --bare -q . "$scratch/origin.git"
 git remote remove origin 2>/dev/null || true
 git remote add origin "$scratch/origin.git"
 git -C "$scratch/origin.git" fetch -q "$repo" "+$candidate_commit:refs/heads/main"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode"
-cat >"$HOME/.local/bin/jhw-control-host" <<'HOST_V5'
-#!/bin/sh
-[ "$#" -eq 1 ] && [ "$1" = --contract ] || exit 64
-echo '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":5}'
-HOST_V5
+write_host_contract() {
+  case "$1" in
+    5) commands='["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with"]' ;;
+    6) commands='["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"]' ;;
+    7) commands='["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register","project register"]' ;;
+    *) return 2 ;;
+  esac
+  printf '%s\n' '#!/bin/sh' \
+    '[ "$#" -eq 1 ] && [ "$1" = --contract ] || exit 64' \
+    "echo '{\"commands\":$commands,\"credential_policy\":\"secure-store-only\",\"name\":\"jhw-control-host\",\"version\":$1}'" \
+    >"$HOME/.local/bin/jhw-control-host"
+  chmod 755 "$HOME/.local/bin/jhw-control-host"
+}
+write_host_contract "$JHW_HOST_WIRING_ORIGIN_CONTRACT"
 chmod 755 "$HOME/.local/bin/jhw-control-host"
 
 release_id() { python3 -c 'import json,sys; print(json.load(sys.stdin)["releaseId"])'; }
 initial=$(./install.sh --prepare)
 old_release=$(release_id <<<"$initial")
+[[ $old_release == r-"$old_commit"-* ]]
+if [[ -n $JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE ]]; then
+  [[ $old_release == "$JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE" ]] || {
+    printf 'origin release mismatch: prepared=%s expected=%s\n' "$old_release" "$JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE" >&2
+    exit 1
+  }
+fi
+printf 'host wiring prepared origin: origin_release=%s candidate_kind=%s\n' \
+  "$old_release" "$JHW_HOST_WIRING_CANDIDATE_KIND"
 ./install.sh --activate "$old_release" >/dev/null
+if [[ $JHW_HOST_WIRING_SCENARIO != issue-307-v5-to-v6 ]]; then
+  cp scripts/jhw-deploy.sh "$scratch/installed-driver.sh"
+  chmod 700 "$scratch/installed-driver.sh"
+fi
 
 git checkout -q --detach "$candidate_commit"
+if [[ $JHW_HOST_WIRING_SCENARIO == issue-307-v5-to-v6 ]]; then
+  cp scripts/jhw-deploy.sh "$scratch/installed-driver.sh"
+  chmod 700 "$scratch/installed-driver.sh"
+fi
 candidate=$(./install.sh --prepare)
 candidate_release=$(release_id <<<"$candidate")
-cat >"$HOME/.local/bin/jhw-control-host" <<'HOST_V6'
-#!/bin/sh
-[ "$#" -eq 1 ] && [ "$1" = --contract ] || exit 64
-echo '{"commands":["unlock","preflight","portfolio status","task start","task child-start","task contract","task completion-ready","task promote","task status","task handoff","task finish","task recover","task assert-owner","board status","board acquire","board with","repository register"],"credential_policy":"secure-store-only","name":"jhw-control-host","version":6}'
-HOST_V6
-chmod 755 "$HOME/.local/bin/jhw-control-host"
+[[ $candidate_release == r-"$candidate_commit"-* ]]
+if [[ -n $JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE ]]; then
+  [[ $candidate_release == "$JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE" ]] || {
+    printf 'candidate release mismatch: prepared=%s expected=%s\n' "$candidate_release" "$JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE" >&2
+    exit 1
+  }
+fi
+printf 'host wiring prepared pair: origin_release=%s candidate_release=%s candidate_kind=%s\n' \
+  "$old_release" "$candidate_release" "$JHW_HOST_WIRING_CANDIDATE_KIND"
+write_host_contract "$JHW_HOST_WIRING_STATUS_CONTRACT"
+emit_verdict() {
+  if [[ $JHW_HOST_WIRING_CANDIDATE_KIND == committed &&
+        -n $JHW_HOST_WIRING_EXPECTED_ORIGIN_RELEASE &&
+        -n $JHW_HOST_WIRING_EXPECTED_CANDIDATE_RELEASE ]]; then
+    if [[ $JHW_HOST_WIRING_SCENARIO == issue-313-v6-to-v7 ]]; then
+      printf 'DEPLOY_TRANSITION_VERIFIED issue=313 origin_release=%s candidate_release=%s\n' \
+        "$old_release" "$candidate_release"
+    else
+      printf 'DEPLOY_TRANSITION_VERIFIED scenario=%s origin_release=%s candidate_release=%s\n' \
+        "$JHW_HOST_WIRING_SCENARIO" "$old_release" "$candidate_release"
+    fi
+  else
+    printf 'DEPLOY_TRANSITION_MEASURED scenario=%s candidate_kind=%s deployment_verdict=not-issued\n' \
+      "$JHW_HOST_WIRING_SCENARIO" "$JHW_HOST_WIRING_CANDIDATE_KIND"
+  fi
+}
 
 set +e
 candidate_status=$(./install.sh --status "$candidate_release")
@@ -79,14 +206,42 @@ if [[ $candidate_status_rc -ne 0 ]]; then
   printf '%s\n' "$candidate_status" >&2
   exit "$candidate_status_rc"
 fi
-python3 -c '
+transition_kind=$(python3 -c '
 import json, sys
 status=json.load(sys.stdin)
 assert status["candidate"]["releaseId"] == sys.argv[1]
-assert status["candidate"]["activationMode"] == "stopped"
-assert status["candidate"]["hostWiringTransition"] is True
 assert status["candidate"]["mcpContractVerified"] is True
+mode=status["candidate"]["activationMode"]
+assert mode in ("compatible","stopped")
+print("stopped-host" if mode == "stopped" and status["candidate"].get("hostWiringTransition") is True else mode)
 ' "$candidate_release" <<<"$candidate_status"
+)
+if [[ $JHW_HOST_WIRING_SCENARIO != deployment-readiness ]]; then
+  [[ $transition_kind == stopped-host ]]
+elif [[ $transition_kind != stopped-host ]]; then
+  before_settings=$(sha256sum "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
+    "$HOME/.config/opencode/opencode.json" "$HOME/.claude.json")
+  before_hook=$(readlink "$HOME/.local/bin/jhw-control-hook")
+  printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --release '"$candidate_release" /dev/null \
+    >"$scratch/readiness.log" 2>&1 || { driver_rc=$?; cat "$scratch/readiness.log" >&2; exit "$driver_rc"; }
+  [[ $(sha256sum "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
+    "$HOME/.config/opencode/opencode.json" "$HOME/.claude.json") == "$before_settings" ]]
+  [[ $(readlink "$HOME/.local/bin/jhw-control-hook") == "$before_hook" ]]
+  ./install.sh --status | python3 -c '
+import json,sys
+status=json.load(sys.stdin)
+assert status["releaseId"]==sys.argv[1]
+assert status["recoveryPending"]==0
+assert status["inventory"]["clear"] and status["inventory"]["uncertain"]==0
+' "$candidate_release"
+  [[ $(readlink -f "$HOME/.claude/commands/jhw") == "$repo/.jhw-runtime/releases/$candidate_release/skills/claude" ]]
+  [[ $(readlink -f "$HOME/.codex/skills/jhw-task") == "$repo/.jhw-runtime/releases/$candidate_release/skills/codex/jhw-task" ]]
+  grep -Fq '=== 배포 완료' "$scratch/readiness.log"
+  printf 'deployment readiness happy path passed: mode=%s\n' "$transition_kind"
+  emit_verdict
+  exit 0
+fi
 
 hook="$HOME/.local/bin/jhw-control-hook"
 mv "$hook" "$hook.saved"
@@ -138,11 +293,21 @@ assert_links() {
 }
 run_driver() {
   printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
-    'bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main' /dev/null >"$1" 2>&1
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --to origin/main' /dev/null >"$1" 2>&1 || {
+      local driver_rc=$?
+      cat "$1" >&2
+      return "$driver_rc"
+    }
+}
+rollback_release() {
+  local output rollback_rc=0
+  output=$(./install.sh --rollback 2>&1) || rollback_rc=$?
+  [[ $rollback_rc -eq 0 ]] || printf '%s\n' "$output" >&2
+  return "$rollback_rc"
 }
 run_driver_release() {
   printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
-    'bash scripts/jhw-deploy.sh --checkout "$PWD" --release '"$candidate_release" /dev/null >"$1" 2>&1
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --release '"$candidate_release" /dev/null >"$1" 2>&1
 }
 
 before=$(config_digest)
@@ -162,7 +327,7 @@ fi
 [[ $secret_rc -eq 1 ]]
 echo '비기본 MCP 환경값 보존 전환 통과'
 
-./install.sh --rollback >/dev/null
+rollback_release
 python3 - "$HOME" <<'PY'
 import json, pathlib, re, sys
 h=pathlib.Path(sys.argv[1]); c=h/'.codex/config.toml'
@@ -183,7 +348,7 @@ mv install.real.sh install.sh
 grep -Fq '=== 배포 완료' "$scratch/default.log"
 echo '기본 MCP 설정 대조 전환 통과'
 
-./install.sh --rollback >/dev/null
+rollback_release
 before=$(config_digest)
 git mv install.sh install.real.sh
 cat >install.sh <<'INJECT'
@@ -234,7 +399,7 @@ status=json.load(sys.stdin)
 assert status["releaseId"]==sys.argv[1],status
 assert status["recoveryPending"]==1,status
 ' "$old_release"
-if CHECK_ONLY=1 bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main >"$scratch/interrupted.log" 2>&1; then
+if CHECK_ONLY=1 bash "$scratch/installed-driver.sh" --checkout "$PWD" --to origin/main >"$scratch/interrupted.log" 2>&1; then
   interrupted_rc=0
 else
   interrupted_rc=$?
@@ -244,3 +409,4 @@ if grep -Eq '재개 가능|다시 시작해도 됩니다' "$scratch/interrupted.
 [[ $resume_rc -eq 1 ]]
 grep -Eq '복구|recovery|후보 조회 실패|상태 확인' "$scratch/interrupted.log"
 echo 'pointer_intent 중단의 recoveryPending 및 세션 재개 보류 판정 통과'
+emit_verdict

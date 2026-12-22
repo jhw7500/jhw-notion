@@ -1934,8 +1934,12 @@ export function preparePairActivation({repositoryRoot,pair,expectedCurrent,migra
   }
 }
 
+// New sessions wait for publication.lock, so publication normally ends within one second.
+// An exclusive admission lease already rejects every new session before it reaches that lock.
+const PUBLICATION_LIMIT_NS=1_000_000_000n;
+const EXCLUSIVE_ADMISSION_PUBLICATION_LIMIT_NS=5_000_000_000n;
 export function publishPreparedActivation({repositoryRoot,destination,expectedCurrent,evidence,
-    publicationLease,journalDirectory=null,publicationStartedNs=null,onPointerIntent}) {
+    publicationLease,admissionLease=null,journalDirectory=null,publicationStartedNs=null,onPointerIntent}) {
   const state=evidenceState(evidence);
   const prepared=preparedDestinations.get(destination);
   if(state.repositoryRoot!==repositoryRoot)fail('DEPLOY_SOURCE_CHANGED');
@@ -1945,6 +1949,8 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
       bootstrapId:expectedCurrent.bootstrapId,runtimeContract:expectedCurrent.runtimeContract,
       compatibilityDigest:expectedCurrent.compatibilityDigest})))fail('DEPLOY_SOURCE_CHANGED');
   requireLeaseIdentity(publicationLease,path.join(repositoryRoot,'.jhw-runtime/publication.lock'),'DEPLOY_ACTIVATION_INVALID');
+  if(admissionLease!==null)requireLeaseIdentity(admissionLease,path.join(repositoryRoot,'.jhw-runtime/admission.lock'),'DEPLOY_ACTIVATION_INVALID');
+  const limit=admissionLease===null?PUBLICATION_LIMIT_NS:EXCLUSIVE_ADMISSION_PUBLICATION_LIMIT_NS;
   const now=process.hrtime.bigint();
   if(publicationStartedNs!==null&&(typeof publicationStartedNs!=='bigint'||publicationStartedNs>now))fail('DEPLOY_ACTIVATION_INVALID');
   const started=publicationStartedNs??now;
@@ -1962,7 +1968,7 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
       revalidateEvidenceSnapshot(activation,prepared.activationSnapshot);
     }finally{activation?.close();originActivation?.close();legacyActivations?.close();activations?.close();v2?.close();}
     revalidateRuntimeEvidence(evidence);
-    if(process.hrtime.bigint()-started>1_000_000_000n)fail('DEPLOY_SOURCE_CHANGED');
+    if(process.hrtime.bigint()-started>limit)fail('DEPLOY_SOURCE_CHANGED');
     temporary=`.current.${randomBytes(16).toString('hex')}`;
     fs.symlinkSync(`v2/activations/${destination.activationId}`,runtime.at(temporary));created=true;
     runtime.verify();
@@ -1970,7 +1976,7 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
     if(journalDirectory!==null){if(prepared.originProof===undefined)fail('DEPLOY_ACTIVATION_INVALID');durableWitness=preparePointerWitness({repositoryRoot,runtime,journalDirectory,temporary,destination,
       originProof:prepared.originProof,destinationProof:prepared.destinationProof});
     }
-    if(process.hrtime.bigint()-started>1_000_000_000n)fail('DEPLOY_SOURCE_CHANGED');
+    if(process.hrtime.bigint()-started>limit)fail('DEPLOY_SOURCE_CHANGED');
     intentAttempted=true;
     const intentResult=onPointerIntent?.(destination,durableWitness?Object.freeze({witness:durableWitness.descriptor}):undefined);
     if(intentResult!==null && (typeof intentResult==='object'||typeof intentResult==='function') &&

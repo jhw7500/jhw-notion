@@ -15,6 +15,12 @@ import {recordDeploymentRetention} from './runtime-prune.mjs';
 import {assertNoBindingRecords} from './test-support/runtime-v2.mjs';
 import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
 
+const gitLocalEnvironment = spawnSync('git',['rev-parse','--local-env-vars'],{
+  encoding:'utf8',env:{PATH:process.env.PATH??'/usr/bin:/bin',LANG:'C',LC_ALL:'C'},
+});
+assert.equal(gitLocalEnvironment.status,0,gitLocalEnvironment.stderr);
+for(const name of gitLocalEnvironment.stdout.split('\n').filter(Boolean))delete process.env[name];
+
 const source = path.dirname(fileURLToPath(import.meta.url));
 const helpers = ['runtime-entry.mjs','runtime-safety.mjs','runtime-store.mjs','runtime-deploy.mjs','install-wiring.sh','install-config.mjs','jhw-runtime-entry','jhw-runtime-control','jhw-runtime-hook','jhw-control-hook'];
 function write(root, name, value, mode=0o644) {
@@ -86,8 +92,9 @@ function seedV2Current(f,pair,priorCurrent=null) {
   const current=path.join(f.root,'.jhw-runtime/current');fs.unlinkSync(current);fs.symlinkSync(`v2/activations/${activationId}`,current);
   return readActivation({repositoryRoot:f.root});
 }
-async function v2Fixture(t) {
+async function v2Fixture(t,{originWiring}={}) {
   const f=await fixture(t);
+  if(originWiring!==undefined)write(f.root,'scripts/install-wiring.sh',originWiring);
   write(f.root,'mcp-server/src/control/runtime-compatibility.json','{"version":1,"generation":2,"guardFloor":1}\n');
   write(f.root,'mcp-server/src/index.ts','export const generation="v2-a";');
   const releaseA=await f.prepare();const deploy=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));
@@ -413,6 +420,71 @@ test('v2 candidate status rejects a stable router change without changing runtim
   assert.equal(fs.existsSync(journalsRoot)?fs.readdirSync(journalsRoot).filter(name=>name.startsWith('d-')).length:0,0);
 });
 
+test('v2 candidate status accepts the deployed v6 to v7 host wiring transition',async t=>{
+  const repositoryRoot=path.dirname(source);
+  const old=spawnSync('git',['show','68cd81d57c8924cc7dd7f01468e8b066003c0c29:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  assert.equal(old.status,0,old.stderr?.toString());
+  const f=await v2Fixture(t,{originWiring:old.stdout});
+  write(f.root,'scripts/install-wiring.sh',fs.readFileSync(path.join(source,'install-wiring.sh')));
+  const v6={commands:['unlock','preflight','portfolio status','task start','task child-start','task contract',
+    'task completion-ready','task promote','task status','task handoff','task finish','task recover',
+    'task assert-owner','board status','board acquire','board with','repository register'],
+    credential_policy:'secure-store-only',name:'jhw-control-host',version:6};
+  write(f.home,'.local/bin/jhw-control-host',`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(v6)}'\n`,0o755);
+  const candidate=await f.prepare();
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'stopped',
+    mcpContractVerified:true,hostWiringTransition:true});
+});
+
+test('v2 candidate status keeps the prior v5 to v6 host wiring transition',async t=>{
+  const repositoryRoot=path.dirname(source);
+  const old=spawnSync('git',['show','54b2253dfa54490d6af442f6253bac318a0c5943:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  const candidateWiring=spawnSync('git',
+    ['show','68cd81d57c8924cc7dd7f01468e8b066003c0c29:scripts/install-wiring.sh'],
+    {cwd:repositoryRoot,encoding:null});
+  assert.equal(old.status,0,old.stderr?.toString());
+  assert.equal(candidateWiring.status,0,candidateWiring.stderr?.toString());
+  const f=await v2Fixture(t,{originWiring:old.stdout});
+  write(f.root,'scripts/install-wiring.sh',candidateWiring.stdout);
+  const candidate=await f.prepare();
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'stopped',
+    mcpContractVerified:true,hostWiringTransition:true});
+});
+
+test('host wiring transition verifier runs from any repository directory and still refuses changed bytes',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'jhw-host-wiring-outer-'));t.after(()=>fs.rmSync(root,{recursive:true}));
+  const repo=path.join(root,'repo');const name='test-host-wiring-transition.sh';
+  const script=write(repo,'scripts/'+name,fs.readFileSync(path.join(source,name)),0o755);
+  write(repo,'mcp-server/package.json','{}');
+  for(const args of [['init','-q'],['add','.'],['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']]) {
+    const r=spawnSync('git',args,{cwd:repo,encoding:'utf8'});assert.equal(r.status,0,r.stderr);
+  }
+  write(root,'bin/docker','#!/bin/sh\ncat >/dev/null\necho container-started\n',0o755);
+  const start=(directory,command,includeWorktree)=>spawnSync('bash',[command],{cwd:path.join(repo,directory),encoding:'utf8',
+    env:{PATH:path.join(root,'bin')+':'+process.env.PATH,HOME:root,TMPDIR:root,LANG:'C',
+      JHW_HOST_WIRING_ORIGIN_REVISION:'HEAD',JHW_HOST_WIRING_INCLUDE_WORKTREE:includeWorktree}});
+  for(const includeWorktree of ['0','1'])for(const [directory,command] of [['.','scripts/'+name],['scripts',name],['mcp-server','../scripts/'+name]]) {
+    await t.test(`${command} from ${directory}, include worktree ${includeWorktree}`,()=>{
+      const r=start(directory,command,includeWorktree);
+      assert.equal(r.status,0,`status ${r.status}: ${r.stderr}`);assert.match(r.stdout,/^container-started$/m);
+    });
+  }
+  fs.appendFileSync(script,'\n# changed after commit\n');
+  for(const [directory,command] of [['.','scripts/'+name],['scripts',name]]) {
+    await t.test(`changed ${command} from ${directory} is refused`,()=>{
+      const r=start(directory,command,'0');
+      assert.equal(r.status,1);assert.match(r.stderr,/executing verifier differs from selected revision/);
+      assert.doesNotMatch(r.stdout,/container-started/);
+    });
+  }
+});
+
 test('v2 status and stopped activation reject a changed runtime entry router hash',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
   const currentPath=path.join(f.root,'.jhw-runtime/current');const pointerBefore=fs.readlinkSync(currentPath);
@@ -586,6 +658,49 @@ test('v2 publication aborts over-budget caller recheck before pointer rename',as
   const phase=async()=>{};phase.observe=value=>{if(value.phase==='publication_acquired'){const until=Date.now()+1050;while(Date.now()<until){}}};
   await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
     argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase}),{code:'DEPLOY_SOURCE_CHANGED'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+});
+function slowPublication(milliseconds) {
+  const phase=async()=>{};phase.observe=value=>{
+    if(value.phase==='publication_acquired'){const until=Date.now()+milliseconds;while(Date.now()<until){}}
+  };
+  return phase;
+}
+test('stopped v2 activation completes when publication takes longer than one second',async t=>{
+  const f=await v2Fixture(t);
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="slow-activation";');const candidate=await f.prepare();
+  const activated=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(1050)});
+  assert.equal(activated.code,'DEPLOY_ACTIVATED');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,candidate.releaseId);
+});
+for(const [kind,file] of [['incompatible','mcp-server/src/control/worktree.ts'],['compatible','mcp-server/src/index.ts']])
+  test(`v2 rollback without sessions completes when publication takes longer than one second: ${kind}`,async t=>{
+    const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+    write(f.root,file,`export const generation="slow-rollback-${kind}";`);const candidate=await f.prepare();
+    await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--activate',candidate.releaseId],phaseRunner:async()=>{}});
+    const rolled=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+      argv:['--rollback'],phaseRunner:slowPublication(1050)});
+    assert.equal(rolled.code,'DEPLOY_ROLLED_BACK');
+    assert.equal(readActivation({repositoryRoot:f.root}).releaseId,before.releaseId);
+  });
+test('v2 rollback that keeps a live session stays within the one-second publication budget',async t=>{
+  const f=await v2Fixture(t);
+  write(f.root,'mcp-server/src/index.ts','export const generation="live-rollback";');const candidate=await f.prepare();
+  await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate-compatible',candidate.releaseId],phaseRunner:async()=>{}});
+  const client=startClient(t,f);await client.ready();snapshotConsumer(f,client.child.pid);
+  const selected=readActivation({repositoryRoot:f.root});
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--rollback'],phaseRunner:slowPublication(1050)}),{code:'DEPLOY_SOURCE_CHANGED'});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),selected);
+});
+test('stopped v2 activation still rejects publication longer than five seconds',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="over-budget";');const candidate=await f.prepare();
+  await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(5050)}),{code:'DEPLOY_SOURCE_CHANGED'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
 });
 test('v2 rollback reconstructs a reclaimed predecessor generation from catalog source',async t=>{
