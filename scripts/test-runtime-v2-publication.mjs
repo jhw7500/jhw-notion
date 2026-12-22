@@ -190,6 +190,38 @@ test('publication requires a live issued exclusive lease capability',async t=>{
   });
 });
 
+test('the longer publication budget requires a live issued exclusive admission lease',async t=>{
+  const publish=(state,publication,admissionLease,elapsedNs)=>store.publishPreparedActivation({
+    repositoryRoot:state.f.root,destination:state.destination,expectedCurrent:state.expectedCurrent,
+    evidence:state.evidence,publicationLease:publication,publicationStartedNs:process.hrtime.bigint()-elapsedNs,admissionLease});
+  for(const kind of ['raw','shared','reused','publication lease'])await t.test(kind,async t=>{
+    const state=await prepared(t);const lock=path.join(state.f.root,'.jhw-runtime/admission.lock');
+    acquireLease(lock,{create:true}).close();
+    const publication=publicationLease(state.f.root);
+    const invalid=kind==='publication lease'?{lease:publication,cleanup(){}}:invalidLease(lock,kind);
+    try{
+      assert.throws(()=>publish(state,publication,invalid.lease,2_000_000_000n),{code:'DEPLOY_ACTIVATION_INVALID'});
+    }finally{invalid.cleanup();publication.close();}
+    assert.deepEqual(store.readActivation({repositoryRoot:state.f.root}),state.expectedCurrent);
+  });
+  for(const [name,held,elapsedNs,published] of [
+    ['no admission after two seconds',false,2_000_000_000n,false],
+    ['exclusive admission after two seconds',true,2_000_000_000n,true],
+    ['exclusive admission after five seconds',true,5_000_000_000n,false],
+  ])await t.test(name,async t=>{
+    const state=await prepared(t);
+    const admission=acquireLease(path.join(state.f.root,'.jhw-runtime/admission.lock'),{create:true});
+    const publication=publicationLease(state.f.root);
+    const attempt=()=>publish(state,publication,held?admission:null,elapsedNs);
+    try{
+      if(published)assert.equal(attempt().activationId,state.destination.activationId);
+      else assert.throws(attempt,{code:'DEPLOY_SOURCE_CHANGED'});
+    }finally{publication.close();admission.close();}
+    assert.equal(store.readActivation({repositoryRoot:state.f.root})?.activationId,
+      published?state.destination.activationId:state.expectedCurrent?.activationId);
+  });
+});
+
 test('activation preparation requires a live issued exclusive deploy lease capability',async t=>{
   for(const kind of ['raw','shared','reused'])await t.test(kind,async t=>{
     const state=await prepared(t);
