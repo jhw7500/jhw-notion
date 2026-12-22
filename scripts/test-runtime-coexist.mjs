@@ -457,6 +457,34 @@ test('v2 candidate status keeps the prior v5 to v6 host wiring transition',async
     mcpContractVerified:true,hostWiringTransition:true});
 });
 
+test('host wiring transition verifier runs from any repository directory and still refuses changed bytes',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'jhw-host-wiring-outer-'));t.after(()=>fs.rmSync(root,{recursive:true}));
+  const repo=path.join(root,'repo');const name='test-host-wiring-transition.sh';
+  const script=write(repo,'scripts/'+name,fs.readFileSync(path.join(source,name)),0o755);
+  write(repo,'mcp-server/package.json','{}');
+  for(const args of [['init','-q'],['add','.'],['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']]) {
+    const r=spawnSync('git',args,{cwd:repo,encoding:'utf8'});assert.equal(r.status,0,r.stderr);
+  }
+  write(root,'bin/docker','#!/bin/sh\ncat >/dev/null\necho container-started\n',0o755);
+  const start=(directory,command,includeWorktree)=>spawnSync('bash',[command],{cwd:path.join(repo,directory),encoding:'utf8',
+    env:{PATH:path.join(root,'bin')+':'+process.env.PATH,HOME:root,TMPDIR:root,LANG:'C',
+      JHW_HOST_WIRING_ORIGIN_REVISION:'HEAD',JHW_HOST_WIRING_INCLUDE_WORKTREE:includeWorktree}});
+  for(const includeWorktree of ['0','1'])for(const [directory,command] of [['.','scripts/'+name],['scripts',name],['mcp-server','../scripts/'+name]]) {
+    await t.test(`${command} from ${directory}, include worktree ${includeWorktree}`,()=>{
+      const r=start(directory,command,includeWorktree);
+      assert.equal(r.status,0,`status ${r.status}: ${r.stderr}`);assert.match(r.stdout,/^container-started$/m);
+    });
+  }
+  fs.appendFileSync(script,'\n# changed after commit\n');
+  for(const [directory,command] of [['.','scripts/'+name],['scripts',name]]) {
+    await t.test(`changed ${command} from ${directory} is refused`,()=>{
+      const r=start(directory,command,'0');
+      assert.equal(r.status,1);assert.match(r.stderr,/executing verifier differs from selected revision/);
+      assert.doesNotMatch(r.stdout,/container-started/);
+    });
+  }
+});
+
 test('v2 status and stopped activation reject a changed runtime entry router hash',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
   const currentPath=path.join(f.root,'.jhw-runtime/current');const pointerBefore=fs.readlinkSync(currentPath);

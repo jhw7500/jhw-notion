@@ -8,6 +8,7 @@ if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
     [[ -z $name ]] || unset "$name"
   done <<<"$git_local_environment"
   unset git_local_environment name
+  executing_fixture=$(readlink -f "$0")
   cd "$(git rev-parse --show-toplevel)"
   image=${JHW_DEPLOY_TEST_IMAGE:-jhw-notion-261-qa:node24}
   origin_revision=${JHW_HOST_WIRING_ORIGIN_REVISION:-68cd81d57c8924cc7dd7f01468e8b066003c0c29}
@@ -37,7 +38,6 @@ if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
   esac
   bundle=$(mktemp -d)
   trap 'rm -r "$bundle"' EXIT
-  executing_fixture=$(readlink -f "$0")
   if [[ $include_worktree == 1 ]]; then
     mkdir "$bundle/old" "$bundle/candidate"
     git archive "$origin_commit" | tar -x -C "$bundle/old"
