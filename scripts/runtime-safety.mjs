@@ -640,8 +640,12 @@ function isRuntimeEntry(repositoryRoot, file) {
   const retained = RETAINED_ENTRY.exec(relative);
   return RUNTIME_ENTRIES.has(retained ? retained[1] : relative);
 }
+// The kernel reports a removed directory as '<path> (deleted)' and one outside the visible root as '(unreachable)<path>'.
+function unusableCwd(cwd) {
+  return !path.isAbsolute(cwd) || cwd.endsWith(' (deleted)') || cwd.length > 4096;
+}
 // A process the scan could not classify still matters when an argument is one of this repository's runtime files,
-// directly or through a link. Without a readable working directory a relative argument counts by its file name.
+// directly or through a link. Without a usable working directory a relative argument counts by its file name.
 function namesRuntimeEntry(procFd, pid, repositoryRoot, maxArgvBytes) {
   let fd;
   try {
@@ -651,6 +655,7 @@ function namesRuntimeEntry(procFd, pid, repositoryRoot, maxArgvBytes) {
     while (length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, null)) > 0) length += count;
     let cwd;
     try { cwd = fs.readlinkSync(`/proc/self/fd/${procFd}/${pid}/cwd`); } catch {}
+    if (cwd !== undefined && unusableCwd(cwd)) cwd = undefined;
     const root = fs.realpathSync(repositoryRoot);
     return bytes.toString('utf8', 0, length).split('\0').some(argument => {
       if (!argument) return false;
@@ -683,7 +688,7 @@ function processObservation(procFd, pid, options) {
     let cwd;
     const readCwd = () => {
       cwd = fs.readlinkSync(`/proc/self/fd/${fd}/cwd`);
-      if (!path.isAbsolute(cwd) || cwd.endsWith(' (deleted)') || cwd.length > 4096) uncertain();
+      if (unusableCwd(cwd)) uncertain();
       return cwd;
     };
     // Zombies and PF_KTHREAD tasks cannot start a consumer; all other empty

@@ -226,7 +226,7 @@ Markdown의 내용 변경을 허용한다. 파일 경로·종류·권한과 모�
 | 스킬의 `scripts` 아래 파일과 모든 symlink | 실행 스크립트 내용과 링크 대상까지 같음 |
 | v2 세대 helper(`runtime-entry.mjs`, `runtime-safety.mjs`, `runtime-store.mjs`) | generation 2끼리는 내용만 달라도 됨. 세 파일의 경로·종류·권한은 같아야 하며 후보 bytes는 별도 `bootstrapId` 세대로 봉인됨 |
 | stable router(`jhw-runtime-entry`, `jhw-runtime-control`, `jhw-runtime-hook`) | 집합·내용·권한까지 같음. router contract 변경은 live 호환 전환 대상이 아님 |
-| 설치기 구현(`runtime-deploy.mjs`) | generation 2끼리는 내용만 달라도 됨. 배포를 실행하는 checkout에서만 동작하고 보존된 release의 호출은 이 파일을 쓰지 않는다. 저장되는 지문에는 계속 포함한다 |
+| 설치기 구현(`runtime-deploy.mjs`) | generation 2끼리는 내용만 달라도 됨. 배포를 실행하는 checkout에서만 동작하고 보존된 release의 호출은 이 파일을 쓰지 않는다. 저장되는 지문에는 계속 포함한다. 전담 서비스 UID로 쓰는 관리형 모드는 저장된 지문을 비교하므로 내용까지 같아야 함 |
 | 공용 wiring, package/lockfile, 실제 dependency bytes, 그 밖의 공용 파일 | 집합·내용·권한까지 같음 |
 
 공유 기록을 직접 쓰는 store와 Registry/worktree/authority/journal/handoff/portfolio 계약 모듈은
@@ -316,9 +316,11 @@ parent pair와 bootstrap 세대 lease를 사용하므로 기존 root는 전환 �
 - 프로세스 목록은 기록을 남기지 않는 서버를 찾는 데만 쓴다. bootstrap을 거치지 않고 이 checkout이나
   release에서 직접 실행한 서버가 있으면 `DEPLOY_CONSUMERS_ACTIVE` / `direct_server`로 거부한다. 다른 checkout의
   서버와 hook은 세지 않는다. 판별할 수 없는 프로세스는 명령줄이 이 저장소의 런타임 파일을 가리킬 때만
-  `DEPLOY_INVENTORY_UNCERTAIN`으로 거부한다. 명령줄도 읽을 수 없는 프로세스는 확인하지 못한다.
+  `DEPLOY_INVENTORY_UNCERTAIN`으로 거부한다. 작업 폴더가 지워졌거나 읽을 수 없으면 상대 경로가 어디를 가리키는지
+  알 수 없으므로 런타임 파일과 이름만 같아도 거부한다. 명령줄도 읽을 수 없는 프로세스는 확인하지 못한다.
 
-정지 배포, `--prune`, 전용 서비스 모드는 기존처럼 살아 있는 일반 호출이 있으면 거부한다. 실행 중인 호출이나
+정지 배포, `--prune`, 전담 서비스 UID로 쓰는 관리형 모드는 기존처럼 살아 있는 일반 호출이 있으면 거부한다.
+관리형 모드에서는 설치기 구현만 다른 후보도 `DEPLOY_COMPATIBILITY_MISMATCH`로 거부한다. 실행 중인 호출이나
 bound 세션이 하나도 없을 때의 `--rollback`은 정지 rollback으로 처리하므로, 판별할 수 없는 프로세스가 있으면
 기존처럼 거부한다.
 
