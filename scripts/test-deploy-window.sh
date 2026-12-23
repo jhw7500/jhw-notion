@@ -80,9 +80,9 @@ check_link_verdict() {
   fi
   (
     TMP=$(mktemp -d "$fixture/link-tmp.XXXXXX")
-    printf '%s\n' '{"code":"DEPLOY_COMPATIBILITY_MISMATCH"}' > "$TMP/activate.out"
+    printf '%s\n' "${FIXTURE_RESULT:-{\"code\":\"DEPLOY_COMPATIBILITY_MISMATCH\"\}}" > "$TMP/activate.out"
     status_json() { printf '{"releaseId":"%s","recoveryPending":0}\n' "$current"; }
-    A=$PWD REL=$rel LIVE=$old_rel rc=$activate_rc rc2=0 SKIP_ACTIVATE=0 NOTE="" MODE=stopped
+    A=$PWD REL=$rel LIVE=$old_rel rc=$activate_rc rc2=0 SKIP_ACTIVATE=0 NOTE="" MODE=${FIXTURE_LINK_MODE:-stopped}
     CLAUDE_LINK="$HOME/.claude/commands/jhw" CODEX_LINK="$HOME/.codex/skills/jhw-task"
     HOST_TRANSITION=0 CODEX_LINK_WAS_PRESENT=$codex_was_present
     short() { local release=${1#r-}; printf '%s' "${release:0:7}"; }
@@ -109,6 +109,18 @@ grep -q '배포 거부' "$fixture/output"
 check_link_verdict 4 1 "$old_rel" "$old_rel" skills/claude "$old_rel" 1 skills/wrong
 grep -q '상태 확인 필요' "$fixture/output"
 echo '8개 링크 판정 분기 통과'
+
+# 호환 배포는 세션을 끄지 않으므로 재시작이 아니라 적용 시점을 안내한다.
+FIXTURE_LINK_MODE=compatible check_link_verdict 0 0 "$rel" "$rel" skills/claude missing 0
+grep -q '열린 세션은 그대로 쓰면 됩니다' "$fixture/output"
+if grep -q '다시 시작해도 됩니다' "$fixture/output"; then exit 1; fi
+FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_CONSUMERS_ACTIVE","reason":"unbound_incompatible"}}' \
+  check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
+grep -q '오래 열려 있던 세션을 닫고' "$fixture/output"
+FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_CONSUMERS_ACTIVE"}}' \
+  check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
+if grep -q '오래 열려 있던 세션을 닫고' "$fixture/output"; then exit 1; fi
+echo '3개 호환 배포 안내 분기 통과'
 
 # 실제 EXIT trap을 별도 셸에서 실행해 복원 후 최종 출력과 종료 코드를 확인한다.
 sed -n '/^start_containers() {/,/^trap restore EXIT$/p' "$driver" > "$fixture/restore.sh"

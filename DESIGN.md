@@ -417,8 +417,11 @@ admission과 inventory를 다시 얻는다. worker timeout이나 parent EOF는 c
 restore하지 않으며, child가 끝날 때까지 상속 lease와 pending evidence가 남는다.
 
 v2 pair 사이의 `--activate-compatible`과 `--rollback`은 deploy EX와 짧은 publication EX를
-사용하며 호환되는 live root를 허용한다. compatibility digest나 MCP 계약이 다른 v2 rollback만
-admission EX와 정지 inventory를 추가로 요구한다. 따라서 `--rollback`이라는 명령 이름만으로
+사용하며 호환되는 live root를 허용한다. 실행 중인 일반 호출(wrapper 없이 시작해 parent binding이 없는
+invocation)도 자기 release가 후보와 호환되면 허용한다. 호환 여부는 저장된 compatibility digest에서
+설치기 구현의 내용만 뺀 값으로 비교한다. 이 비교 값이나 MCP 계약이 다른 v2 rollback만
+admission EX와 정지 inventory를 추가로 요구한다. 전담 서비스 UID의 관리형 모드는 저장된 digest를
+그대로 비교하고 일반 호출이 살아 있으면 거부한다. 따라서 `--rollback`이라는 명령 이름만으로
 정지 경계를 판단하지 않고 현재 snapshot과 선택된 predecessor pair의 계약을 함께 본다.
 
 설치 흔적이 없는 host의 첫 activation은 stable bootstrap을 설치하고 기존 ownership-aware no-clobber transaction으로
@@ -493,7 +496,9 @@ Registry/worktree/authority/journal/handoff/portfolio 계약 모듈은 지문에
 generation 2의 세 helper(`runtime-entry.mjs`, `runtime-safety.mjs`, `runtime-store.mjs`)의
 내용 hash에 한정한다. 세 helper도 경로·종류·권한은 유지하고 후보 bytes를 별도 `bootstrapId`
 세대로 봉인한다. 모든 symlink target, stable router 세 파일, 설정·schema·스킬 실행
-스크립트·wiring·deploy·dependency bytes는 계속 보호한다. 스킬은 `current/skills`를 읽으므로
+스크립트·wiring·deploy·dependency bytes는 계속 보호한다. 다만 generation 2 pair의 공존을 비교할 때는
+설치기 구현(`runtime-deploy.mjs`)의 내용도 뺀다. 이 파일은 배포를 실행하는 checkout에서만 동작하고
+보존된 release의 호출은 쓰지 않는다. 저장하는 지문은 이 내용을 계속 포함한다. 스킬은 `current/skills`를 읽으므로
 문서 내용 변경도 공존 중인 이전 control 구현과의 절차 호환성을 검토해야 한다.
 managed v1 설치가 이 generation 2 계약으로 처음 들어올 때는 consumer 정지 후 일반 activation,
 Codex 설정 이행, bootstrap refresh를 요구한다. fresh host의 generation 2 첫 activation은 첫

@@ -210,7 +210,7 @@ const path=require('node:path');
   assert.equal(boundCall.releaseRoot,path.join(f.root,'.jhw-runtime/releases',pair.releaseId));
   assert.equal(observed.unbound.status,75);
   assert.equal(observed.unbound.stderr,'DEPLOY_MAINTENANCE\n');
-  assert.ok(observed.unbound.elapsed>=450&&observed.unbound.elapsed<1000,`new root waited ${observed.unbound.elapsed}ms`);
+  assert.ok(observed.unbound.elapsed>=1900&&observed.unbound.elapsed<3000,`new root waited ${observed.unbound.elapsed}ms`);
 });
 
 test('production runtime entry returns retryCurrent when current moved after router selection', async t => {

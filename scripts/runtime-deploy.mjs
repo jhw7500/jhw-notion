@@ -3,8 +3,8 @@ import path from 'node:path';
 import {createHash, randomBytes} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {DeploymentError, trustedDirectory, trustedFile, acquireLease, inspectConsumers, inspectSessionConsumers, observeSessionConsumers, requireQuiescence,prepareAtomicRename,atomicRename} from './runtime-safety.mjs';
-import {prepareRelease, validateRelease, readActivation, validCurrent, publishActivation, rollbackActivation, createSessionBinding, resolveSessionBinding, inspectSessionBindings, releaseCompatibility,ensureBootstrapGeneration,prepareRuntimeEvidence,revalidateRuntimeEvidence,preparePairActivation,publishPreparedActivation,inspectSessionBindingsV2,resolveSessionBindingV2,selectPairRollbackTarget,validRuntimePair,preparePairPublicationEvidence,preparePrunePublicationEvidence,revalidatePairPublicationEvidence,revalidateRetainedPruneEvidence,verifyPairPublicationConsumer,prepareMigrationAnchor,readMigrationAnchor,releaseRuntimeGeneration,verifyMigrationOriginal,prepareTransitionPointer,inspectTransitionPointer,publishTransitionPointer} from './runtime-store.mjs';
+import {DeploymentError, trustedDirectory, trustedFile, acquireLease, inspectConsumers, inspectSessionConsumers, inspectRuntimeServers, observeSessionConsumers, requireQuiescence,prepareAtomicRename,atomicRename} from './runtime-safety.mjs';
+import {prepareRelease, validateRelease, readActivation, validCurrent, publishActivation, rollbackActivation, createSessionBinding, resolveSessionBinding, inspectSessionBindings, releaseCompatibility, releaseInterchange,ensureBootstrapGeneration,prepareRuntimeEvidence,revalidateRuntimeEvidence,preparePairActivation,publishPreparedActivation,inspectSessionBindingsV2,resolveSessionBindingV2,selectPairRollbackTarget,validRuntimePair,preparePairPublicationEvidence,preparePrunePublicationEvidence,revalidatePairPublicationEvidence,revalidateRetainedPruneEvidence,verifyPairPublicationConsumer,prepareMigrationAnchor,readMigrationAnchor,releaseRuntimeGeneration,verifyMigrationOriginal,prepareTransitionPointer,inspectTransitionPointer,publishTransitionPointer} from './runtime-store.mjs';
 import {installBootstrap, validateBootstrap,prepareRouterV2,bootstrapObjectProof,moveBootstrapObject} from './runtime-entry.mjs';
 import {DEPLOY_VARIABLE_KEYS,applyRuntimePrune,planRuntimePrune,prepareRuntimePrune,pruneExecutionRoute,recordDeploymentRetention,readRuntimeJournalV2,findLegacyActivationReceipt,findCompletedBootstrapMigration} from './runtime-prune.mjs';
 import {readGuardHostPolicy,captureGuardTransitionEvidence,writeGuardTransitionEvidence,readGuardTransitionEvidence,recordGuardPolicyContext,recordGuardPublishedSnapshots,recordGuardDestination,markGuardTransitionFinalized,findGuardTransitionEvidence,prepareGuardRollbackEvidence,prepareIncompleteGuardRollbackEvidence,restoreGuardRollbackEvidence,prepareMigrationGuardRollback,restoreMigrationGuardRollback} from './runtime-guard.mjs';
@@ -743,12 +743,23 @@ function removePairValidationDirectory(directory) {
     fs.fsyncSync(child.fd);child.verify();fs.rmdirSync(parent.at(path.basename(directory)));fs.fsyncSync(parent.fd);parent.verify();
   }finally{child.close();parent.close();}
 }
+const liveRoots=rows=>rows.filter(row=>row.kind==='session'&&row.live).map(({live,...row})=>row).sort((a,b)=>a.id.localeCompare(b.id));
 function pairRows(repositoryRoot) {
   if(inspectSessionBindings({repositoryRoot}).length)fail('DEPLOY_COMPATIBILITY_MISMATCH','v1_session');
   const rows=inspectSessionBindingsV2({repositoryRoot});
   if(rows.some(row=>row.kind==='invocation'&&row.parentBinding===null))fail('DEPLOY_CONSUMERS_ACTIVE','unbound_invocation');
-  const roots=rows.filter(row=>row.kind==='session'&&row.live).map(({live,...row})=>row).sort((a,b)=>a.id.localeCompare(b.id));
-  return {rows,roots};
+  return {rows,roots:liveRoots(rows)};
+}
+/** Records for an update that keeps sessions open. A plain call (no session wrapper) holds its own record and lease
+ * and stays on its release, so it blocks only when that release and the candidate cannot serve side by side. Calls that
+ * register later are bound to the current release, which the deploy lease fixes and which is compared separately. */
+function sessionKeepingRows(repositoryRoot,interchange,candidate) {
+  if(inspectSessionBindings({repositoryRoot}).length)fail('DEPLOY_COMPATIBILITY_MISMATCH','v1_session');
+  const rows=inspectSessionBindingsV2({repositoryRoot,yieldIndex:true});
+  const calls=rows.filter(row=>row.kind==='invocation'&&row.parentBinding===null);
+  return {rows,roots:liveRoots(rows),calls,requireInterchangeable() {
+    if(calls.some(row=>interchange(row.releaseId)!==interchange(candidate.releaseId)))fail('DEPLOY_CONSUMERS_ACTIVE','unbound_incompatible');
+  }};
 }
 function pairConsumerVerifier({repositoryRoot,roots,prepared}) {
   return observation=>{
@@ -764,6 +775,25 @@ function pairProcessInventory({repositoryRoot,procRoot,roots,prepared=null}) {
     pairConsumerVerifier({repositoryRoot,roots,prepared}));
   if(inventory.uncertain)throw Object.assign(new DeploymentError('DEPLOY_INVENTORY_UNCERTAIN'),{inventory});
   if(!inventory.clear)throw Object.assign(new DeploymentError('DEPLOY_CONSUMERS_ACTIVE'),{inventory});
+  return inventory;
+}
+const BOOTSTRAP_LAUNCHERS=['jhw-runtime-entry','jhw-runtime-control','jhw-runtime-hook'].map(name=>path.join('.jhw-runtime/bootstrap',name));
+const outside=(root,file)=>path.relative(root,file).split(path.sep)[0]==='..';
+// Clients hold no release, and a call that enters through the installed bootstrap registers its own record. The scan
+// names a launcher by its file name alone, so resolve the link: another checkout's launcher never uses this store.
+function plainConsumer(repositoryRoot,{category,entry,token}) {
+  if(category==='tui'||category==='app_server')return token===undefined;
+  if(typeof entry!=='string'||!path.isAbsolute(entry))return false;
+  let root;let file;try{root=fs.realpathSync(repositoryRoot);file=fs.realpathSync(entry);}catch{return false;}
+  if(outside(repositoryRoot,entry)&&outside(root,file))return true;
+  return token===undefined&&BOOTSTRAP_LAUNCHERS.includes(path.relative(root,file));
+}
+function sessionKeepingProcessInventory({repositoryRoot,procRoot,roots,prepared}) {
+  const bound=pairConsumerVerifier({repositoryRoot,roots,prepared});
+  const {inventory,unresolved}=inspectRuntimeServers({repositoryRoot,procRoot,excludePids:[process.pid]},
+    observation=>bound(observation)||plainConsumer(repositoryRoot,observation));
+  if(unresolved.length)throw Object.assign(new DeploymentError('DEPLOY_INVENTORY_UNCERTAIN'),{inventory});
+  if(Object.values(inventory.counts).some(count=>count>0))throw Object.assign(new DeploymentError('DEPLOY_CONSUMERS_ACTIVE','direct_server'),{inventory});
   return inventory;
 }
 function observePairProcesses({repositoryRoot,procRoot,roots,prepared,stage}) {
@@ -918,17 +948,18 @@ function classifyRootRevalidationError({repositoryRoot,expected,error}) {
   if(rootMembershipChanged(expected,actual))fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');
   throw error;
 }
-function deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope}) {
+function deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions=false}) {
+  if(keepSessions)return sessionKeepingProcessInventory({repositoryRoot,procRoot,roots,prepared});
   if(managedScope===null)return pairProcessInventory({repositoryRoot,procRoot,roots,prepared});
   requireManagedScope(managedScope,repositoryRoot);
   return {boundary:'dedicated-service',sessionRoots:roots.length,invocationRecords:managedScope.hasInvocationRecords()};
 }
-function completePreparedPairInventory({repositoryRoot,procRoot,current,evidence,snapshot=pairRows(repositoryRoot),managedScope=null}) {
+function completePreparedPairInventory({repositoryRoot,procRoot,current,evidence,snapshot=pairRows(repositoryRoot),managedScope=null,keepSessions=false}) {
   const prepared=preparePairPublicationEvidence({repositoryRoot,evidence,current,roots:snapshot.roots});
   let roots;
   try{roots=requirePreparedRootMembership(snapshot.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared}));}
   catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
-  const processes=deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope});
+  const processes=deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions});
   try{roots=requirePreparedRootMembership(snapshot.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared}));}
   catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
   return {rows:snapshot.rows,roots,processes,prepared};
@@ -947,7 +978,8 @@ function observePreparedPairInventory({repositoryRoot,procRoot,current,evidence,
 }
 /** Module-only diagnostic surface. It follows candidate validation and both MCP
  * probes from compatible deployment, then structurally returns before activation
- * preparation, journal publication, pointer intent, or rename. */
+ * preparation, journal publication, pointer intent, or rename. It measures the strict
+ * inventory (no plain calls, no unclassified processes), not the session-keeping one. */
 export async function observeCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,
   releaseId,rollback=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,observe}) {
   const runtime=path.join(repositoryRoot,'.jhw-runtime');
@@ -1249,6 +1281,16 @@ async function reinstallCurrentWiring({repositoryRoot, home, environment, origin
   return {unprotected: state.variables.INSTALL_UNPROTECTED === '1'};
 }
 
+// Every call that selects the current release holds this lock shared while it registers, so one attempt often meets one.
+const PUBLICATION_ACQUIRE_MS=10_000;
+async function acquirePublicationLease(runtime) {
+  const deadline=performance.now()+PUBLICATION_ACQUIRE_MS;
+  for(;;){
+    try{return acquireLease(path.join(runtime,'publication.lock'),{create:true});}
+    catch(error){if(error.code!=='DEPLOY_LOCK_CONTENDED'||performance.now()>=deadline)throw error;}
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+}
 export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,environment,releaseId,rollback=false,stopped=false,phaseRunner=wiringPhase,phaseTimeoutMs=45000,planTimeoutMs=45000,managedScope=null}) {
   const runtime=path.join(repositoryRoot,'.jhw-runtime');
   let writer;let admission;let publication;let evidence;let publicationEvidence;let directory;let logFd;let state;let journalCandidate;let validationDirectory;
@@ -1313,16 +1355,22 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
       catch(error){if(error.code!=='DEPLOY_BOOTSTRAP_INVALID')throw error;candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,deployLease:writer});}
     }
     if(!validRuntimePair(candidate))fail('DEPLOY_COMPATIBILITY_MISMATCH');
-    const preliminarySnapshot=pairRows(repositoryRoot);
+    // A stopped update and the dedicated service keep the strict rules.
+    const keepSessions=managedScope===null&&!stopped;
+    const interchangeValues=new Map();
+    const interchange=id=>{if(!interchangeValues.has(id))interchangeValues.set(id,releaseInterchange({repositoryRoot,releaseId:id}));return interchangeValues.get(id);};
+    const readRows=()=>keepSessions?sessionKeepingRows(repositoryRoot,interchange,candidate):pairRows(repositoryRoot);
+    const preliminarySnapshot=readRows();
     const pairMap=new Map([pairOf(origin),candidate,...preliminarySnapshot.roots.map(pairOf)].filter(Boolean).map(pair=>[JSON.stringify(pair),pair]));
     evidence=prepareRuntimeEvidence({repositoryRoot,pairs:[...pairMap.values()]});
-    const preliminary=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot:preliminarySnapshot,managedScope});
-    const active=preliminary.roots.length>0||(managedScope!==null
+    const preliminary=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot:preliminarySnapshot,managedScope,keepSessions});
+    const active=preliminary.roots.length>0||(preliminarySnapshot.calls?.length??0)>0||(managedScope!==null
       ?preliminary.processes.invocationRecords:Object.values(preliminary.processes.bound).some(value=>value>0));
-    const compatible=candidate.compatibilityDigest===origin.compatibilityDigest;
+    const compatible=keepSessions?interchange(candidate.releaseId)===interchange(origin.releaseId):candidate.compatibilityDigest===origin.compatibilityDigest;
     if(managedScope!==null&&!compatible)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
     if(active&&!compatible)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
     if(!compatible&&!rollback&&!stopped)fail('DEPLOY_COMPATIBILITY_MISMATCH','incompatible_candidate');
+    preliminarySnapshot.requireInterchangeable?.();
     state={version:2,kind:'pair',status:'pending',operation:rollback?'rollback':'activate',phase:'prepared',origin,
       candidate,destination:null,witness:null,outcome:null};
     journalCandidate=createPairJournalCandidate(repositoryRoot,state);directory=journalCandidate.staging;
@@ -1348,7 +1396,8 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     }
     const prepared=preparePairActivation({repositoryRoot,pair:candidate,expectedCurrent:origin,rollback,deployLease:writer});
     directory=publishPairJournal(journalCandidate);
-    const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,managedScope});
+    const snapshot=readRows();snapshot.requireInterchangeable?.();
+    const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot,managedScope,keepSessions});
     publicationEvidence=before.prepared;
     // Stopped writers hold admission.lock exclusively across this validated
     // inventory and the pointer update. bindEntryPair requires shared admission
@@ -1362,12 +1411,12 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
       before.processes=quiet;
     }
     let started;let current;let processes;let roots;
-    publication=acquireLease(path.join(runtime,'publication.lock'),{create:true});
+    publication=await acquirePublicationLease(runtime);
     let quietAtPublication;
     try {
       started=process.hrtime.bigint();
       phaseRunner.observe?.({phase:'publication_acquired',exclusive:true,elapsedNs:'0'});
-      processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope});
+      processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope,keepSessions});
       try{roots=requirePreparedRootMembership(before.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared:publicationEvidence,observer:phaseRunner.observe}));}
       catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
       if(stopped||stoppedRollback){
@@ -2015,10 +2064,10 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
   if(command.releaseId){
    if(managedScope!==null||hasManagedInvocationStore(repositoryRoot))fail('DEPLOY_MANAGED_MODE_REQUIRED');
    if(current?.version!==2)fail('DEPLOY_COMPATIBILITY_MISMATCH','v2_current_required');
-   const digest=releaseCompatibility({repositoryRoot,releaseId:command.releaseId});
+   const interchangeable=releaseInterchange({repositoryRoot,releaseId:command.releaseId})===releaseInterchange({repositoryRoot,releaseId:current.releaseId});
    const hostTransition=verifyStoppedCandidate({repositoryRoot,home,origin:current,releaseId:command.releaseId});
    await verifyCandidateMcpContract({repositoryRoot,home,environment,origin:current,releaseId:command.releaseId,hostTransition,phaseTimeoutMs});
-   candidate={releaseId:command.releaseId,activationMode:digest===current.compatibilityDigest?'compatible':'stopped',mcpContractVerified:true,
+   candidate={releaseId:command.releaseId,activationMode:interchangeable?'compatible':'stopped',mcpContractVerified:true,
      ...(hostTransition?{hostWiringTransition:true}:{})};
   }
   return {code:'DEPLOY_STATUS',advisory:true,...(candidate?{candidate}:{}),releaseId:current?.releaseId??null,predecessorAvailable:current?.predecessorActivationId!==null&&current!==null,recoveryPending:pending(runtime).length+pendingPairJournalCount(repositoryRoot),inventory};

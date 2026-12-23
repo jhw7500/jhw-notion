@@ -129,7 +129,7 @@ control/hook link 또는 지원 TUI 설정 파일이 하나라도 있으면 buil
 | `./install.sh --prepare` | private stage에서 `npm ci`와 build를 수행하고 immutable release를 검증·보존한다. live pointer와 HOME은 그대로다. source 입력(`skills`, `mcp-server/src`, `mcp-server/scripts` 등) 아래에 git이 무시하는 파일이 있으면 `DEPLOY_SOURCE_INVALID` / `ignored_source_files`로 거부한다. 검사는 복사·build 전에 하고 build 뒤에 다시 한다(`.git`·`.ai`·`.superpowers`·`node_modules`·`dist` 아래는 release에서 빠지므로 대상이 아니다). 추적되지 않았지만 무시되지 않은 파일은 release에 복사되고 `dirty: true`로 보고된다. git은 빈 무시 디렉터리를 나열하지 않으므로, 비어 있거나 내용이 모두 제외 이름(`node_modules` 등) 아래에 있는 무시 디렉터리는 거부되지 않고 `dirty`에도 반영되지 않은 채 빈 디렉터리로 release에 복사된다. 인자 없는 첫 설치도 같은 staged build를 거치므로 같은 검사를 받는다. |
 | `./install.sh --status` | 선택된 release, predecessor 유무, pending recovery 수와 `tui`·`app_server`·`legacy`·`managed` 집계만 반환하는 advisory 조회다. |
 | `./install.sh --status RELEASE_ID` | 기존 v2 설치에서 보존된 후보의 지문, 정지 전환의 정적 조건, 현재·후보 MCP 번들의 계약을 확인한 뒤 `candidate.activationMode`와 `candidate.mcpContractVerified: true`를 반환한다. |
-| `./install.sh --activate-compatible RELEASE_ID` | v2에서는 release와 bootstrap 세대의 검증된 pair를 게시한다. 기존 bound root는 원래 pair를 유지하며, 신규 root만 새 pair를 선택한다. 후보 검증 뒤 publication exclusive 구간에서는 봉인한 root/process 증거와 pointer만 다시 확인한다. |
+| `./install.sh --activate-compatible RELEASE_ID` | v2에서는 release와 bootstrap 세대의 검증된 pair를 게시한다. 기존 bound root와 실행 중인 일반 호출은 원래 pair를 유지하며, 신규 root와 다음 호출이 새 pair를 선택한다. 후보 검증 뒤 publication exclusive 구간에서는 봉인한 root/process 증거와 pointer만 다시 확인한다. |
 | `./install.sh --activate RELEASE_ID` | consumer가 없음을 확인하고 exclusive admission을 유지한 채 지정한 retained release를 활성화한다. |
 | `./install.sh --activate RELEASE_ID --guard-observe` | 기존 managed v1 설치를 명시적 host 관찰 모드로 전환한다. 현재 배선을 먼저 검증하고 Claude·Codex 네 이벤트를 배선한 뒤 private policy를 마지막에 게시한다. 첫 설치와 `--adopt-from` 조합은 거부한다. 이미 관찰 모드면 일반 activate와 같다. |
 | `./install.sh --activate RELEASE_ID --adopt-from LEGACY_CHECKOUT` | 첫 managed activation 전용. 같은 저장소의 다른 checkout(정규 절대경로, 같은 git common dir)이 남긴 legacy 설치를 넘겨받는다. 그 checkout을 정확히 가리키는 legacy 링크와 `node <LEGACY_CHECKOUT>/mcp-server/dist/index.js` MCP 항목만 adopt하며 env 키는 보존하고, 이 release에 없는 이름의 legacy Codex 링크는 제거한다(실패 시 preimage로 복원). 두 checkout 모두 consumer가 없어야 한다. 보존된 기본값 외 env는 이후 `--uninstall`에서 항목과 함께 사라지므로 재설치 뒤 다시 입력해야 한다. |
@@ -226,7 +226,8 @@ Markdown의 내용 변경을 허용한다. 파일 경로·종류·권한과 모�
 | 스킬의 `scripts` 아래 파일과 모든 symlink | 실행 스크립트 내용과 링크 대상까지 같음 |
 | v2 세대 helper(`runtime-entry.mjs`, `runtime-safety.mjs`, `runtime-store.mjs`) | generation 2끼리는 내용만 달라도 됨. 세 파일의 경로·종류·권한은 같아야 하며 후보 bytes는 별도 `bootstrapId` 세대로 봉인됨 |
 | stable router(`jhw-runtime-entry`, `jhw-runtime-control`, `jhw-runtime-hook`) | 집합·내용·권한까지 같음. router contract 변경은 live 호환 전환 대상이 아님 |
-| 공용 wiring, deploy 구현, package/lockfile, 실제 dependency bytes, 그 밖의 공용 파일 | 집합·내용·권한까지 같음 |
+| 설치기 구현(`runtime-deploy.mjs`) | generation 2끼리는 내용만 달라도 됨. 배포를 실행하는 checkout에서만 동작하고 보존된 release의 호출은 이 파일을 쓰지 않는다. 저장되는 지문에는 계속 포함한다. 전담 서비스 UID로 쓰는 관리형 모드는 저장된 지문을 비교하므로 내용까지 같아야 함 |
+| 공용 wiring, package/lockfile, 실제 dependency bytes, 그 밖의 공용 파일 | 집합·내용·권한까지 같음 |
 
 공유 기록을 직접 쓰는 store와 Registry/worktree/authority/journal/handoff/portfolio 계약 모듈은
 구현 allowlist에 자동 포함하지 않는다. 이들 파일의 변경도 계속 내용 전체로 비교한다.
@@ -289,11 +290,39 @@ metadata로 보고 계약 비교에서 제외한다. MCP 형식 검증을 통과
 공존 전환은 candidate 검증과 MCP 계약 비교를 publication lock 밖에서 마친다. 그 뒤 짧은
 publication exclusive 구간에서 봉인한 root/process membership과 destination evidence를
 재검증하고 pair pointer만 게시한다. 이 구간이 1초를 넘으면 pointer를 바꾸지 않고
-`DEPLOY_SOURCE_CHANGED`로 거부한다. admission lock을 단독으로 쥔 정지 전환과 세션 없는 rollback은
+`DEPLOY_SOURCE_CHANGED`로 거부한다. 새 호출은 이 구간을 2초까지 기다린다. 이 대기는 호출이 고른 release의 helper에 들어 있으므로, 0.5초까지만 기다리던 release가 current인 배포에서는 일부 호출이 `DEPLOY_MAINTENANCE`나 `DEPLOY_SESSION_INVALID`로 거부될 수 있고 다시 실행하면 된다. admission lock을 단독으로 쥔 정지 전환과 세션 없는 rollback은
 새 세션이 이미 시작되지 못하므로 5초까지 허용한다. bound 호출은 current와 publication lock을 읽지 않고
 parent pair와 bootstrap 세대 lease를 사용하므로 기존 root는 전환 중·후에도 원래 pair를 유지한다.
-`--rollback`도 v2 pair 사이에서는 같은 publication 경로를 사용한다. compatibility digest가
+`--rollback`도 v2 pair 사이에서는 같은 publication 경로를 사용한다. 위 호환 조건이
 다르거나 MCP 계약이 달라지는 rollback은 consumer가 없는 정지 상태에서만 허용한다.
+
+#### 일반 세션을 연 채 배포하기
+
+일반 세션은 wrapper 없이 실행한 평소의 `claude`·`codex`다. hook, control, MCP 서버는 시작할 때마다
+그 시점의 current pair를 고르고 자기 호출 기록과 lease를 남긴다. 그래서 `--activate-compatible`과
+호환 `--rollback`은 일반 세션을 끄지 않고 진행한다.
+
+| 열린 세션에서 쓰는 것 | 새 release가 적용되는 시점 |
+|---|---|
+| hook, control 명령 | 다음 호출부터 |
+| MCP 도구 | 새 세션부터. Claude Code에서는 `/mcp`에서 다시 연결한 뒤부터 |
+
+판정은 호출 기록으로 한다.
+
+- 실행 중인 일반 호출의 release가 후보와 호환되지 않으면 `DEPLOY_CONSUMERS_ACTIVE` / `unbound_incompatible`로
+  거부한다. 비호환 전환은 정지 상태에서만 하므로 보통은 생기지 않는 상태를 막는 검사다. 그 호출을 띄운
+  세션을 닫거나 정지 배포를 쓴다.
+- 후보가 current와 호환되지 않거나 기존 MCP 도구 계약을 바꾸면 거부하고 default를 유지한다.
+- 프로세스 목록은 기록을 남기지 않는 서버를 찾는 데만 쓴다. bootstrap을 거치지 않고 이 checkout이나
+  release에서 직접 실행한 서버가 있으면 `DEPLOY_CONSUMERS_ACTIVE` / `direct_server`로 거부한다. 다른 checkout의
+  서버와 hook은 세지 않는다. 판별할 수 없는 프로세스는 명령줄이 이 저장소의 런타임 파일을 가리킬 때만
+  `DEPLOY_INVENTORY_UNCERTAIN`으로 거부한다. 작업 폴더가 지워졌거나 읽을 수 없으면 상대 경로가 어디를 가리키는지
+  알 수 없으므로 런타임 파일과 이름만 같아도 거부한다. 명령줄도 읽을 수 없는 프로세스는 확인하지 못한다.
+
+정지 배포, `--prune`, 전담 서비스 UID로 쓰는 관리형 모드는 기존처럼 살아 있는 일반 호출이 있으면 거부한다.
+관리형 모드에서는 설치기 구현만 다른 후보도 `DEPLOY_COMPATIBILITY_MISMATCH`로 거부한다. 실행 중인 호출이나
+bound 세션이 하나도 없을 때의 `--rollback`은 정지 rollback으로 처리하므로, 판별할 수 없는 프로세스가 있으면
+기존처럼 거부한다.
 
 세션 연속성을 확인할 때는 서로 다른 helper로 빌드한 두 release와 세 개 이상의 bound 세션을
 사용한다. 각 호출의 시작부터 종료까지 시간을 재고, 호환 활성화·rollback·prune 중에도
@@ -322,8 +351,8 @@ shared fingerprint와 bootstrap을 확인해 확실한 미게시/게시 상태�
   편입하지 않는다.
 - 고정 단위는 wrapper로 시작한 프로세스다. 같은 app-server를 공유하는 여러 채팅은
   같은 release를 사용하며, 새 버전을 사용하려면 독립 wrapper/서버를 시작해야 한다.
-- 기존 외부 서버에 접속하는 proxy, binding이 없는 consumer, PID/부모 관계나 lease가
-  불확실한 consumer는 호환 전환을 차단한다.
+- 정지 배포는 기존 외부 서버에 접속하는 proxy, binding이 없는 consumer, PID/부모 관계나 lease가
+  불확실한 consumer가 있으면 전환하지 않는다. 호환 전환은 위 「일반 세션을 연 채 배포하기」의 기준을 따른다.
 - 마지막 검사 중 root가 종료되어 준비한 세션 목록이 달라지면 `DEPLOY_CONSUMERS_ACTIVE` /
   `root_membership_changed`로 중단한다. 세션 종료가 끝나면 같은 릴리스를 다시 검사할 수 있다.
 - skills는 current/skills 링크를 유지하므로 기존 세션에서도 갱신된 문서를 읽을 수 있다.
@@ -369,12 +398,12 @@ maintenance gate를 통과하며, Codex 설정 이행이 끝나지 않으면 boo
 `--activate-compatible`이 새 bootstrap 세대를 준비해 pair로 게시하므로 정지 refresh를 반복하지
 않는다. v2 `--refresh-bootstrap`은 current pair와 stable router를 검증하는 no-op이다.
 
-| 변경/상태 | 공개 경로 | live bound root |
+| 변경/상태 | 공개 경로 | live bound root·일반 호출 |
 |---|---|---|
 | 설치 흔적 없는 host의 generation 2 첫 설치 | `--activate RELEASE_ID` | 기존 root가 없다는 첫 설치 gate |
 | managed v1 → generation 2 최초 이행 | `--activate` → `--migrate-codex-config` → `--refresh-bootstrap` | 정지 필수 |
-| generation 2 세대 helper 내용 변경, compatibility/MCP 계약 동일 | `--activate-compatible RELEASE_ID` | 허용. 기존 root는 원래 pair 유지 |
-| compatibility/MCP 계약이 같은 v2 predecessor | `--rollback` | 허용. 기존 root는 원래 pair 유지 |
+| generation 2 세대 helper·설치기 구현 내용 변경, compatibility/MCP 계약 동일 | `--activate-compatible RELEASE_ID` | 허용. 기존 root와 실행 중 호출은 원래 pair 유지 |
+| compatibility/MCP 계약이 같은 v2 predecessor | `--rollback` | 허용. 기존 root와 실행 중 호출은 원래 pair 유지 |
 | 지문이 다르고 정지 전환의 router·wiring·영속 계약 및 MCP 검사를 통과한 v2 후보 | `--activate RELEASE_ID`, 복원은 `--rollback` | 정지 필수 |
 | 공유 영속 계약 선언, stable router, host wiring 변경 | 별도 이행 절차 필요 | 정지 배포 대상에서 제외 |
 | 최초 v2 pair → migration anchor의 v1 복원 | `--rollback` | 정지 필수 |
@@ -426,7 +455,7 @@ bounded release/consumer 정보만
 |---|---|
 | `DEPLOY_ATOMIC_RENAME_UNSUPPORTED`, `DEPLOY_ATOMIC_RENAME_HELPER_FAILED` | Python3 경로·권한과 libc/kernel의 두 renameat2 연산 지원을 확인한다. 지원 검사 실패 시 live bootstrap/current는 변경하지 않는다. 진행 중 실행 실패라면 journal을 보존하고 동일 명령으로 복구한다. |
 | `DEPLOY_ATOMIC_DESTINATION_EXISTS`, `DEPLOY_ATOMIC_RENAME_FAILED`, `DEPLOY_ATOMIC_RENAME_INVALID` | 목적지·보존 슬롯·journal을 지우지 않고 객체 경합 또는 실행 오류를 조사한다. 처음 설치는 같은 release의 `--activate`, 이행은 `--refresh-bootstrap`, legacy 복원은 `--rollback`이 해당 journal의 복구 명령이다. |
-| `DEPLOY_CONSUMERS_ACTIVE`, `DEPLOY_INVENTORY_UNCERTAIN` | TUI와 app server를 시작하지 못하게 유지하고 supported consumer 또는 `/proc` 관측 불확실성을 해소한다. `--status`는 참고용이며 activation gate를 대체하지 않는다. |
+| `DEPLOY_CONSUMERS_ACTIVE`, `DEPLOY_INVENTORY_UNCERTAIN` | 정지 배포에서는 TUI와 app server를 시작하지 못하게 유지하고 supported consumer 또는 `/proc` 관측 불확실성을 해소한다. `--activate-compatible`에서는 세션을 모두 끄지 말고 「일반 세션을 연 채 배포하기」의 거부 조건에서 `reason`에 해당하는 프로세스만 정리한다. `--status`는 참고용이며 activation gate를 대체하지 않는다. |
 | `DEPLOY_LOCK_CONTENDED`, managed entry의 `DEPLOY_MAINTENANCE` | 진행 중인 정상 작업이 끝나기를 기다린다. lock file을 지우거나 holder를 종료하지 않는다. |
 | `DEPLOY_SOURCE_INVALID`, `DEPLOY_SOURCE_CHANGED`, `DEPLOY_UNTRUSTED_PATH`, `DEPLOY_RELEASE_INVALID`, `DEPLOY_CURRENT_CHANGED` | 승인 revision의 전용 canonical trusted runtime checkout과 retained manifest/pointer를 검사한다. 임의 tree를 `chmod`하거나 trust 검사를 완화하지 않는다. `DEPLOY_SOURCE_CHANGED`는 게시 구간이 제한 시간을 넘었을 때도 난다. `--status`에서 이전 release와 복구 대기 0건을 확인하고 서버 부하가 낮을 때 같은 명령을 다시 실행한다. |
 | `DEPLOY_SOURCE_INVALID` / `ignored_source_files` | `--prepare`(또는 인자 없는 첫 설치)가 source 입력 아래 git이 무시하는 파일을 찾아 거부했다(복사·build 전 검사, 또는 build 중에 생긴 파일이면 build 뒤 재검사). release는 만들어지지 않는다. 오류는 경로를 내보내지 않으므로 checkout에서 `git ls-files --others --ignored --exclude-standard -- skills mcp-server/src mcp-server/scripts`(전체 입력 목록은 `scripts/runtime-store.mjs`의 `SOURCE_INPUTS`)로 확인하고(출력 중 `node_modules`·`dist` 등 제외 이름 아래 항목은 대상이 아니다), 그 파일을 지우거나 source 입력 밖으로 옮긴 뒤(정말 source라면 ignore 규칙을 고쳐 커밋한 뒤) `--prepare`를 다시 실행한다. |

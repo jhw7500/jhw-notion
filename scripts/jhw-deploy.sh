@@ -793,6 +793,9 @@ for l in "$CLAUDE_LINK" "$CODEX_LINK"; do
 done
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$cur" = "$REL" ] && [ "$pend" = 0 ] && (( links_ok )); then
   VERDICT="=== 배포 완료($(short "$REL")): Claude·Codex 세션을 지금 다시 시작해도 됩니다.${NOTE:+ $NOTE}"
+  if [ "$MODE" = compatible ]; then
+    VERDICT="=== 배포 완료($(short "$REL")): 열린 세션은 그대로 쓰면 됩니다. hook과 control은 다음 호출부터, MCP 도구는 새 세션이나 Claude Code의 /mcp 재연결부터 새 버전을 씁니다.${NOTE:+ $NOTE}"
+  fi
   exit 0
 elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( links_ok )) && (( ! SKIP_ACTIVATE )); then
   VERDICT="=== 배포 거부(rc $rc${code:+, $code}), live는 이전 release 그대로: 다른 세션 재개 가능. 위 출력을 작업 세션에 붙여 주세요."
@@ -802,6 +805,8 @@ elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( links_ok )
     else
       VERDICT+=" 해당 변경을 지원하는 정지 이행 경로가 있는지 README 「배포」 표에서 확인하세요."
     fi
+  elif [ "$MODE" = compatible ] && grep -q '"reason":"unbound_incompatible"' "$TMP/activate.out"; then
+    VERDICT+=" 이번 버전과 함께 쓸 수 없는 이전 버전의 호출이 실행 중입니다. 오래 열려 있던 세션을 닫고 다시 실행하거나 --stopped를 쓰세요."
   fi
   exit "$rc"
 fi

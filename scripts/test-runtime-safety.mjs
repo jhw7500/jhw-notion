@@ -320,12 +320,12 @@ test('inventory matches only exact legacy and known managed runtime entry paths'
   const entries = [
     '/mcp-server/dist/index.js', '/mcp-server/dist/control/cli.js', '/mcp-server/dist/control/hook-adapter.js', '/scripts/jhw-control-hook',
     '/.jhw-runtime/bootstrap/jhw-runtime-entry', '/.jhw-runtime/current/mcp-server/dist/index.js',
-    `/.jhw-runtime/releases/r-${'a'.repeat(40)}-${'b'.repeat(64)}/mcp-server/dist/control/cli.js`, `/.jhw-runtime/activations/a-${'c'.repeat(32)}/scripts/jhw-control-hook`,
+    `/.jhw-runtime/releases/r-${'a'.repeat(40)}-${'b'.repeat(64)}/mcp-server/dist/control/cli.js`, `/.jhw-runtime/activations/a-${'c'.repeat(32)}/scripts/jhw-control-hook`, `/.jhw-runtime/v2/activations/a-${'c'.repeat(32)}/mcp-server/dist/index.js`,
   ];
   entries.forEach((entry, i) => addProcess(options, i + 100, ['node', root + entry]));
   addProcess(options, 200, ['node', `${root}-other/mcp-server/dist/index.js`]);
   addProcess(options, 201, ['node', `${root}/.jhw-runtime/releases/r-abc123/other/index.js`]);
-  assert.deepEqual(inspectConsumers(options), { clear: false, counts: { tui: 0, app_server: 0, legacy: 4, managed: 4 }, uncertain: 0 });
+  assert.deepEqual(inspectConsumers(options), { clear: false, counts: { tui: 0, app_server: 0, legacy: 4, managed: 5 }, uncertain: 0 });
 });
 
 test('installed control launcher identities block even when argv uses the symlink name', t => {
