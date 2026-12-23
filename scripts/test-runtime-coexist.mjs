@@ -958,16 +958,151 @@ test('a dead unbound v2 invocation record does not block a compatible update',as
   const id=path.basename(path.dirname(manifest));
   assert.throws(()=>assertNoBindingRecords(f.root),error=>error.code==='ERR_ASSERTION'&&error.message.includes(id));
 });
-// Preservation: an unbound invocation whose lease is held is still refused with its exact reason.
-test('a live unbound v2 invocation still blocks a compatible update as unbound_invocation',async t=>{
-  const f=await v2Fixture(t);const admission=acquireLease(path.join(f.root,'.jhw-runtime/admission.lock'),{shared:true});
-  let binding;try{binding=bindEntryPair({repositoryRoot:f.root,kind:'invocation',selectedPair:f.pairA,admissionLease:admission});}finally{admission.close();}
-  t.after(()=>binding.close());
-  const row=inspectSessionBindingsV2({repositoryRoot:f.root}).find(item=>item.id===binding.id);
-  assert.equal(row?.live,true);assert.equal(row.parentBinding,null);
-  write(f.root,'mcp-server/src/index.ts','export const generation="v2-live-unbound";');const candidate=await f.prepare();
-  await assert.rejects(compatible(f,candidate.releaseId),{code:'DEPLOY_CONSUMERS_ACTIVE',reason:'unbound_invocation'});
-  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,f.pairA.releaseId);
+// #322: a call started without a session wrapper keeps its own release, so a session-preserving update can pass it.
+function fakeProcess(f,pid,argv,{unreadable=false,cwd=f.root}={}) {
+  const p=path.join(f.procRoot,String(pid));fs.mkdirSync(p);if(unreadable)return;
+  const uid=process.getuid();write(p,'status','Uid:\t'+[uid,uid,uid,uid].join('\t')+'\n',0o600);
+  write(p,'stat',`${pid} (fixture) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n`,0o600);
+  write(p,'cmdline',argv.map(value=>value+'\0').join(''),0o600);write(p,'environ','',0o600);if(cwd!==null)fs.symlinkSync(cwd,path.join(p,'cwd'));
+}
+async function plainCall(t,f) {
+  const child=spawn(process.execPath,[f.entry,'control','--hold'],{stdio:['pipe','pipe','pipe']});
+  let output='';let stderr='';child.stdout.on('data',part=>{output+=part;});child.stderr.on('data',part=>{stderr+=part;});
+  const done=once(child,'close');t.after(async()=>{child.stdin.end();await done;});
+  await until(()=>output.includes('\n')||child.exitCode!==null,'plain call ready');
+  assert.equal(child.exitCode,null,stderr);
+  const row=inspectSessionBindingsV2({repositoryRoot:f.root}).find(item=>item.kind==='invocation'&&item.live&&item.parentBinding===null);
+  assert.ok(row,'the plain call must hold an unbound invocation record');
+  return {child,row,release:JSON.parse(output).release};
+}
+const nextCallRelease=f=>{const result=run(f,['control']);assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout).release;};
+const outcome=async operation=>{try{return (await operation()).code;}catch(error){return `${error.code}/${error.reason??'-'}`;}};
+for(const [label,setup] of [
+  ['alone',()=>{}],
+  ['beside client processes',f=>{fakeProcess(f,100,['claude']);fakeProcess(f,101,['codex','app-server','proxy']);}],
+  ['beside an unreadable process',f=>fakeProcess(f,102,[],{unreadable:true})],
+])test('a plain v2 call '+label+' keeps its release across a compatible update',async t=>{
+  const f=await v2Fixture(t);const call=await plainCall(t,f);assert.equal(call.release,f.pairA.releaseId);setup(f);
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-plain-call";');const candidate=await f.prepare();
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),'DEPLOY_COMPATIBLE_ACTIVATED');
+  assert.equal(call.child.exitCode,null);
+  const row=inspectSessionBindingsV2({repositoryRoot:f.root}).find(item=>item.id===call.row.id);
+  assert.equal(row?.live,true);assert.equal(row.releaseId,f.pairA.releaseId);
+  assert.equal(nextCallRelease(f),candidate.releaseId);
+});
+test('a plain v2 call on a release the candidate cannot replace blocks a compatible update',async t=>{
+  const f=await v2Fixture(t);const call=await plainCall(t,f);
+  write(f.root,'mcp-server/src/control/schemas.ts','export const stateVersion=2;');const other=await f.prepare();
+  const deploy=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));let pairB;
+  try{pairB=ensureBootstrapGeneration({repositoryRoot:f.root,releaseId:other.releaseId,deployLease:deploy});}finally{deploy.close();}
+  seedV2Current(f,pairB,readActivation({repositoryRoot:f.root}));
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-after-schema";');const candidate=await f.prepare();
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),'DEPLOY_CONSUMERS_ACTIVE/unbound_incompatible');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,other.releaseId);assert.equal(call.child.exitCode,null);
+});
+test('an incompatible plain v2 call missing from the first list still blocks a compatible update',async t=>{
+  const f=await v2Fixture(t);const call=await plainCall(t,f);
+  write(f.root,'mcp-server/src/control/schemas.ts','export const stateVersion=2;');const other=await f.prepare();
+  const deploy=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));let pairB;
+  try{pairB=ensureBootstrapGeneration({repositoryRoot:f.root,releaseId:other.releaseId,deployLease:deploy});}finally{deploy.close();}
+  seedV2Current(f,pairB,readActivation({repositoryRoot:f.root}));
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-late-call";');const candidate=await f.prepare();
+  const record=path.join(f.root,'.jhw-runtime/v2/invocations',f.pairA.bootstrapId,call.row.id);const aside=path.join(f.root,'home/late-call');fs.renameSync(record,aside);
+  let returned=false;const phase=async()=>{};phase.observe=value=>{if(value.phase==='candidate_probe_complete'&&!returned){fs.renameSync(aside,record);returned=true;}};
+  assert.equal(await outcome(()=>runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase})),'DEPLOY_CONSUMERS_ACTIVE/unbound_incompatible');
+  assert.equal(returned,true);assert.equal(readActivation({repositoryRoot:f.root}).releaseId,other.releaseId);assert.equal(call.child.exitCode,null);
+});
+for(const [label,file,value] of [
+  ['shared state','mcp-server/src/control/schemas.ts','export const stateVersion=3;'],
+  ['host wiring','scripts/install-wiring.sh','#!/bin/sh\n# changed wiring\n'],
+])test('a plain v2 call blocks an update that changes '+label,async t=>{
+  const f=await v2Fixture(t);const call=await plainCall(t,f);
+  write(f.root,file,value,file.endsWith('.sh')?0o755:0o644);const candidate=await f.prepare();
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),'DEPLOY_CONSUMERS_ACTIVE/stopped_rollback_required');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,f.pairA.releaseId);assert.equal(call.child.exitCode,null);
+});
+test('a release that changes only the installer keeps plain calls through update and rollback',async t=>{
+  const f=await v2Fixture(t);const call=await plainCall(t,f);
+  write(f.root,'scripts/runtime-deploy.mjs','// changed installer\n');const candidate=await f.prepare();
+  const digest=releaseId=>releaseCompatibility({repositoryRoot:f.root,releaseId});
+  assert.notEqual(digest(candidate.releaseId),digest(f.pairA.releaseId),'the stored fingerprint must keep covering the installer');
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status',candidate.releaseId]});
+  assert.equal(status.candidate.activationMode,'compatible');
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),'DEPLOY_COMPATIBLE_ACTIVATED');
+  const activated=readActivation({repositoryRoot:f.root});
+  assert.equal(activated.releaseId,candidate.releaseId);assert.equal(activated.compatibilityDigest,digest(candidate.releaseId));
+  assert.equal(nextCallRelease(f),candidate.releaseId);
+  assert.equal(await outcome(()=>runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--rollback'],phaseRunner:async()=>{}})),'DEPLOY_ROLLED_BACK');
+  assert.equal(nextCallRelease(f),f.pairA.releaseId);assert.equal(call.child.exitCode,null);
+});
+test('candidate status still asks for a stopped update when host wiring changes',async t=>{
+  const f=await v2Fixture(t);write(f.root,'scripts/install-wiring.sh','#!/bin/sh\n# changed wiring\n',0o755);const candidate=await f.prepare();
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),'DEPLOY_COMPATIBILITY_MISMATCH/incompatible_candidate');
+});
+for(const [label,argv,expected,cwd=f=>f.root] of [
+  ['a legacy server',f=>['node',path.join(f.root,'mcp-server/dist/index.js')],'DEPLOY_CONSUMERS_ACTIVE/direct_server'],
+  ['a legacy server behind an unknown interpreter option',f=>['node','--trace-exit',path.join(f.root,'mcp-server/dist/index.js')],'DEPLOY_INVENTORY_UNCERTAIN/-'],
+  ['a legacy server named by a relative path behind an unknown option',()=>['node','--trace-exit','mcp-server/dist/index.js'],'DEPLOY_INVENTORY_UNCERTAIN/-'],
+  ['a legacy server named from its own directory behind an unknown option',()=>['node','--trace-exit','dist/index.js'],'DEPLOY_INVENTORY_UNCERTAIN/-',f=>path.join(f.root,'mcp-server')],
+  ['a legacy server behind an unknown option in an unreadable directory',()=>['node','--trace-exit','dist/index.js'],'DEPLOY_INVENTORY_UNCERTAIN/-',()=>null],
+  ['a legacy hook link behind an unknown option',f=>{const link=path.join(f.home,'.local/bin/old-name');write(f.home,'.local/bin/placeholder','');fs.symlinkSync(path.join(f.root,'scripts/jhw-control-hook'),link);return ['node','--trace-exit',link];},'DEPLOY_INVENTORY_UNCERTAIN/-'],
+  ['another program with the same relative path behind an unknown option',()=>['node','--trace-exit','mcp-server/dist/index.js'],'DEPLOY_COMPATIBLE_ACTIVATED',()=>'/srv/other'],
+  ['a server started straight from a release',f=>['node',path.join(f.root,'.jhw-runtime/releases',f.pairA.releaseId,'mcp-server/dist/index.js')],'DEPLOY_CONSUMERS_ACTIVE/direct_server'],
+  ['a server started straight from an activation',f=>['node',path.join(f.root,'.jhw-runtime/v2/activations',readActivation({repositoryRoot:f.root}).activationId,'mcp-server/dist/index.js')],'DEPLOY_CONSUMERS_ACTIVE/direct_server'],
+  ['a server started straight from a release behind an unknown option',f=>['node','--trace-exit',path.join(f.root,'.jhw-runtime/releases',f.pairA.releaseId,'mcp-server/dist/index.js')],'DEPLOY_INVENTORY_UNCERTAIN/-'],
+  ['a launcher link outside the bootstrap',f=>{const link=path.join(f.home,'.local/bin/jhw-control-hook');write(f.root,'scripts/old-hook','');fs.rmSync(link,{force:true});fs.symlinkSync(path.join(f.root,'scripts/old-hook'),link);return ['node',link];},'DEPLOY_CONSUMERS_ACTIVE/direct_server'],
+  ['a call through the installed launcher link',f=>{const link=path.join(f.home,'.local/bin/jhw-control-hook');fs.rmSync(link,{force:true});fs.symlinkSync(path.join(f.root,'.jhw-runtime/bootstrap/jhw-runtime-hook'),link);return ['node',link,'--adapter','claude','--event','PreToolUse'];},'DEPLOY_COMPATIBLE_ACTIVATED'],
+  ['an unrelated process behind an unknown option',()=>['node','--trace-exit','/srv/other/server.js'],'DEPLOY_COMPATIBLE_ACTIVATED'],
+  ['a hook of another checkout',(f,other)=>['bash',write(other,'home/.local/bin/jhw-control-hook',''),'--adapter','claude'],'DEPLOY_COMPATIBLE_ACTIVATED'],
+  ['a server of another checkout',(f,other)=>['node',write(other,'.jhw-runtime/bootstrap/jhw-runtime-entry',''),'mcp'],'DEPLOY_COMPATIBLE_ACTIVATED'],
+  ['a hook link that no longer resolves',()=>['bash','/srv/removed/jhw-control-hook'],'DEPLOY_CONSUMERS_ACTIVE/direct_server'],
+])test('a compatible update beside '+label+': '+expected.split('/')[0],async t=>{
+  const f=await v2Fixture(t);const other=fs.mkdtempSync(path.join(os.tmpdir(),'jhw-coexist-other-'));t.after(()=>fs.rmSync(other,{recursive:true,force:true}));
+  fakeProcess(f,103,argv(f,other),{cwd:cwd(f)});
+  write(f.root,'mcp-server/src/index.ts','export const generation="v2-beside-process";');const candidate=await f.prepare();
+  assert.equal(await outcome(()=>compatible(f,candidate.releaseId)),expected);
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,expected==='DEPLOY_COMPATIBLE_ACTIVATED'?candidate.releaseId:f.pairA.releaseId);
+});
+test('a compatible update waits for a call that is registering instead of failing',async t=>{
+  const f=await v2Fixture(t);write(f.root,'mcp-server/src/index.ts','export const generation="v2-wait";');const candidate=await f.prepare();
+  let released=0;let acquired=0;let registering;const phase=async()=>{};
+  phase.observe=value=>{
+    // The last candidate probe is the final step before the installer takes the publication lock.
+    if(value.phase==='candidate_probe_complete'&&!registering){registering=acquireLease(path.join(f.root,'.jhw-runtime/publication.lock'),{shared:true,create:true});
+      setTimeout(()=>{released=performance.now();registering.close();},1500);}
+    if(value.phase==='publication_acquired')acquired=performance.now();
+  };
+  assert.equal(await outcome(()=>runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase})),'DEPLOY_COMPATIBLE_ACTIVATED');
+  assert.ok(released>0&&acquired>=released,`acquired ${acquired} released ${released}`);
+});
+test('a new v2 call outlasts a publication that uses its whole one-second budget',async t=>{
+  const f=await v2Fixture(t);const lock=acquireLease(path.join(f.root,'.jhw-runtime/publication.lock'),{create:true});
+  let closed=false;try{
+    const child=spawn(process.execPath,[f.entry,'control'],{stdio:['ignore','pipe','pipe']});let output='';let stderr='';
+    child.stdout.on('data',part=>{output+=part;});child.stderr.on('data',part=>{stderr+=part;});const done=once(child,'close');
+    await new Promise(resolve=>setTimeout(resolve,1300));assert.equal(child.exitCode,null,`the call gave up: ${stderr}`);
+    lock.close();closed=true;const [code]=await done;assert.equal(code,0,stderr);assert.equal(JSON.parse(output).release,f.pairA.releaseId);
+  }finally{if(!closed)lock.close();}
+});
+test('listing call records for a compatible update lets new calls register in between',async t=>{
+  const f=await v2Fixture(t);
+  // One owner makes every record and then dies: each separate registration would reclaim earlier completed records.
+  const owner=spawnSync(process.execPath,['--input-type=module','-e',`import {acquireLease} from ${JSON.stringify(new URL('./runtime-safety.mjs',import.meta.url).href)};import {bindEntryPair} from ${JSON.stringify(new URL('./runtime-store.mjs',import.meta.url).href)};
+    const [repositoryRoot,pair]=process.argv.slice(1);const admissionLease=acquireLease(repositoryRoot+'/.jhw-runtime/admission.lock',{shared:true});
+    for(let index=0;index<48;index++)bindEntryPair({repositoryRoot,kind:'invocation',selectedPair:JSON.parse(pair),admissionLease});process.kill(process.pid,'SIGKILL');`,f.root,JSON.stringify(f.pairA)],{encoding:'utf8',timeout:30000});
+  assert.equal(owner.signal,'SIGKILL',owner.stderr);
+  assert.equal(fs.readdirSync(path.join(f.root,'.jhw-runtime/v2/invocations',f.pairA.bootstrapId)).length,48);
+  const index=path.join(f.root,`.jhw-runtime/v2/invocation-index/${f.pairA.bootstrapId}.lock`);const log=path.join(f.root,'home/registrations');const stop=path.join(f.root,'home/stop');
+  const source=`import fs from 'node:fs';import {acquireLease} from ${JSON.stringify(new URL('./runtime-safety.mjs',import.meta.url).href)};const [index,log,stop]=process.argv.slice(1);
+    while(!fs.existsSync(stop)){try{acquireLease(index,{create:true}).close();fs.appendFileSync(log,Date.now()+'\\n');}catch(error){if(error.code!=='DEPLOY_LOCK_CONTENDED')throw error;}await new Promise(resolve=>setTimeout(resolve,5));}`;
+  const child=spawn(process.execPath,['--input-type=module','-e',source,index,log,stop],{stdio:['ignore','ignore','pipe']});const done=once(child,'close');
+  try{
+    await until(()=>fs.existsSync(log),'registration loop ready');
+    const during=yieldIndex=>{const started=Date.now();const rows=inspectSessionBindingsV2({repositoryRoot:f.root,yieldIndex});const ended=Date.now();
+      assert.deepEqual(rows,[]);return fs.readFileSync(log,'utf8').trim().split('\n').map(Number).filter(time=>time>started&&time<ended).length;};
+    // 48 records are read with five pauses; a listing that never pauses lets only a call at its very edge through.
+    const registered=during(true);assert.ok(registered>=6,`${registered} calls registered while the list was read`);
+  }finally{fs.writeFileSync(stop,'');await done;}
 });
 for(const [label,contract] of [
   ['removed tool',{tools:[]}],

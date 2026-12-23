@@ -65,17 +65,17 @@ async function startBoundSessionChild(t,value) {
 function countReleaseReadsDuringProcScans(procRoot,releasesRoot) {
   const selectedProcRoot=fs.realpathSync(procRoot);
   const releasePrefix=fs.realpathSync(releasesRoot)+path.sep;
-  const originalOpendir=fs.opendirSync;
+  const originalReaddir=fs.readdirSync;
   const originalRead=fs.readSync;
   const counts=[0,0];let procReads=0;let activeScan=-1;
-  fs.opendirSync=function(directory,...args){
+  fs.readdirSync=function(directory,...args){
     let target;
     try{target=fs.realpathSync(directory);}catch{}
     if(target===selectedProcRoot){
       procReads++;
       activeScan=procReads%2===1?Math.floor(procReads/2):-1;
     }
-    return originalOpendir.call(this,directory,...args);
+    return originalReaddir.call(this,directory,...args);
   };
   fs.readSync=function(fd,...args){
     if(activeScan>=0&&activeScan<counts.length){
@@ -87,7 +87,7 @@ function countReleaseReadsDuringProcScans(procRoot,releasesRoot) {
   };
   return {
     counts,
-    close(){fs.readSync=originalRead;fs.opendirSync=originalOpendir;return procReads;},
+    close(){fs.readSync=originalRead;fs.readdirSync=originalReaddir;return procReads;},
   };
 }
 
@@ -754,15 +754,15 @@ for(const boundary of [
   fs.mkdirSync(procRoot,{mode:0o700});
   const releaseFile=path.join(value.releaseA,'scripts/runtime-entry.mjs');
   const initial=fs.statSync(releaseFile,{bigint:true});
-  const originalOpendir=fs.opendirSync;let procReads=0;
-  fs.opendirSync=function(directory,...args){
-    const opened=originalOpendir.call(this,directory,...args);
+  const originalReaddir=fs.readdirSync;let procReads=0;
+  fs.readdirSync=function(directory,...args){
+    const names=originalReaddir.call(this,directory,...args);
     let target;
     try{target=fs.realpathSync(directory);}catch{}
     if(target===fs.realpathSync(procRoot)&&++procReads===boundary.procRead){
       fs.utimesSync(releaseFile,Number(initial.atimeNs)/1e9,Number(initial.mtimeNs)/1e9+10);
     }
-    return opened;
+    return names;
   };
   let failure;
   try {
@@ -770,7 +770,7 @@ for(const boundary of [
       await runDeployment({repositoryRoot:value.fixture.root,home:value.fixture.home,
         procRoot,environment:value.fixture.environment,argv:['--prune','--apply']});
     }catch(error){failure=error;}
-  } finally {fs.opendirSync=originalOpendir;}
+  } finally {fs.readdirSync=originalReaddir;}
   assert.equal(failure?.code,'DEPLOY_SOURCE_CHANGED');
   assert.match(failure?.stack??'',/completeRetainedPruneInventory/,
     'the scan post-check must reject before applyRuntimePrune pre-intent validation');

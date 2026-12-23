@@ -13,7 +13,8 @@ const COMPATIBILITY_DECLARATION = 'mcp-server/src/control/runtime-compatibility.
 const RELEASE = /^r-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{64}$/;
 const BOOTSTRAP = /^b-[a-f0-9]{64}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
-const PUBLICATION_WAIT_NS=500_000_000n;
+// Longer than the one-second publication budget, so a new call outlasts a session-preserving update.
+const PUBLICATION_WAIT_NS=2_000_000_000n;
 const PUBLICATION_SLEEP=new Int32Array(new SharedArrayBuffer(4));
 export const STARTUP_ENVIRONMENT = ['NODE_OPTIONS','NODE_PATH','NODE_REPL_EXTERNAL_MODULE','BASH_ENV','ENV'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');

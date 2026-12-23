@@ -550,25 +550,25 @@ test('v2 scan and time budgets cannot masquerade as a complete inventory', async
   });
 });
 
-test('v2 invocation index wait succeeds below and fails at the 500ms boundary', async t => {
+test('v2 invocation index wait succeeds below and fails at the 1500ms boundary', async t => {
   const {f,pair,admissionLease}=await prepared(t);
   const root=store.bindEntryPair({repositoryRoot:f.root,kind:'session',selectedPair:pair,admissionLease});t.after(()=>root.close());
   const directory=path.join(f.root,'.jhw-runtime/v2/invocation-index');fs.mkdirSync(directory,{recursive:true,mode:0o700});
   acquireLease(path.join(directory,`${pair.bootstrapId}.lock`),{create:true}).close();
   const safetyFile=fileURLToPath(new URL('./runtime-safety.mjs',import.meta.url));
-  const holderScript=String.raw`const safety=await import(process.argv[1]);const lock=safety.acquireLease(process.argv[2]);process.stdout.write('ready\n');setTimeout(()=>lock.close(),100);`;
+  const holderScript=String.raw`const safety=await import(process.argv[1]);const lock=safety.acquireLease(process.argv[2]);process.stdout.write('ready\n');setTimeout(()=>lock.close(),700);`;
   const holder=spawn(process.execPath,['--input-type=module','-e',holderScript,safetyFile,path.join(directory,`${pair.bootstrapId}.lock`)],{stdio:['ignore','pipe','pipe']});
   const holderClosed=new Promise(resolve=>holder.once('close',resolve));
   await new Promise((resolve,reject)=>{holder.stdout.once('data',resolve);holder.once('error',reject)});
   const shortStarted=Date.now();const binding=store.bindEntryPair({repositoryRoot:f.root,token:root.token,selectedPair:pair,admissionLease});
   const shortElapsed=Date.now()-shortStarted;binding.close();
-  assert.ok(shortElapsed>=50&&shortElapsed<500,`short index wait ${shortElapsed}ms`);
+  assert.ok(shortElapsed>=550&&shortElapsed<1500,`short index wait ${shortElapsed}ms`);
   await holderClosed;
   const lock=acquireLease(path.join(directory,`${pair.bootstrapId}.lock`),{create:true});
   const started=Date.now();
   assert.throws(()=>store.bindEntryPair({repositoryRoot:f.root,token:root.token,selectedPair:pair,admissionLease}),{code:'DEPLOY_SESSION_INVALID'});
   const elapsed=Date.now()-started;lock.close();
-  assert.ok(elapsed>=450&&elapsed<1000,`index wait ${elapsed}ms`);
+  assert.ok(elapsed>=1400&&elapsed<2500,`index wait ${elapsed}ms`);
 });
 
 test('v2 concurrent roots publish complete records and reaper limit bounds probes', async t => {

@@ -588,6 +588,7 @@ function tuiName(entry) {
 }
 const RUNTIME_ENTRIES = new Set(['mcp-server/dist/index.js', 'mcp-server/dist/control/cli.js', 'mcp-server/dist/control/hook-adapter.js', 'scripts/jhw-control-hook']);
 const BOOTSTRAP_ENTRIES = new Set(['.jhw-runtime/bootstrap/jhw-runtime-entry', '.jhw-runtime/bootstrap/jhw-runtime-control', '.jhw-runtime/bootstrap/jhw-runtime-hook', '.jhw-runtime/bootstrap/runtime-entry.mjs', 'scripts/runtime-entry.mjs']);
+const RETAINED_ENTRY = /^\.jhw-runtime\/(?:current\/|(?:releases\/r-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{64}|(?:v2\/)?activations\/a-[a-f0-9]{32})\/)(.+)$/;
 const RUNTIME_BASENAMES = new Set([...RUNTIME_ENTRIES, ...BOOTSTRAP_ENTRIES].map(entry => path.basename(entry)));
 // Resolution against any cwd keeps a normalized relative entry's basename unless
 // it normalizes to '.' or ends in '..'. Other basenames cannot name a runtime file.
@@ -624,7 +625,7 @@ function classify(identity, repositoryRoot, readCwd) {
     const relative = path.relative(repositoryRoot, entry);
     if (RUNTIME_ENTRIES.has(relative)) return 'legacy';
     if (BOOTSTRAP_ENTRIES.has(relative)) return 'managed';
-    const match = /^\.jhw-runtime\/(?:current\/|(?:releases\/r-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{64}|activations\/a-[a-f0-9]{32})\/)(.+)$/.exec(relative);
+    const match = RETAINED_ENTRY.exec(relative);
     if (match && RUNTIME_ENTRIES.has(match[1])) return 'managed';
   }
   // Installed links can retain their launcher spelling in argv. These closed
@@ -632,6 +633,34 @@ function classify(identity, repositoryRoot, readCwd) {
   const launcher = path.basename(identity.entry);
   if (['jhw-control', 'jhw-control-hook'].includes(launcher)) return 'legacy';
   return ['jhw-runtime-entry', 'jhw-runtime-control', 'jhw-runtime-hook'].includes(launcher) ? 'managed' : null;
+}
+
+function isRuntimeEntry(repositoryRoot, file) {
+  const relative = path.relative(repositoryRoot, file);
+  const retained = RETAINED_ENTRY.exec(relative);
+  return RUNTIME_ENTRIES.has(retained ? retained[1] : relative);
+}
+// A process the scan could not classify still matters when an argument is one of this repository's runtime files,
+// directly or through a link. Without a readable working directory a relative argument counts by its file name.
+function namesRuntimeEntry(procFd, pid, repositoryRoot, maxArgvBytes) {
+  let fd;
+  try {
+    fd = fs.openSync(`/proc/self/fd/${procFd}/${pid}/cmdline`, C.O_RDONLY | C.O_NOFOLLOW);
+    const bytes = Buffer.alloc(maxArgvBytes);
+    let length = 0; let count;
+    while (length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, null)) > 0) length += count;
+    let cwd;
+    try { cwd = fs.readlinkSync(`/proc/self/fd/${procFd}/${pid}/cwd`); } catch {}
+    const root = fs.realpathSync(repositoryRoot);
+    return bytes.toString('utf8', 0, length).split('\0').some(argument => {
+      if (!argument) return false;
+      if (cwd === undefined && !path.isAbsolute(argument)) return RUNTIME_BASENAMES.has(path.basename(argument));
+      const file = path.resolve(cwd ?? '/', argument);
+      if (isRuntimeEntry(repositoryRoot, file)) return true;
+      try { return isRuntimeEntry(root, fs.realpathSync(file)); } catch { return false; }
+    });
+  } catch { return false; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function processObservation(procFd, pid, options) {
@@ -686,19 +715,13 @@ function processObservation(procFd, pid, options) {
 }
 
 function processNames(procFd, maxEntries) {
-  const directory = fs.opendirSync(`/proc/self/fd/${procFd}`);
-  const names = [];
-  try {
-    let entry; let seen = 0;
-    while ((entry = directory.readSync()) !== null) {
-      if (++seen > maxEntries) uncertain('classification_unknown');
-      if (/^[1-9]\d*$/.test(entry.name)) names.push(entry.name);
-    }
-  } finally { directory.closeSync(); }
-  return names.sort();
+  // Names only: a directory handle also looks up each entry's type and fails when a process ends in between.
+  const names = fs.readdirSync(`/proc/self/fd/${procFd}`);
+  if (names.length > maxEntries) uncertain('classification_unknown');
+  return names.filter(name => /^[1-9]\d*$/.test(name)).sort();
 }
 
-function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getuid(), excludePids = [], maxEntries = MAX_ENTRIES, maxArgvBytes = MAX_ARGV_BYTES } = {}, verifySessionConsumer, causes = null) {
+function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getuid(), excludePids = [], maxEntries = MAX_ENTRIES, maxArgvBytes = MAX_ARGV_BYTES } = {}, verifySessionConsumer, causes = null, unresolved = null) {
   const result = { clear: false, counts: { tui: 0, app_server: 0, legacy: 0, managed: 0 }, uncertain: 0 };
   if (verifySessionConsumer) result.bound = {tui:0,app_server:0,legacy:0,managed:0};
   let fd;
@@ -720,6 +743,7 @@ function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getui
         else if (consumer) result.counts[consumer]++;
       } catch (error) {
         result.uncertain++;
+        if (unresolved && namesRuntimeEntry(fd, pid, repository, maxArgvBytes)) unresolved.push(Number(pid));
         if (causes) {
           let cause = error?.inventoryCause;
           if (!INVENTORY_CAUSES.includes(cause)) {
@@ -738,6 +762,7 @@ function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getui
     result.clear = result.uncertain === 0 && Object.values(result.counts).every(count => count === 0);
   } catch (error) {
     result.uncertain++;
+    unresolved?.push(null);
     if (causes) causes[INVENTORY_CAUSES.includes(error?.inventoryCause) ? error.inventoryCause : 'record_unreadable']++;
   }
   finally { if (fd !== undefined) fs.closeSync(fd); }
@@ -753,6 +778,15 @@ export function inspectConsumers(options = {}) {
 export function inspectSessionConsumers(options, verifySessionConsumer) {
   if (typeof verifySessionConsumer !== 'function') uncertain();
   return scanConsumers(options, verifySessionConsumer);
+}
+
+// For an update that keeps sessions open. Calls prove themselves through their records and leases, so an
+// unclassified process counts only when its command line names a runtime file (or the scan itself failed).
+export function inspectRuntimeServers(options, verifySessionConsumer) {
+  if (typeof verifySessionConsumer !== 'function') uncertain();
+  const unresolved = [];
+  const inventory = scanConsumers(options, verifySessionConsumer, null, unresolved);
+  return { inventory, unresolved };
 }
 
 export function observeSessionConsumers(options, verifySessionConsumer, stage) {

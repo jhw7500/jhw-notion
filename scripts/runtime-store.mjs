@@ -2123,6 +2123,8 @@ const sessionFail = () => fail('DEPLOY_SESSION_INVALID');
 // registration and retirement hold the exclusive lease over atomic publication.
 // A bounded wait handles ordinary simultaneous arrivals without weakening pin checks.
 const SESSION_INDEX_WAIT_NS = 500_000_000n;
+// A registration that had to wait proves its evidence again and needs the index free once more, so it may lose several turns.
+const BIND_INDEX_WAIT_NS = 1_500_000_000n;
 const SESSION_INDEX_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 const sessionIndexWriters = new Set();
 function sessionIndexLease(repositoryRoot, shared) {
@@ -2584,7 +2586,17 @@ function compatibilityDigest(manifest,declaration) {
           runtimeContract: 2, routerContract: 1,
           entries: manifest.entries.map(entry => compatibilityEntry(entry, 2)) }));
 }
-function releaseCompatibilityIn(runtime, repositoryRoot, releaseId, walkTree = true) {
+// The installer runs from the checkout that deploys and never serves a call from a retained release. Stored
+// fingerprints keep covering it; only the question whether two releases can serve side by side leaves it out.
+function withoutInstaller(manifest, declaration) {
+  if (declaration?.generation !== 2) return manifest;
+  return { ...manifest, entries: manifest.entries.map(entry => {
+    if (entry.type !== 'file' || entry.path !== 'scripts/runtime-deploy.mjs') return entry;
+    const { sha256, ...identity } = entry;
+    return identity;
+  }) };
+}
+function releaseCompatibilityIn(runtime, repositoryRoot, releaseId, walkTree = true, interchange = false) {
   const validated = validateReleaseIn(runtime, repositoryRoot, releaseId, walkTree);
   let releases; let release;
   try {
@@ -2597,7 +2609,7 @@ function releaseCompatibilityIn(runtime, repositoryRoot, releaseId, walkTree = t
       const helpers = manifest.entries.filter(entry => GENERATION_HELPERS.has(entry.path));
       if (helpers.length !== GENERATION_HELPERS.size || helpers.some(entry => entry.type !== 'file')) fail('DEPLOY_RELEASE_INVALID');
     }
-    const result = compatibilityDigest(manifest,declaration);
+    const result = compatibilityDigest(interchange ? withoutInstaller(manifest,declaration) : manifest,declaration);
     release.verify();
     if (canonical(manifest) !== canonical(readJson(release))) fail('DEPLOY_RELEASE_INVALID');
     return result;
@@ -2624,6 +2636,13 @@ export function releaseCompatibility({ repositoryRoot, releaseId }) {
   return withStore(repositoryRoot, false, runtime => {
     if (!runtime) fail('DEPLOY_RELEASE_INVALID');
     return releaseCompatibilityIn(runtime, repositoryRoot, releaseId);
+  });
+}
+/** Releases with the same value can serve calls side by side. Compare it only; never store it. */
+export function releaseInterchange({ repositoryRoot, releaseId }) {
+  return withStore(repositoryRoot, false, runtime => {
+    if (!runtime) fail('DEPLOY_RELEASE_INVALID');
+    return releaseCompatibilityIn(runtime, repositoryRoot, releaseId, true, true);
   });
 }
 function verifyLiveSession(runtime, repositoryRoot, data, walkTree = true) {
@@ -3123,7 +3142,7 @@ export function bindEntryPair({repositoryRoot,token,kind='invocation',selectedPa
           withStore(repositoryRoot,false,(runtime,root)=>
             revalidateV2ParentForPublication(runtime,root,repositoryRoot,token,process.pid,selectedPair,parentLease));
         }
-        indexDeadline??=process.hrtime.bigint()+SESSION_INDEX_WAIT_NS;
+        indexDeadline??=process.hrtime.bigint()+BIND_INDEX_WAIT_NS;
         const acquired=v2IndexLease(repositoryRoot,selectedPair.bootstrapId,kind,false,
           {deadline:indexDeadline,reportWait:true});
         if(!acquired.waited){index=acquired.lease;break;}
@@ -3134,7 +3153,15 @@ export function bindEntryPair({repositoryRoot,token,kind='invocation',selectedPa
     } finally {index?.close();parentLease?.close();generationLease?.close();}
   });
 }
-function inspectSessionBindingsV2WithLimit({repositoryRoot,limit=Number.MAX_SAFE_INTEGER}) {
+// With yieldIndex the records are read a few at a time, and the index is free long enough in between for a waiting
+// call (which polls every 5 ms) to register. A call that registers meanwhile may be missing from the result.
+const INDEX_YIELD_ENTRIES=8;const INDEX_YIELD_MS=25;const INDEX_YIELD_WAIT_NS=2_000_000_000n;
+function v2BindingNames(directory,kind,scan) {
+  const entries=names(directory).map(name=>classifyV2BindingName(name,kind));scan.count+=entries.length;
+  if(entries.length>SESSION_LIMIT||scan.count>SESSION_SCAN_LIMIT)sessionFail();
+  return entries;
+}
+function inspectSessionBindingsV2WithLimit({repositoryRoot,limit=Number.MAX_SAFE_INTEGER,yieldIndex=false}) {
   return sessionBoundary(() => withStore(repositoryRoot,false,(runtime,root) => {
     if(!runtime)return[];const rows=[];let v2;const scan={count:0};
     try{v2=runtime.child('v2',false,true);}catch(error){if(error.code==='ENOENT')return[];throw error;}
@@ -3144,14 +3171,41 @@ function inspectSessionBindingsV2WithLimit({repositoryRoot,limit=Number.MAX_SAFE
       let invocations;try{invocations=v2.child('invocations',false,true);}catch(error){if(error.code==='ENOENT')return rows;throw error;}
       // Invocation records need their digest to form a token; read the bytes once under their index.
       const groups=v2BootstrapIds(invocations,{scan});if(!groups.complete)sessionFail();
-      for(const bootstrapId of groups.ids){const group=invocations.child(bootstrapId,false,true);const index=v2IndexLease(repositoryRoot,bootstrapId,'invocation',true);try{const snapshot=v2BindingEntries(group,'invocation',{scan});if(!snapshot.complete)sessionFail();for(const entry of snapshot.entries){if(entry.state!=='public'){if(v2PrivateEvidence(group,root.stat,repositoryRoot,'invocation',bootstrapId,entry)===null)sessionFail();continue;}if(rows.length>=limit)continue;const directory=group.child(entry.id,false,true);let bytes;try{bytes=readBytes(directory,'manifest.json',SESSION_MANIFEST_LIMIT).bytes;}finally{directory.close();}const token=`v2:${bootstrapId}:${entry.id}:${digest(bytes)}`;const data=v2Record(runtime,root,repositoryRoot,entry.id,token);rows.push({...data.record,token:data.token,live:leaseIsHeld(data.leaseFile)});}}finally{index.close();group.close();}}
+      for(const bootstrapId of groups.ids){
+        const group=invocations.child(bootstrapId,false,true);let index;
+        const lock=()=>{index=v2IndexLease(repositoryRoot,bootstrapId,'invocation',true,
+          yieldIndex?{deadline:process.hrtime.bigint()+INDEX_YIELD_WAIT_NS}:{});};
+        const read=entry=>{
+          if(entry.state!=='public'){if(v2PrivateEvidence(group,root.stat,repositoryRoot,'invocation',bootstrapId,entry)===null)sessionFail();return;}
+          if(rows.length>=limit)return;
+          const directory=group.child(entry.id,false,true);let bytes;
+          try{bytes=readBytes(directory,'manifest.json',SESSION_MANIFEST_LIMIT).bytes;}finally{directory.close();}
+          const token=`v2:${bootstrapId}:${entry.id}:${digest(bytes)}`;const data=v2Record(runtime,root,repositoryRoot,entry.id,token);
+          rows.push({...data.record,token:data.token,live:leaseIsHeld(data.leaseFile)});
+        };
+        try{
+          lock();
+          if(yieldIndex){
+            const entries=v2BindingNames(group,'invocation',scan);
+            for(let at=0;at<entries.length;at++){
+              if(at>0&&at%INDEX_YIELD_ENTRIES===0){index.close();index=undefined;Atomics.wait(SESSION_INDEX_SLEEP,0,0,INDEX_YIELD_MS);lock();}
+              // A call that ended since the names were read has no record left and is not a consumer.
+              try{group.child(entries[at].name,false,true).close();}catch(error){if(error.code==='ENOENT')continue;throw error;}
+              read(entries[at]);
+            }
+          }else{
+            const snapshot=v2BindingEntries(group,'invocation',{scan});if(!snapshot.complete)sessionFail();
+            for(const entry of snapshot.entries)read(entry);
+          }
+        }finally{index?.close();group.close();}
+      }
       invocations.close();return rows.sort((a,b)=>a.kind===b.kind?a.id.localeCompare(b.id):a.kind==='session'?-1:1);
     }finally{v2.close();}
   }));
 }
 // Every entry is validated first. An invocation whose lease no process holds (neither its owner nor a descendant
 // that inherited the lease descriptor every v2 entry passes on) is not a consumer, so it is omitted here.
-export function inspectSessionBindingsV2({repositoryRoot}){return inspectSessionBindingsV2WithLimit({repositoryRoot}).filter(row=>row.kind!=='invocation'||row.live);}
+export function inspectSessionBindingsV2({repositoryRoot,yieldIndex=false}){return inspectSessionBindingsV2WithLimit({repositoryRoot,yieldIndex}).filter(row=>row.kind!=='invocation'||row.live);}
 
 /** Prepare an opaque, fully validated root set whose publication-time checks
  * use only pointer, process, lease, and filesystem metadata. */
