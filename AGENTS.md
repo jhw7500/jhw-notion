@@ -53,7 +53,7 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
   Python 3가 필요하며 시험용 자식 프로세스만 집계한다.
 - `npm run test:live`는 `RUN_LIVE_NOTION_TESTS=1`일 때만 sandbox DB를 건드린다.
 - `mcp-ci.yml`은 `main` 대상 PR과 `main` push에서 Node.js 22로 시험을 여섯 작업으로 나눠 동시에 실행한다.
-  `server`(typecheck·Vitest·hook preflight·분할 도구 시험), `runtime-split-1`·`runtime-split-2`(배포기·coexist 시험의 절반씩),
+  `server`(typecheck·Vitest·hook preflight·분할 도구 시험·배포 스크립트 시험), `runtime-split-1`·`runtime-split-2`(배포기·coexist 시험의 절반씩),
   `runtime-rest`(나머지 런타임 시험), `installer`, `skill-contracts`다. 뒤의 두 작업은 `test-install-safety.sh`를
   `JHW_INSTALL_TEST_ONLY`로 나눠 실행한다. `MCP server and runtime tests` 작업은 여섯 작업이 모두 통과해야
   통과한다. 워크플로는 저장소 읽기 권한으로 동작한다.

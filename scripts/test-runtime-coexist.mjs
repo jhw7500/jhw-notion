@@ -459,6 +459,21 @@ test('v2 candidate status keeps the prior v5 to v6 host wiring transition',async
     mcpContractVerified:true,hostWiringTransition:true});
 });
 
+test('v2 candidate status refuses a host wiring transition when the previous release could not be restored',async t=>{
+  const old=spawnSync('git',['show','68cd81d57c8924cc7dd7f01468e8b066003c0c29:scripts/install-wiring.sh'],
+    {cwd:path.dirname(source),encoding:null});
+  assert.equal(old.status,0,old.stderr?.toString());
+  const f=await v2Fixture(t,{originWiring:old.stdout});
+  write(f.root,'scripts/install-wiring.sh',fs.readFileSync(path.join(source,'install-wiring.sh')));
+  const candidate=await f.prepare();
+  const status=()=>runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status',candidate.releaseId]});
+  assert.equal((await status()).candidate.hostWiringTransition,true);
+  const origin=readActivation({repositoryRoot:f.root}).releaseId;
+  const damaged=path.join(f.root,'.jhw-runtime/releases',origin,'scripts/install-wiring.sh');
+  fs.appendFileSync(damaged,'\n# changed after activation\n');
+  await assert.rejects(status(),error=>error.code==='DEPLOY_RELEASE_INVALID');
+});
+
 test('host wiring transition verifier runs from any repository directory and still refuses changed bytes',async t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'jhw-host-wiring-outer-'));t.after(()=>fs.rmSync(root,{recursive:true}));
   const repo=path.join(root,'repo');const name='test-host-wiring-transition.sh';

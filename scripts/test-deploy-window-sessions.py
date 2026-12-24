@@ -204,7 +204,7 @@ export function inspectSessionBindingsV2() {
     def test_quarantine_candidates(self):
         def creating(index):
             directory = self.sessions / (".creating.s-" + str(index) * 32)
-            directory.mkdir()
+            directory.mkdir(mode=0o700)  # deploy-quarantine.py refuses a group-writable record
             (directory / "lease").touch(mode=0o600)
             return directory
 

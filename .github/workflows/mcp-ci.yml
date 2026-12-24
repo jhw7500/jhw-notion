@@ -82,6 +82,8 @@ jobs:
           case "$SUITE" in
             server)
               node --test scripts/test-ci-split-tests.mjs
+              bash scripts/test-deploy-window.sh
+              python3 scripts/test-deploy-window-sessions.py
               ;;
             runtime-split-*)
               node scripts/ci-split-tests.mjs run "${SUITE##*-}/2"
