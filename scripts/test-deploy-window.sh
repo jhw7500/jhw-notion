@@ -12,13 +12,43 @@ echo .jhw-runtime/ > .gitignore
 cat > install.sh <<'STUB'
 #!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
+home, live = Path(os.environ["HOME"]), Path(os.environ["HOME"], "fixture-live")
+change = os.environ.get("FIXTURE_CHANGE", "")
+if sys.argv[1] == "--activate":
+    live.write_text(sys.argv[2])
+    if change == "config-during-activation":
+        (home / ".codex/config.toml").write_text('token = "fixture-secret-after"\n')
+    elif change == "hook-during-activation":
+        (home / ".local/bin/jhw-control-hook").unlink()
+        (home / ".local/bin/jhw-control-hook").symlink_to("/bin/false")
+    elif change == "symlink-during-activation":
+        (home / ".gemini/settings.json").rename(home / "moved.json")
+        (home / ".gemini/settings.json").symlink_to(home / "moved.json")
+    print(json.dumps(dict(code="DEPLOY_ACTIVATED"), separators=(",", ":")))
+    sys.exit()
+if sys.argv[1] == "--refresh-bootstrap":
+    sys.exit()
 assert sys.argv[1] == "--status"
-d = dict(code="DEPLOY_STATUS", releaseId=os.environ["FIXTURE_LIVE"], recoveryPending=0,
+asked, hook = home / "fixture-candidate-asked", home / ".local/bin/jhw-control-hook"
+if len(sys.argv) == 3:
+    asked.touch()  # 이 조회 바로 뒤에 첫 기준을 남긴다
+elif asked.exists() and not live.exists():
+    if change == "claude-before-activation":  # 종료되는 세션이 자기 설정 파일을 쓰는 상황
+        with (home / ".claude.json").open("a") as stream:
+            stream.write("fixture-secret-session\n")
+    elif change == "hook-before-activation":
+        hook.unlink(); hook.symlink_to("/bin/false")
+    elif change == "hook-lost-before-activation":
+        hook.unlink(missing_ok=True)
+d = dict(code="DEPLOY_STATUS", releaseId=live.read_text() if live.exists() else os.environ["FIXTURE_LIVE"], recoveryPending=0,
          inventory=dict(clear=True, uncertain=0, counts={}))
 if len(sys.argv) == 3:
     d["candidate"] = dict(releaseId=sys.argv[2], activationMode=os.environ["FIXTURE_MODE"])
     if os.environ.get("FIXTURE_OLD_INSTALLER") != "1":
         d["candidate"]["mcpContractVerified"] = True
+    if os.environ.get("FIXTURE_HOST_TRANSITION") == "1":
+        d["candidate"]["hostWiringTransition"] = True
 print(json.dumps(d))
 STUB
 chmod +x install.sh
@@ -121,6 +151,55 @@ FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_CONSUMERS_
   check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
 if grep -q '오래 열려 있던 세션을 닫고' "$fixture/output"; then exit 1; fi
 echo '3개 호환 배포 안내 분기 통과'
+
+# host wiring 전환을 가짜 설치기로 끝까지 실행한다. 설정은 임시 HOME에만 있고 소비자 목록은 비어 있다.
+# 스크립트는 Claude·Codex 세션 안에서 멈추므로 그 표시를 이 시험 실행에서만 뺀다.
+run_transition() {
+  local expected=$1 change=$2 result=0 name
+  rm -rf -- "$HOME"
+  mkdir -p "$HOME"/{.claude/commands,.codex,.gemini,.config/opencode,.local/bin}
+  for name in .claude.json .claude/settings.json .codex/hooks.json .gemini/settings.json .config/opencode/opencode.json; do
+    echo '{"token":"fixture-secret-before"}' > "$HOME/$name"
+  done
+  echo 'token = "fixture-secret-before"' > "$HOME/.codex/config.toml"
+  [[ $change == hook-missing ]] || ln -s /bin/true "$HOME/.local/bin/jhw-control-hook"
+  ln -s "$PWD/.jhw-runtime/releases/$rel/skills/claude" "$HOME/.claude/commands/jhw"
+  printf 'y\ny\ny\n' | env -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 FIXTURE_MODE=stopped \
+    FIXTURE_LIVE="$old_rel" FIXTURE_HOST_TRANSITION=1 FIXTURE_CHANGE="$change" \
+    timeout 60 script -qec "'$driver' --checkout '$PWD'" /dev/null > "$fixture/output" 2>&1 || result=$?
+  if [[ $result != "$expected" ]] || grep -q 'fixture-secret' "$fixture/output" ||
+     grep -Rq 'fixture-secret' "$HOME/jhw-deploy-logs"; then
+    echo "host wiring 전환($change): 종료 코드 $result, 기대 $expected"
+    cat "$fixture/output"
+    return 1
+  fi
+}
+run_transition 0 none
+grep -q 'host wiring 전환' "$fixture/output"
+grep -q '^=== 배포 완료' "$fixture/output"
+if grep -q '달라진 항목' "$fixture/output"; then exit 1; fi
+run_transition 0 claude-before-activation
+grep -q '활성화 전에 달라진 항목.*: ~/.claude.json' "$fixture/output"
+grep -q '^=== 배포 완료' "$fixture/output"
+check_transition_held() {
+  run_transition 4 "$1"
+  grep -q "$2" "$fixture/output"
+  grep -q '^=== 상태 확인 필요' "$fixture/output"
+  if grep -Eq '재개 가능|다시 시작해도 됩니다' "$fixture/output"; then exit 1; fi
+}
+for change in hook-before-activation hook-lost-before-activation; do
+  check_transition_held "$change" '활성화하지 않았습니다'
+  grep -q '~/.local/bin/jhw-control-hook' "$fixture/output"
+  [[ ! -e $HOME/fixture-live ]]
+done
+check_transition_held config-during-activation '활성화 중 달라진 항목: ~/.codex/config.toml'
+check_transition_held hook-during-activation '활성화 중 달라진 항목: ~/.local/bin/jhw-control-hook'
+check_transition_held symlink-during-activation '확인할 수 없는 항목: ~/.gemini/settings.json'
+run_transition 4 hook-missing
+grep -q '확인할 수 없는 항목: ~/.local/bin/jhw-control-hook' "$fixture/output"
+grep -q '^=== 배포 안 함' "$fixture/output"
+if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
+echo '8개 host wiring 전환 보존 판정 통과'
 
 # 실제 EXIT trap을 별도 셸에서 실행해 복원 후 최종 출력과 종료 코드를 확인한다.
 sed -n '/^start_containers() {/,/^trap restore EXIT$/p' "$driver" > "$fixture/restore.sh"

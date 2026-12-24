@@ -498,6 +498,8 @@ import hashlib, json, os, stat, sys
 from pathlib import Path
 home = Path(sys.argv[1])
 evidence = {}
+def refuse(name):
+    sys.exit(f"  확인할 수 없는 항목: ~/{name}")
 for name in (".claude.json", ".claude/settings.json", ".codex/config.toml",
              ".codex/hooks.json", ".gemini/settings.json", ".config/opencode/opencode.json"):
     path = home / name
@@ -506,23 +508,35 @@ for name in (".claude.json", ".claude/settings.json", ".codex/config.toml",
     except FileNotFoundError:
         evidence[name] = None
         continue
+    except OSError:
+        refuse(name)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
-            sys.exit(1)
+            refuse(name)
         evidence[name] = [info.st_mode, hashlib.sha256(stream.read(4 * 1024 * 1024 + 1)).hexdigest()]
-hook = home / ".local/bin/jhw-control-hook"
+name = ".local/bin/jhw-control-hook"
+hook = home / name
 if not hook.is_symlink() or not os.access(hook, os.X_OK):
-    sys.exit(1)
-evidence["hook"] = os.readlink(hook)
+    refuse(name)
+evidence[name] = os.readlink(hook)
 print(json.dumps(evidence, sort_keys=True))
 PYWIRING
+}
+# 두 기준에서 달라진 항목의 이름만 출력한다. 설정 값과 해시는 출력하지 않는다.
+host_wiring_changes() {
+  python3 - "$1" "$2" <<'PYCHANGES'
+import json, sys
+before, after = (json.load(open(name)) for name in sys.argv[1:])
+print(", ".join(f"~/{name}" for name in before if before[name] != after[name]))
+PYCHANGES
 }
 HOST_TRANSITION=0
 if [ "$detected" = host-wiring ]; then
   HOST_TRANSITION=1
   detected=stopped
-  host_wiring_evidence >"$TMP/wiring.before" || stop "기존 설정 보존을 확인할 수 없습니다." 4
+  # 기준을 남길 수 없으면 세션을 끝내기 전에 멈춘다. 비교에 쓰는 기준은 활성화 직전에 다시 남긴다.
+  host_wiring_evidence >"$TMP/wiring.initial" || stop "기존 설정 보존을 확인할 수 없습니다." 4
   echo "  host wiring 전환: 기존 연결과 설정을 유지합니다."
 fi
 [ "$MODE" != auto ] || MODE=$detected
@@ -740,6 +754,23 @@ if [ "$MODE" = stopped ]; then
   else
     ask "release $(short "$REL")을 정지 배포(--activate 뒤 --refresh-bootstrap)로 활성화할까요?" || stop "활성화하지 않았습니다." 3
   fi
+  if (( HOST_TRANSITION )); then
+    # 종료되는 세션도 설정 파일을 쓰므로, 그 변경을 활성화가 만든 변경으로 보지 않게 기준을 다시 남긴다.
+    # 제어 훅 링크는 세션이 쓰지 않는다. 링크가 바뀌었거나 항목을 읽을 수 없으면 세션 재개도 보류한다.
+    changed="" held=0
+    if ! host_wiring_evidence >"$TMP/wiring.before"; then
+      held=1
+    elif ! cmp -s "$TMP/wiring.initial" "$TMP/wiring.before"; then
+      changed=$(host_wiring_changes "$TMP/wiring.initial" "$TMP/wiring.before")
+      echo "  참고: 활성화 전에 달라진 항목(보존 비교에서 제외): $changed"
+      [[ ", $changed, " != *", ~/.local/bin/jhw-control-hook, "* ]] || held=1
+    fi
+    if (( held )); then
+      echo "  기존 설정 또는 제어 훅 보존을 확인할 수 없어 활성화하지 않았습니다."
+      VERDICT="=== 상태 확인 필요(활성화 전에 멈춤, live는 이전 release 그대로): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+      exit 4
+    fi
+  fi
   ACTIVATING=1
   VERDICT="=== 상태 확인 필요(활성화 도중 스크립트가 끝남): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
   if (( ! SKIP_ACTIVATE )); then
@@ -760,8 +791,11 @@ cur=${after% *}; pend=${after#* }
 echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"
 links_ok=1
 if (( HOST_TRANSITION )); then
-  if ! host_wiring_evidence >"$TMP/wiring.after" || ! cmp -s "$TMP/wiring.before" "$TMP/wiring.after"; then
+  if ! host_wiring_evidence >"$TMP/wiring.after"; then
     echo "  기존 설정 또는 제어 훅 보존을 확인할 수 없습니다."
+    links_ok=0
+  elif ! cmp -s "$TMP/wiring.before" "$TMP/wiring.after"; then
+    echo "  기존 설정 또는 제어 훅이 달라졌습니다. 활성화 중 달라진 항목: $(host_wiring_changes "$TMP/wiring.before" "$TMP/wiring.after")"
     links_ok=0
   fi
 fi

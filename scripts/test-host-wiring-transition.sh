@@ -34,6 +34,10 @@ if [[ ${JHW_HOST_WIRING_TRANSITION_INNER:-0} != 1 ]]; then
       [[ $candidate_commit == 68cd81d57c8924cc7dd7f01468e8b066003c0c29 ]]
       [[ $origin_contract == 5 && $status_contract == 6 ]]
       ;;
+    issue-307-two-step)
+      [[ $include_worktree == 0 && $origin_commit == 54b2253dfa54490d6af442f6253bac318a0c5943 ]]
+      [[ $origin_contract == 5 && $status_contract == 6 ]]
+      ;;
     *) exit 2 ;;
   esac
   bundle=$(mktemp -d)
@@ -159,13 +163,13 @@ fi
 printf 'host wiring prepared origin: origin_release=%s candidate_kind=%s\n' \
   "$old_release" "$JHW_HOST_WIRING_CANDIDATE_KIND"
 ./install.sh --activate "$old_release" >/dev/null
-if [[ $JHW_HOST_WIRING_SCENARIO != issue-307-v5-to-v6 ]]; then
+if [[ $JHW_HOST_WIRING_SCENARIO != issue-307-* ]]; then
   cp scripts/jhw-deploy.sh "$scratch/installed-driver.sh"
   chmod 700 "$scratch/installed-driver.sh"
 fi
 
 git checkout -q --detach "$candidate_commit"
-if [[ $JHW_HOST_WIRING_SCENARIO == issue-307-v5-to-v6 ]]; then
+if [[ $JHW_HOST_WIRING_SCENARIO == issue-307-* ]]; then
   cp scripts/jhw-deploy.sh "$scratch/installed-driver.sh"
   chmod 700 "$scratch/installed-driver.sh"
 fi
@@ -197,6 +201,98 @@ emit_verdict() {
       "$JHW_HOST_WIRING_SCENARIO" "$JHW_HOST_WIRING_CANDIDATE_KIND"
   fi
 }
+
+set_nondefault_values() {
+python3 - "$HOME" <<'PY'
+import json, pathlib, re, sys
+h=pathlib.Path(sys.argv[1])
+c=h/'.codex/config.toml'; text=c.read_text()
+text=re.sub(r'env_vars = \[(.*?)\]',lambda m:'env_vars = ["NOTION_API_KEY",'+m.group(1)+']',text,count=1)
+c.write_text(text+'\n[mcp_servers.jhw-notion.env]\nNOTION_VERSION = "fixture-codex-secret-307"\n'
+             +'\n[fixture_unrelated]\nkeep = "yes"\n')
+g=h/'.gemini/settings.json'; value=json.loads(g.read_text())
+value['mcpServers']['jhw-notion']['env']={'NOTION_API_KEY':'fixture-gemini-secret-307'}
+value['fixtureUnrelated']={'keep':True}
+g.write_text(json.dumps(value,indent=2)+'\n')
+o=h/'.config/opencode/opencode.json'; value=json.loads(o.read_text())
+value['mcp']['jhw-notion']['environment']={'NOTION_API_KEY':'fixture-opencode-secret-307'}
+value['fixtureUnrelated']={'keep':True}
+o.write_text(json.dumps(value,indent=2)+'\n')
+claude=h/'.claude.json'; value=json.loads(claude.read_text())
+value['fixtureUnrelated']={'keep':True}
+claude.write_text(json.dumps(value,indent=2)+'\n')
+PY
+}
+assert_no_secrets() {
+  local pattern='fixture-(codex|gemini|opencode)-secret-307' rc=0
+  [[ $(grep -Elr "$pattern" "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
+    "$HOME/.config/opencode/opencode.json" | wc -l) -eq 3 ]]
+  grep -ERq "$pattern" "$scratch"/*.log "$HOME/jhw-deploy-logs" || rc=$?
+  [[ $rc -eq 1 ]]
+}
+config_digest() {
+  sha256sum "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
+    "$HOME/.config/opencode/opencode.json" "$HOME/.claude.json"
+}
+assert_status() {
+  ./install.sh --status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["releaseId"]==sys.argv[1]; assert d["recoveryPending"]==0; assert d["inventory"]["clear"] and d["inventory"]["uncertain"]==0' "$1"
+}
+assert_links() {
+  [[ $(readlink -f "$HOME/.claude/commands/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
+  [[ $(readlink -f "$HOME/.codex/skills/jhw-task") == "$repo/.jhw-runtime/releases/$1/skills/codex/jhw-task" ]]
+  [[ $(readlink -f "$HOME/.gemini/commands/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
+  [[ $(readlink -f "$HOME/.config/opencode/skills/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
+}
+run_driver() {
+  printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --to '"${2:-origin/main}" /dev/null >"$1" 2>&1 || {
+      local driver_rc=$?
+      cat "$1" >&2
+      return "$driver_rc"
+    }
+}
+rollback_release() {
+  local output rollback_rc=0
+  output=$(./install.sh --rollback 2>&1) || rollback_rc=$?
+  [[ $rollback_rc -eq 0 ]] || { printf '%s\n' "$output" >&2; return "$rollback_rc"; }
+  assert_status "$old_release"
+  assert_links "$old_release"
+  [[ $(config_digest) == "$before" ]]
+}
+run_driver_release() {
+  printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
+    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --release '"$candidate_release" /dev/null >"$1" 2>&1
+}
+
+if [[ $JHW_HOST_WIRING_SCENARIO == issue-307-two-step ]]; then
+  # 54b2253에서 후보로 바로 가는 전환은 세션 종료 전에 거부되고, 68cd81d를 거치면 완료된다.
+  set_nondefault_values
+  before=$(config_digest)
+  git checkout -q --detach "$old_commit"
+  if run_driver "$scratch/direct.log" 2>/dev/null; then direct_rc=0; else direct_rc=$?; fi
+  [[ $direct_rc -ne 0 ]]
+  grep -Fq 'stopped_migration_required' "$scratch/direct.log"
+  if grep -Fq '=== 1.' "$scratch/direct.log"; then exit 1; fi
+  assert_status "$old_release"
+  assert_links "$old_release"
+  [[ $(config_digest) == "$before" ]]
+  echo '바로 가는 전환의 세션 종료 전 거부 통과'
+  for target in 68cd81d57c8924cc7dd7f01468e8b066003c0c29 origin/main; do
+    run_driver "$scratch/step.${target//\//-}.log" "$target"
+    grep -Fq 'host wiring 전환' "$scratch/step.${target//\//-}.log"
+    grep -Fq '=== 배포 완료' "$scratch/step.${target//\//-}.log"
+    release=$(basename "$(dirname "$(dirname "$(readlink -f "$HOME/.claude/commands/jhw")")")")
+    [[ $release == r-"$(git rev-parse HEAD)"-* ]]
+    assert_status "$release"
+    assert_links "$release"
+    [[ $(config_digest) == "$before" ]]
+    printf '두 단계 전환 통과: %s\n' "$target"
+  done
+  [[ $release == "$candidate_release" ]]
+  assert_no_secrets
+  emit_verdict
+  exit 0
+fi
 
 set +e
 candidate_status=$(./install.sh --status "$candidate_release")
@@ -258,98 +354,27 @@ grep -Fq 'DEPLOY_WIRING_FAILED' <<<"$broken_status"
 ./install.sh --status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["releaseId"]==sys.argv[1]; assert d["recoveryPending"]==0' "$old_release"
 echo '제어 훅 보존 근거 부족의 세션 종료 전 거부 통과'
 
-python3 - "$HOME" <<'PY'
-import json, pathlib, re, sys
-h=pathlib.Path(sys.argv[1])
-c=h/'.codex/config.toml'; text=c.read_text()
-text=re.sub(r'env_vars = \[(.*?)\]',lambda m:'env_vars = ["NOTION_API_KEY",'+m.group(1)+']',text,count=1)
-c.write_text(text+'\n[mcp_servers.jhw-notion.env]\nNOTION_VERSION = "fixture-codex-secret-307"\n'
-             +'\n[fixture_unrelated]\nkeep = "yes"\n')
-g=h/'.gemini/settings.json'; value=json.loads(g.read_text())
-value['mcpServers']['jhw-notion']['env']={'NOTION_API_KEY':'fixture-gemini-secret-307'}
-value['fixtureUnrelated']={'keep':True}
-g.write_text(json.dumps(value,indent=2)+'\n')
-o=h/'.config/opencode/opencode.json'; value=json.loads(o.read_text())
-value['mcp']['jhw-notion']['environment']={'NOTION_API_KEY':'fixture-opencode-secret-307'}
-value['fixtureUnrelated']={'keep':True}
-o.write_text(json.dumps(value,indent=2)+'\n')
-claude=h/'.claude.json'; value=json.loads(claude.read_text())
-value['fixtureUnrelated']={'keep':True}
-claude.write_text(json.dumps(value,indent=2)+'\n')
-PY
-
-config_digest() {
-  sha256sum "$HOME/.codex/config.toml" "$HOME/.gemini/settings.json" \
-    "$HOME/.config/opencode/opencode.json" "$HOME/.claude.json"
-}
-assert_status() {
-  ./install.real.sh --status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["releaseId"]==sys.argv[1]; assert d["recoveryPending"]==0; assert d["inventory"]["clear"] and d["inventory"]["uncertain"]==0' "$1"
-}
-assert_links() {
-  [[ $(readlink -f "$HOME/.claude/commands/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
-  [[ $(readlink -f "$HOME/.codex/skills/jhw-task") == "$repo/.jhw-runtime/releases/$1/skills/codex/jhw-task" ]]
-  [[ $(readlink -f "$HOME/.gemini/commands/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
-  [[ $(readlink -f "$HOME/.config/opencode/skills/jhw") == "$repo/.jhw-runtime/releases/$1/skills/claude" ]]
-}
-run_driver() {
-  printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
-    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --to origin/main' /dev/null >"$1" 2>&1 || {
-      local driver_rc=$?
-      cat "$1" >&2
-      return "$driver_rc"
-    }
-}
-rollback_release() {
-  local output rollback_rc=0
-  output=$(./install.sh --rollback 2>&1) || rollback_rc=$?
-  [[ $rollback_rc -eq 0 ]] || printf '%s\n' "$output" >&2
-  return "$rollback_rc"
-}
-run_driver_release() {
-  printf 'y\ny\ny\ny\ny\n' | timeout 300 script -qec \
-    'bash '"$scratch/installed-driver.sh"' --checkout "$PWD" --release '"$candidate_release" /dev/null >"$1" 2>&1
-}
-
-before=$(config_digest)
-run_driver "$scratch/nondefault.log"
-[[ $(config_digest) == "$before" ]]
-mv install.sh install.real.sh
-assert_status "$candidate_release"
-assert_links "$candidate_release"
-mv install.real.sh install.sh
-grep -Fq 'host wiring 전환' "$scratch/nondefault.log"
-grep -Fq 'Claude·Codex 세션을 지금 다시 시작해도 됩니다.' "$scratch/nondefault.log"
-if grep -ERq 'fixture-(codex|gemini|opencode)-secret-307' "$scratch/nondefault.log" "$HOME/jhw-deploy-logs"; then
-  secret_rc=0
-else
-  secret_rc=$?
-fi
-[[ $secret_rc -eq 1 ]]
-echo '비기본 MCP 환경값 보존 전환 통과'
-
-rollback_release
-python3 - "$HOME" <<'PY'
-import json, pathlib, re, sys
-h=pathlib.Path(sys.argv[1]); c=h/'.codex/config.toml'
-text=c.read_text().replace('"NOTION_API_KEY",','')
-c.write_text(re.sub(r'\n\[mcp_servers\.jhw-notion\.env\]\nNOTION_VERSION = "fixture-codex-secret-307"\n','\n',text))
-for file,keys,field in [(h/'.gemini/settings.json',('mcpServers','jhw-notion'),'env'),(h/'.config/opencode/opencode.json',('mcp','jhw-notion'),'environment')]:
- value=json.loads(file.read_text()); node=value
- for key in keys: node=node[key]
- node.pop(field,None); file.write_text(json.dumps(value,indent=2)+'\n')
-PY
 before=$(config_digest)
 run_driver "$scratch/default.log"
 [[ $(config_digest) == "$before" ]]
-mv install.sh install.real.sh
 assert_status "$candidate_release"
 assert_links "$candidate_release"
-mv install.real.sh install.sh
 grep -Fq '=== 배포 완료' "$scratch/default.log"
 echo '기본 MCP 설정 대조 전환 통과'
 
 rollback_release
+set_nondefault_values
 before=$(config_digest)
+run_driver "$scratch/nondefault.log"
+[[ $(config_digest) == "$before" ]]
+assert_status "$candidate_release"
+assert_links "$candidate_release"
+grep -Fq 'host wiring 전환' "$scratch/nondefault.log"
+grep -Fq 'Claude·Codex 세션을 지금 다시 시작해도 됩니다.' "$scratch/nondefault.log"
+assert_no_secrets
+echo '비기본 MCP 환경값 보존 전환 통과'
+
+rollback_release
 git mv install.sh install.real.sh
 cat >install.sh <<'INJECT'
 #!/usr/bin/env bash
@@ -408,5 +433,6 @@ fi
 if grep -Eq '재개 가능|다시 시작해도 됩니다' "$scratch/interrupted.log"; then resume_rc=0; else resume_rc=$?; fi
 [[ $resume_rc -eq 1 ]]
 grep -Eq '복구|recovery|후보 조회 실패|상태 확인' "$scratch/interrupted.log"
+assert_no_secrets
 echo 'pointer_intent 중단의 recoveryPending 및 세션 재개 보류 판정 통과'
 emit_verdict
