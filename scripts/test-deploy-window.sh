@@ -201,6 +201,29 @@ grep -q '^=== 배포 안 함' "$fixture/output"
 if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
 echo '8개 host wiring 전환 보존 판정 통과'
 
+# 출력은 뒤에서 도는 tee가 화면과 로그에 쓴다. script가 만든 터미널은 배포 스크립트가 끝나면 바로 닫히므로,
+# 스크립트는 tee가 다 쓸 때까지 기다려야 한다. 가짜 tee로 쓰기가 늦는 경우, 끝나지 않는 경우, 먼저 죽은 경우를
+# 만든다. 스크립트 안의 다른 tee(-ia가 아닌 것)는 그대로 둔다.
+real_tee=$(command -v tee)
+fake_tee() {
+  printf '#!/bin/bash\n[[ $1 == -ia ]] || exec %q "$@"\n%s\n' "$real_tee" "$1" > "$fixture/bin/tee"
+  chmod +x "$fixture/bin/tee"
+}
+fake_tee "all=\$(cat); sleep 0.5; printf '%s\n' \"\$all\" | '$real_tee' \"\$@\""
+run_transition 0 none
+grep -q '^=== 배포 완료' "$fixture/output"
+grep -q '^=== 배포 완료' "$HOME"/jhw-deploy-logs/*.log
+fake_tee "trap '' HUP; echo \$\$ > '$fixture/stuck'; cat > /dev/null; exec sleep 60"
+started=$SECONDS
+run_transition 0 none
+(( SECONDS - started < 30 ))
+kill "$(cat "$fixture/stuck")"
+fake_tee 'exit 0'
+run_transition 141 none
+grep -q '^=== 배포 안 함' "$HOME"/jhw-deploy-logs/*.log
+rm "$fixture/bin/tee"
+echo '3개 출력 마무리 분기 통과'
+
 # 실제 EXIT trap을 별도 셸에서 실행해 복원 후 최종 출력과 종료 코드를 확인한다.
 sed -n '/^start_containers() {/,/^trap restore EXIT$/p' "$driver" > "$fixture/restore.sh"
 mkdir -p "$HOME/.bun/bin"
