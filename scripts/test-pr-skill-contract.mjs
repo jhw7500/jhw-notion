@@ -597,6 +597,10 @@ if (argv[0] === "pr" && argv[1] === "checks") {
     state.prBaseOid = state.baseOidAfterRequiredChecks;
     save();
   }
+  if (state.stateAfterCheckRead) {
+    Object.assign(state, state.stateAfterCheckRead);
+    save();
+  }
   if (!argv.includes("--required")) {
     // Each read consumes one entry of observedCheckReads; the last entry repeats.
     const reads = state.observedCheckReads;
@@ -5047,6 +5051,12 @@ async function main() {
         state: { headAfterRequiredChecks: oldHead }, code: 3, observed: 3, stderr: /PR head changed after review$/m },
       { name: "a base change during the wait is still seen", reads: [[pytest("pass")]],
         state: { baseOidAfterRequiredChecks: oldBaseOid }, code: 3, observed: 3, stderr: /PR base changed after review$/m },
+      { name: "a base protected during the wait is still seen", reads: [[pytest("pass")]],
+        state: { stateAfterCheckRead: { branchMetadata: { protected: true, protection: { enabled: true } } } },
+        code: 3, observed: 3, stderr: /the base no longer allows a direct merge$/m },
+      { name: "a ruleset added during the wait is still seen", reads: [[pytest("pass")]],
+        state: { stateAfterCheckRead: { effectiveRules: [{ type: "pull_request", parameters: {} }] } },
+        code: 3, observed: 3, stderr: /the base no longer allows a direct merge$/m },
     ];
     for (const { name, reads, state = {}, env = {}, code, observed, stderr } of ciMergeCases) {
       const attempt = await runResult(baseState({ prHead: currentHead, observedCheckReads: reads, ...state }),
@@ -7865,6 +7875,21 @@ async function main() {
       assert.notEqual(refused.code, 0, `${name} must refuse the merge`);
       assert.match(refused.stderr, message, name);
       assert.equal(refused.state.prMerged, false, `${name} must refuse the merge`);
+    }
+    // The CI wait can last long enough for an excluded review to start again.
+    for (const [name, rerun] of [
+      ["a review run", { id: 9902, status: "in_progress", conclusion: "null" }],
+      ["a finished review run", { id: 9902 }],
+      ["a new attempt of the excluded run", { attempt: 2, status: "in_progress", conclusion: "null" }],
+      ["a force-review dispatch", { id: 9902, head: currentBaseOid, event: "workflow_dispatch", status: "queued", conclusion: "null" }],
+    ]) {
+      const runs = "attempt" in rerun ? [workflowRun(rerun)] : [workflowRun(), workflowRun(rerun)];
+      const restarted = await exclusionMerge({ state: { stateAfterCheckRead: { runs } } });
+      assert.match(restarted.stderr, /observed PR checks .*\n[\s\S]*newer or unfinished Gemini Auto PR Review/,
+        `${name} that starts during the CI wait must be seen after it`);
+      assert.notEqual(restarted.code, 0, name);
+      assert.equal(restarted.state.prMerged, false, `${name} that starts during the CI wait must refuse the merge`);
+      assert.deepEqual(exclusionComments(restarted), [], `${name}: a refused merge must not announce the exclusion`);
     }
     // #205: an empty field must not shift the columns of a run row, and every refusal must name its cause.
     const hardeningCases = [
