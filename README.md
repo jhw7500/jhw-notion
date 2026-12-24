@@ -273,6 +273,8 @@ wiring 파일의 exact 해시 쌍, 나머지 고정 계약, host 계약과 기�
 
 정지 활성화 도중 중단됐으면 세션을 정지한 상태에서 같은 후보 ID로 `--activate`를 다시 실행한다. 설치기가 해당 v2 게시 기록과 포인터의 일치를 확인해 복구한다. 다른 후보의 기록이나 검증할 수 없는 기록으로 `DEPLOY_RECOVERY_REQUIRED`가 나오면 유지보수 상태와 기록을 보존한다. 같은 release가 이미 선택됐으면 기존 predecessor를 유지한다.
 
+v2 release 사이의 `--rollback`이 도중에 중단됐으면 먼저 `./install.sh --status`의 `releaseId`를 확인한다. 되돌리려던 release가 이미 선택됐으면 롤백은 게시된 상태이므로 `--rollback`을 다시 실행하지 않는다. 다시 실행하면 남은 기록을 정리한 뒤 한 단계 더 되돌린다. 남은 기록은 다음 `--activate-compatible`이 정리하며, `--activate`는 `pair_journal_target_mismatch`로 거부한다. 최초 v2 이행을 v1로 되돌리던 `--rollback`이 중단된 경우는 다르다. 정지 상태에서 `--rollback`을 다시 실행해야 복구가 끝나며, 한 단계 더 되돌리지 않는다.
+
 ### 세대와 MCP 계약 검증
 
 선언이 없거나 generation 1인 release는 기존 지문 계산을 유지하며 generation 2 release와

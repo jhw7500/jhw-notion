@@ -735,13 +735,17 @@ test('noncompatible v2 rollback uses admission EX after consumers stop',async t=
   const rolled=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--rollback'],phaseRunner:phase});
   assert.equal(rolled.releaseId,f.pairA.releaseId);assert.equal(contender,'DEPLOY_LOCK_CONTENDED');
 });
-async function interruptedV2Pair(t,phase) {
-  const f=await v2Fixture(t);write(f.root,'mcp-server/src/index.ts',`export const generation=${JSON.stringify(phase)};`);const candidate=await f.prepare();
+// Runs one deployment command in its own process and ends that process when the command reaches the phase.
+function interruptDeployment(options,phase) {
   const moduleUrl=new URL('./runtime-deploy.mjs',import.meta.url).href;
   const childSource=`import {runDeployment} from ${JSON.stringify(moduleUrl)};const phase=async()=>{};phase.observe=value=>{if(value.phase===process.argv[1])process.exit(37)};await runDeployment({...JSON.parse(process.argv[2]),phaseRunner:phase});`;
-  const options={repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate-compatible',candidate.releaseId]};
   const result=spawnSync(process.execPath,['--input-type=module','-e',childSource,phase,JSON.stringify(options)],{encoding:'utf8',timeout:15000});
   assert.equal(result.status,37,result.stderr);
+}
+async function interruptedV2Pair(t,phase) {
+  const f=await v2Fixture(t);write(f.root,'mcp-server/src/index.ts',`export const generation=${JSON.stringify(phase)};`);const candidate=await f.prepare();
+  const options={repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate-compatible',candidate.releaseId]};
+  interruptDeployment(options,phase);
   const journals=fs.readdirSync(path.join(f.root,'.jhw-runtime/v2/journals')).filter(name=>name.startsWith('d-'));
   assert.equal(journals.length,1);const journalDirectory=path.join(f.root,'.jhw-runtime/v2/journals',journals[0]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8')).status,'pending');
@@ -751,18 +755,15 @@ async function interruptedStoppedV2Activation(t,phase) {
   const f=await v2Fixture(t);const origin=readActivation({repositoryRoot:f.root});
   write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy='+JSON.stringify(phase)+';');
   const candidate=await f.prepare();
-  const moduleUrl=new URL('./runtime-deploy.mjs',import.meta.url).href;
-  const childSource='import {runDeployment} from '+JSON.stringify(moduleUrl)+';const phase=async()=>{};phase.observe=value=>{if(value.phase===process.argv[1])process.exit(37)};await runDeployment({...JSON.parse(process.argv[2]),phaseRunner:phase});';
   const options={repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--activate',candidate.releaseId]};
-  const result=spawnSync(process.execPath,['--input-type=module','-e',childSource,phase,JSON.stringify(options)],{encoding:'utf8',timeout:15000});
-  assert.equal(result.status,37,result.stderr);
+  interruptDeployment(options,phase);
   const journals=fs.readdirSync(path.join(f.root,'.jhw-runtime/v2/journals')).filter(name=>name.startsWith('d-'));
   assert.equal(journals.length,1);
   const journalDirectory=path.join(f.root,'.jhw-runtime/v2/journals',journals[0]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8')).status,'pending');
   return {f,candidate,journalDirectory,options,origin};
 }
-for(const phase of ['pointer_intent','pointer_renamed'])test(`stopped v2 activation recovers crash at ${phase}`,async t=>{
+for(const phase of ['pointer_intent','pointer_renamed','published_checkpointed'])test(`stopped v2 activation recovers crash at ${phase}`,async t=>{
   const interrupted=await interruptedStoppedV2Activation(t,phase);
   const recovered=await runDeployment({...interrupted.options,phaseRunner:async()=>{}});
   assert.equal(recovered.recovery.outcome,phase==='pointer_intent'?'pointer_not_published':'pointer_published');
@@ -787,20 +788,69 @@ test('stopped v2 activation refuses recovery with a different candidate and pres
   assert.equal(status.releaseId,interrupted.origin.releaseId);
   assert.equal(status.recoveryPending,1);
 });
-for(const phase of ['pointer_intent','pointer_renamed'])test(`v2 pair journal recovers crash at ${phase}`,async t=>{
+const journalState=directory=>JSON.parse(fs.readFileSync(path.join(directory,'state.json'),'utf8'));
+for(const phase of ['pointer_intent','pointer_renamed','published_checkpointed'])test(`v2 pair journal recovers crash at ${phase}`,async t=>{
   const interrupted=await interruptedV2Pair(t,phase);
   const recovered=await runDeployment({...interrupted.options,phaseRunner:async()=>{}});
   assert.equal(recovered.recovery.outcome,phase==='pointer_intent'?'pointer_not_published':'pointer_published');
-  const recoveredJournal=JSON.parse(fs.readFileSync(path.join(interrupted.journalDirectory,'state.json'),'utf8'));
-  assert.equal(recoveredJournal.status,'complete');
+  assert.equal(journalState(interrupted.journalDirectory).status,'complete');
+  assert.equal((await runDeployment({...interrupted.options,argv:['--status']})).recoveryPending,0);
 });
-test('published journal rejects exact post-rename ctime mismatch',async t=>{
-  const interrupted=await interruptedV2Pair(t,'published_checkpointed');
-  const current=path.join(interrupted.f.root,'.jhw-runtime/current');const moved=current+'.moved';
-  const before=fs.lstatSync(current,{bigint:true});fs.renameSync(current,moved);spawnSync('/bin/sleep',['0.02']);fs.renameSync(moved,current);
-  const after=fs.lstatSync(current,{bigint:true});assert.equal(after.ino,before.ino);assert.notEqual(after.ctimeNs,before.ctimeNs);
-  assert.throws(()=>reconcilePairJournal({repositoryRoot:interrupted.f.root,journalDirectory:interrupted.journalDirectory}),{code:'DEPLOY_RECOVERY_REQUIRED'});
-  assert.equal(JSON.parse(fs.readFileSync(path.join(interrupted.journalDirectory,'state.json'),'utf8')).status,'pending');
+test('v2 rollback recovers an activation that crashed at published_checkpointed and returns to its origin',async t=>{
+  const {f,candidate,journalDirectory,options}=await interruptedV2Pair(t,'published_checkpointed');
+  const crashed=await runDeployment({...options,argv:['--status']});
+  assert.equal(crashed.releaseId,candidate.releaseId);assert.equal(crashed.recoveryPending,1);
+  const rolled=await runDeployment({...options,argv:['--rollback'],phaseRunner:async()=>{}});
+  assert.equal(rolled.code,'DEPLOY_ROLLED_BACK');assert.equal(rolled.recovery.outcome,'pointer_published');
+  assert.equal(rolled.previousReleaseId,candidate.releaseId);assert.equal(rolled.releaseId,f.pairA.releaseId);
+  assert.equal(journalState(journalDirectory).outcome,'pointer_published');
+  const status=await runDeployment({...options,argv:['--status']});
+  assert.equal(status.releaseId,f.pairA.releaseId);assert.equal(status.recoveryPending,0);
+});
+// The interrupted rollback is already published. --status shows its release, --activate refuses its record, and the next
+// --activate-compatible or --rollback finishes the record first, so that --rollback goes back one more release.
+for(const [label,source,activate,next,selected] of [
+  ['compatible','mcp-server/src/index.ts','--activate-compatible','--activate-compatible',2],
+  ['stopped','mcp-server/src/control/worktree.ts','--activate','--rollback',0]])
+test(`${label} v2 rollback that crashed at published_checkpointed is finished by the next ${next}`,async t=>{
+  const f=await v2Fixture(t);const options={repositoryRoot:f.root,home:f.home,procRoot:f.procRoot};const releases=[f.pairA.releaseId];
+  for(const generation of ['b','c']){
+    write(f.root,source,`export const generation=${JSON.stringify(generation)};`);const {releaseId}=await f.prepare();releases.push(releaseId);
+    await runDeployment({...options,argv:[activate,releaseId],phaseRunner:async()=>{}});
+  }
+  const journals=path.join(f.root,'.jhw-runtime/v2/journals');const known=new Set(fs.readdirSync(journals));
+  interruptDeployment({...options,argv:['--rollback']},'published_checkpointed');
+  const added=fs.readdirSync(journals).filter(name=>!known.has(name));assert.equal(added.length,1);
+  const interrupted=path.join(journals,added[0]);assert.equal(journalState(interrupted).operation,'rollback');
+  const crashed=await runDeployment({...options,argv:['--status']});
+  assert.equal(crashed.releaseId,releases[1]);assert.equal(crashed.recoveryPending,1);
+  await assert.rejects(runDeployment({...options,argv:['--activate',releases[1]],phaseRunner:async()=>{}}),
+    {code:'DEPLOY_RECOVERY_REQUIRED',reason:'pair_journal_target_mismatch'});
+  assert.equal(journalState(interrupted).status,'pending');
+  const finished=await runDeployment({...options,argv:next==='--rollback'?[next]:[next,releases[selected]],phaseRunner:async()=>{}});
+  assert.equal(finished.recovery.outcome,'pointer_published');assert.equal(journalState(interrupted).outcome,'pointer_published');
+  assert.equal(finished.previousReleaseId,releases[1]);assert.equal(finished.releaseId,releases[selected]);
+  assert.equal((await runDeployment({...options,argv:['--status']})).recoveryPending,0);
+});
+test('published journal rejects a pointer whose only change is its ctime',async t=>{
+  const {f,journalDirectory}=await interruptedV2Pair(t,'published_checkpointed');
+  const current=path.join(f.root,'.jhw-runtime/current');const reconcile=()=>reconcilePairJournal({repositoryRoot:f.root,journalDirectory});
+  fs.renameSync(current,current+'.moved');spawnSync('/bin/sleep',['0.02']);fs.renameSync(current+'.moved',current);
+  const state=journalState(journalDirectory);const {ctimeNs}=readActivation({repositoryRoot:f.root}).observation;
+  assert.notEqual(state.destination.observation.ctimeNs,ctimeNs);
+  assert.throws(reconcile,{code:'DEPLOY_RECOVERY_REQUIRED',reason:'pair_journal_identity_changed'});
+  assert.deepEqual(journalState(journalDirectory),state);
+  // With the new ctime in the record the same journal is accepted, so nothing else caused the refusal.
+  state.destination.observation.ctimeNs=ctimeNs;write(journalDirectory,'state.json',JSON.stringify(state)+'\n',0o600);
+  assert.equal(reconcile().outcome,'pointer_published');
+});
+test('published journal rejects a current pointer that is not the witnessed link',async t=>{
+  const {f,journalDirectory}=await interruptedV2Pair(t,'published_checkpointed');
+  const current=path.join(f.root,'.jhw-runtime/current');const target=fs.readlinkSync(current);fs.unlinkSync(current);fs.symlinkSync(target,current);
+  const state=journalState(journalDirectory);state.destination=readActivation({repositoryRoot:f.root});
+  write(journalDirectory,'state.json',JSON.stringify(state)+'\n',0o600);
+  assert.throws(()=>reconcilePairJournal({repositoryRoot:f.root,journalDirectory}),{code:'DEPLOY_RECOVERY_REQUIRED',reason:'pair_pointer_changed'});
+  assert.equal(journalState(journalDirectory).status,'pending');
 });
 test('pointer intent rejects replacement of the witness symlink alone',async t=>{
   const interrupted=await interruptedV2Pair(t,'pointer_intent');
@@ -880,8 +930,8 @@ for(const mutation of ['missing','replaced'])test(`v2 pointer intent rejects ${m
   await assert.rejects(runDeployment({...options,phaseRunner:async()=>{}}),{code:'DEPLOY_RECOVERY_REQUIRED'});
   assert.equal(JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8')).status,'pending');
 });
-test('v2 pointer intent rejects changed destination manifest evidence',async t=>{
-  const {f,journalDirectory}=await interruptedV2Pair(t,'pointer_renamed');
+for(const phase of ['pointer_renamed','published_checkpointed'])test(`v2 pair journal rejects changed destination manifest evidence after a crash at ${phase}`,async t=>{
+  const {f,journalDirectory}=await interruptedV2Pair(t,phase);
   const state=JSON.parse(fs.readFileSync(path.join(journalDirectory,'state.json'),'utf8'));
   const manifest=path.join(f.root,'.jhw-runtime/v2/activations',state.destination.activationId,'manifest.json');
   const bytes=fs.readFileSync(manifest);fs.writeFileSync(manifest,bytes); // ctime changes while canonical content stays identical.

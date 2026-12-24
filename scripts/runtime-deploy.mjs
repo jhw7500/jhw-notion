@@ -1089,6 +1089,8 @@ function sameDestination(snapshot,destination) {
   return snapshot?.version===2&&sameJson(pairDestination(snapshot),destination);
 }
 function verifyPairWitness({repositoryRoot,journalDirectory,state,current}) {
+  // A published record also holds the pointer observation, which no manifest has.
+  const destination=pairDestination(state.destination);
   const witnessDirectory=path.join(journalDirectory,'pointer-witness');const witness=state.witness;
   let directoryInfo;let pointerInfo;let target;
   try {
@@ -1111,12 +1113,12 @@ function verifyPairWitness({repositoryRoot,journalDirectory,state,current}) {
     try{return {value:JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(manifestBytes)),bytes:manifestBytes};}catch{fail('DEPLOY_RECOVERY_REQUIRED','pair_witness_changed');}
   };
   if(state.origin!==null)verifyActivation(state.origin.activationId,witness.origin);
-  const verified=verifyActivation(state.destination.activationId,witness.destination);const manifest=verified.value;
-  if(JSON.stringify(manifest)+'\n'!==verified.bytes.toString('utf8')||manifest.activationId!==state.destination.activationId||
+  const verified=verifyActivation(destination.activationId,witness.destination);const manifest=verified.value;
+  if(JSON.stringify(manifest)+'\n'!==verified.bytes.toString('utf8')||manifest.activationId!==destination.activationId||
     !sameJson({version:manifest.version,activationId:manifest.activationId,releaseId:manifest.releaseId,bootstrapId:manifest.bootstrapId,
       runtimeContract:manifest.runtimeContract,compatibilityDigest:manifest.compatibilityDigest,predecessorActivationId:manifest.predecessorActivationId,
-      migrationId:manifest.migrationId},state.destination))fail('DEPLOY_RECOVERY_REQUIRED','pair_witness_changed');
-  if(current!==null&&sameDestination(current,state.destination)) {
+      migrationId:manifest.migrationId},destination))fail('DEPLOY_RECOVERY_REQUIRED','pair_witness_changed');
+  if(current!==null&&sameDestination(current,destination)) {
     const currentLink=fs.lstatSync(path.join(repositoryRoot,'.jhw-runtime/current'),{bigint:true});
     if(String(currentLink.dev)!==witness.pointer.dev||String(currentLink.ino)!==witness.pointer.ino||fs.readlinkSync(path.join(repositoryRoot,'.jhw-runtime/current'))!==target)
       fail('DEPLOY_RECOVERY_REQUIRED','pair_pointer_changed');
