@@ -6,7 +6,7 @@ import {spawnSync, spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import test from 'node:test';
+import test from './test-support/sharded-test.mjs';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {acquireLease} from './runtime-safety.mjs';

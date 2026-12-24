@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import { once } from 'node:events';
-import { test } from 'node:test';
+import { test } from './test-support/sharded-test.mjs';
 import { fileURLToPath } from 'node:url';
 import { DeploymentError, acquireLease } from './runtime-safety.mjs';
 import { prepareRelease, publishActivation, readActivation, releaseCompatibility,ensureBootstrapGeneration,inspectSessionBindingsV2,prepareRuntimeEvidence,preparePairPublicationEvidence,revalidatePairPublicationEvidence,bindEntryPair } from './runtime-store.mjs';

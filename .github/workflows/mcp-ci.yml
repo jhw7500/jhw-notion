@@ -10,12 +10,20 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: MCP server and runtime tests
+  suites:
+    name: ${{ matrix.suite }}
     # SessionEnd tests require GNU timeout to kill the entire process group.
     # ubuntu-latest moved to Ubuntu 26.04, which uses uutils timeout by default.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      # Collect every suite's result, even after another one failed.
+      fail-fast: false
+      matrix:
+        suite: [server, runtime-split-1, runtime-split-2, runtime-rest, installer, skill-contracts]
+    outputs:
+      split-1: ${{ steps.suite.outputs.split-1 }}
+      split-2: ${{ steps.suite.outputs.split-2 }}
     defaults:
       run:
         shell: bash
@@ -51,36 +59,87 @@ jobs:
         run: npm run build
 
       - name: Type-check source and tests
+        if: ${{ matrix.suite == 'server' }}
         working-directory: mcp-server
         run: npm run typecheck
 
       - name: Run MCP server tests
+        if: ${{ matrix.suite == 'server' }}
         working-directory: mcp-server
         # The 4 MiB ObserveJournal fixture reached the 15s default on hosted runners.
         run: npm test -- --testTimeout=30000
 
-      # Collect each suite's result after a successful build, even after a test failure.
-      - name: Run Linux runtime tests
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          runtime_tests=()
-          for test_file in scripts/test-runtime-*.mjs; do
-            # The v2 integration suite requires a quiescent real /proc inventory.
-            if [[ "$test_file" == scripts/test-runtime-v2-integration.mjs ]]; then
-              continue
-            fi
-            runtime_tests+=("$test_file")
-          done
-          # This stress test depends on retiring enough records within a 1.5-second I/O budget.
-          node --test \
-            --test-skip-pattern='^an entry drains more than SESSION_LIMIT completed records so control and PreToolUse still run$' \
-            "${runtime_tests[@]}"
-
-      # Hook preflight rebuilds dist after the runtime tests have read it.
+      # Collect the preflight result after a successful build, even after a test failure.
       - name: Test hook preflight
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.suite == 'server' && steps.build.outcome == 'success' }}
         run: bash scripts/test-hook-preflight.sh
 
-      - name: Test installer safety and skill contracts
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: bash scripts/test-install-safety.sh
+      - name: Run the rest of the suite
+        id: suite
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            server)
+              node --test scripts/test-ci-split-tests.mjs
+              ;;
+            runtime-split-*)
+              node scripts/ci-split-tests.mjs run "${SUITE##*-}/2"
+              ;;
+            runtime-rest)
+              split_files=" $(node scripts/ci-split-tests.mjs files | tr '\n' ' ')"
+              runtime_tests=()
+              for test_file in scripts/test-runtime-*.mjs; do
+                # The v2 integration suite requires a quiescent real /proc inventory.
+                if [[ "$test_file" == scripts/test-runtime-v2-integration.mjs ]]; then
+                  continue
+                fi
+                if [[ "$split_files" == *" $test_file "* ]]; then
+                  continue
+                fi
+                runtime_tests+=("$test_file")
+              done
+              # This stress test depends on retiring enough records within a 1.5-second I/O budget.
+              node --test \
+                --test-skip-pattern='^an entry drains more than SESSION_LIMIT completed records so control and PreToolUse still run$' \
+                "${runtime_tests[@]}"
+              ;;
+            installer|skill-contracts)
+              JHW_INSTALL_TEST_ONLY="$SUITE" bash scripts/test-install-safety.sh
+              ;;
+            *)
+              echo "unknown suite: $SUITE" >&2
+              exit 2
+              ;;
+          esac
+
+  result:
+    # The one check that stands for every suite. It must run, and fail, when a suite failed or was cancelled.
+    name: MCP server and runtime tests
+    needs: suites
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every suite to pass
+        env:
+          SUITES_RESULT: ${{ needs.suites.result }}
+        run: |
+          echo "suites: $SUITES_RESULT"
+          [[ "$SUITES_RESULT" == success ]]
+
+      - name: Check out code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # ratchet:actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # ratchet:actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check that every split test ran exactly once
+        env:
+          SPLIT_1: ${{ needs.suites.outputs.split-1 }}
+          SPLIT_2: ${{ needs.suites.outputs.split-2 }}
+        run: node scripts/ci-split-tests.mjs verify "$SPLIT_1" "$SPLIT_2"
