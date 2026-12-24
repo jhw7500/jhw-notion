@@ -164,7 +164,8 @@ run_transition() {
   echo 'token = "fixture-secret-before"' > "$HOME/.codex/config.toml"
   [[ $change == hook-missing ]] || ln -s /bin/true "$HOME/.local/bin/jhw-control-hook"
   ln -s "$PWD/.jhw-runtime/releases/$rel/skills/claude" "$HOME/.claude/commands/jhw"
-  printf 'y\ny\ny\n' | env -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 FIXTURE_MODE=stopped \
+  # CI 실행기는 SIGPIPE를 무시한 채 명령을 띄운다. 그러면 스크립트의 PIPE trap이 듣지 않으므로 터미널에서처럼 되돌린다.
+  printf 'y\ny\ny\n' | env --default-signal=PIPE -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 FIXTURE_MODE=stopped \
     FIXTURE_LIVE="$old_rel" FIXTURE_HOST_TRANSITION=1 FIXTURE_CHANGE="$change" \
     timeout 60 script -qec "'$driver' --checkout '$PWD'" /dev/null > "$fixture/output" 2>&1 || result=$?
   if [[ $result != "$expected" ]] || grep -q 'fixture-secret' "$fixture/output" ||
