@@ -16,7 +16,7 @@ argument-hint: "[--review|--no-review] [--merge] [--target[=<cmd>]] [--auto-fix]
 |---|---|
 | `--merge` 단독 | 리뷰어 0개 → AI 게이트에서 중단·보고 |
 | `--review --merge` | 리뷰 요청 → 전원 CLEAN이면 머지 |
-| `--no-review --merge` | AI 게이트만 면제하고 머지(required CI·타겟·head/base는 그대로) |
+| `--no-review --merge` | AI 게이트만 면제하고 머지(CI·타겟·head/base는 그대로) |
 
 `--review`는 `review:request` 라벨과 App mention을 함께 붙이므로 옵트인 비용은 한 번의 옵션이다.
 
@@ -437,10 +437,81 @@ jhw_pr_push_reviewed_merge() {
   fi
 }
 
+# #326: a base without required checks is judged by the CI observed on the PR head. The first output line is the verdict
+# (none, passed, pending or failed); the checks follow, deciding ones first. AI review workflows are listed as not
+# judged, because the reviewer gate and its #200 exclusions decide them.
+jhw_pr_observed_ci() {
+  local pr="${1}" raw
+  local no_checks_pattern="^no checks reported on the '.+' branch$"
+  # gh exits 0 with --json even when checks failed or are pending, so only the bucket fields carry the result.
+  if ! raw="$(LC_ALL=C gh pr checks "$pr" --repo "$REPO_NWO" --json name,workflow,event,bucket 2>&1)"; then
+    if [[ "$raw" =~ $no_checks_pattern ]]; then printf 'none\n'; return 0; fi
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  node -e '
+    const fs = require("node:fs");
+    const reviewers = new Set(process.argv.slice(1));
+    const order = ["fail", "cancel", "pending", "pass", "skipping"];
+    const text = (value) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ") || "-";
+    let rows;
+    try { rows = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(2); }
+    if (!Array.isArray(rows)) process.exit(2);
+    const checks = rows.map((row) => {
+      if (![row?.name, row?.workflow, row?.event].every((value) => typeof value === "string") ||
+          !order.includes(row?.bucket)) process.exit(2);
+      return { ...row, judged: !reviewers.has(row.workflow) };
+    }).sort((a, b) => Number(b.judged) - Number(a.judged) || order.indexOf(a.bucket) - order.indexOf(b.bucket));
+    const found = new Set(checks.filter((check) => check.judged).map((check) => check.bucket));
+    const verdict = found.has("fail") || found.has("cancel") ? "failed"
+      : found.has("pending") ? "pending" : found.size > 0 ? "passed" : "none";
+    process.stdout.write([verdict, ...checks.map((check) => [
+      check.judged ? check.bucket : `not judged (${check.bucket})`,
+      text(check.workflow), text(check.name), text(check.event),
+    ].join("\t"))].join("\n") + "\n");
+  ' "$(jhw_pr_workflow_name_for_file claude-code-review.yml)" \
+    "$(jhw_pr_workflow_name_for_file gemini-auto-review.yml)" \
+    "$(jhw_pr_workflow_name_for_file opencode-auto-review.yml)" <<<"$raw" || {
+      printf 'unexpected PR check list: %s\n' "$raw" >&2
+      return 1
+    }
+}
+
+jhw_pr_wait_observed_ci() {
+  local pr="${1}" attempts="${JHW_PR_CHECKS_ATTEMPTS:-160}" interval="${JHW_PR_CHECKS_INTERVAL:-15}"
+  local attempt result='' verdict='' previous='' settled=0 summary
+  # A result needs three equal reads, so fewer attempts could never pass.
+  [[ "$attempts" =~ ^([3-9]|[1-9][0-9]{1,2})$ ]] || { echo "invalid JHW_PR_CHECKS_ATTEMPTS" >&2; return 2; }
+  [[ "$interval" =~ ^(0|[1-9][0-9]?)$ ]] && (( interval <= 60 )) || { echo "invalid JHW_PR_CHECKS_INTERVAL" >&2; return 2; }
+  for (( attempt = 1; ; attempt++ )); do
+    result="$(jhw_pr_observed_ci "$pr")" || result=unreadable
+    verdict="${result%%$'\n'*}"
+    # A new run, a rerun or a dependent job registers a moment late, so only three equal reads in a row settle a result.
+    if [[ "$verdict" == pending ]]; then settled=0
+    elif [[ "$verdict" == "$previous" ]]; then settled=$(( settled + 1 ))
+    else settled=1
+    fi
+    previous="$verdict"
+    (( settled < 3 )) || break
+    if (( attempt >= attempts )); then verdict=pending; break; fi
+    sleep "$interval"
+  done
+  case "$verdict" in
+    none) summary='none reported' ;;
+    passed|failed) summary="$verdict" ;;
+    pending) summary='not finished' ;;
+    *) summary='could not be read' ;;
+  esac
+  printf 'observed PR checks (not required): %s\n' "$summary" >&2
+  [[ "$result" != *$'\n'* ]] || printf '%s\n' "${result#*$'\n'}" >&2
+  [[ "$verdict" == none || "$verdict" == passed ]]
+}
+
 jhw_pr_wait_required_checks() {
   local pr="${1}" expected_head="${2}" expected_base_oid="${3}"
   local actual_head base_ref actual_base actual_base_oid check_output check_status observed_checks observed_status
-  local no_required_pattern="^no required checks reported on the '[^']+' branch$"
+  # gh leaves out "required" when the head has no check at all; the base policy below decides both cases.
+  local no_required_pattern="^no (required )?checks reported on the '.+' branch$"
   [[ "$REPO_NWO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 2
   [[ "$pr" =~ ^[1-9][0-9]*$ ]] || return 2
   [[ "$expected_head" =~ ^[0-9a-f]{40}$ ]] || return 2
@@ -697,7 +768,7 @@ jhw_pr_merge_review_gate() {
 
 jhw_pr_merge_reviewed_head() {
   local pr="${1-}" reviewed_head="${2-}" reviewed_base_oid="${3-}" method="${4-}" policy="${5-}"
-  local actual_base_ref actual_base_oid atomic_direct_allowed
+  local actual_base_ref actual_base_oid actual_head atomic_direct_allowed ci_status=0
   (( $# >= 5 )) || return 2
   [[ "$REPO_NWO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 2
   [[ "$pr" =~ ^[1-9][0-9]*$ ]] || return 2
@@ -732,6 +803,14 @@ jhw_pr_merge_reviewed_head() {
     echo "protected, ruleset-managed, or merge-commit-disabled bases require a manual merge" >&2
     return 3
   }
+  # Only a base without required checks gets here, so the CI observed on the head decides (#326).
+  # This can wait, so every check of GitHub state is made, or made again, after it.
+  jhw_pr_wait_observed_ci "$pr" || ci_status=$?
+  if (( ci_status != 0 )); then
+    actual_head="$(gh pr view "$pr" --repo "$REPO_NWO" --json headRefOid -q .headRefOid)" || return 1
+    [[ "$actual_head" == "$reviewed_head" ]] || { echo "PR head changed after review" >&2; return 3; }
+    return "$ci_status"
+  fi
   [[ "$(gh pr view "$pr" --repo "$REPO_NWO" --json baseRefName -q .baseRefName)" == "$actual_base_ref" ]] || {
     echo "PR base changed after review" >&2
     return 3
@@ -741,15 +820,23 @@ jhw_pr_merge_reviewed_head() {
     echo "PR base changed after review" >&2
     return 3
   }
+  atomic_direct_allowed="$(jhw_pr_base_allows_atomic_direct_merge "$actual_base_ref")" || return
+  [[ "$atomic_direct_allowed" == true ]] || {
+    echo "the base no longer allows a direct merge" >&2
+    return 3
+  }
   local row
   for row in "$@"; do
     if [[ "$row" == codex=CLEAN ]]; then
       jhw_pr_verify_codex_merge_receipt "$pr" "$reviewed_head" "$reviewed_base_oid" || return 1
     fi
   done
-  if [[ "$policy" != skip ]] && ! jhw_pr_post_exclusion_comment "$pr" "$reviewed_head"; then
-    echo "the reviewer exclusion comment could not be posted" >&2
-    return 1
+  if [[ "$policy" != skip ]]; then
+    jhw_pr_validate_round_exclusions "$reviewed_head" || return
+    jhw_pr_post_exclusion_comment "$pr" "$reviewed_head" || {
+      echo "the reviewer exclusion comment could not be posted" >&2
+      return 1
+    }
   fi
   jhw_pr_push_reviewed_merge "$pr" "$reviewed_head" "$reviewed_base_oid" "$actual_base_ref"
 }
@@ -2108,7 +2195,7 @@ jhw_pr_apply_existing_pr_policy() {
    - 이미 ready인 같은 head의 명시적 `request`는 synchronize push를 생략하고 `review:request`의 `labeled` event run을 사용한다. 라벨이 이미 붙어 있으면 떼었다 다시 붙여 새 `labeled` 이벤트를 만든다. `workflow_dispatch`는 보내지 않는다 — override 라벨 없는 `force_review` dispatch는 budget이 항상 거부하고, 그 거부를 이번 라운드로 판정하면 성공한 labeled 리뷰를 FAILED로 오보한다(#156). 변경 없는 ready `auto=true`는 리뷰 이벤트가 생기지 않으므로 어떤 mutation보다 먼저 멈추고 `--review` 재실행을 안내한다. 새 PR·draft PR 또는 새 head를 push하는 `request|auto=true`는 `ready_for_review|synchronize`의 `pull_request` event run을 사용한다.
    - `PR=<번호>`, `SHA="$(git rev-parse HEAD)"`, `ROUND_BASE_OID="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)"` (push·base reconcile 후 기준 — 재푸시마다 갱신)
 3. **병렬 게이트 시작**
-   - (a) 모든 mode에서 `jhw_pr_wait_required_checks`로 **required CI**를 감시한다. 출력이 `required CI: none configured`이면 완료 근거에도 그대로 "필수 검사 없음"이라고 기록하고, 이어지는 관측 검사 이름과 상태를 구분해 적는다. 이를 "필수 CI 통과"로 바꾸지 않는다.
+   - (a) 모든 mode에서 `jhw_pr_wait_required_checks`로 **required CI**를 감시한다. 출력이 `required CI: none configured`이면 완료 근거에도 그대로 "필수 검사 없음"이라고 기록하고, 이어지는 관측 검사 이름과 상태를 구분해 적는다. 이를 "필수 CI 통과"로 바꾸지 않는다. 필수 검사가 없으면 이 단계는 관측 결과를 보고만 하고, CI 판정은 머지 게이트(7)가 한다.
    - (b) review-on이면 **리뷰 라운드 모니터링**을 시작한다(아래 구현). `skip`/`auto=false`이면 AI artifact를 읽지 않는다.
    - (c) `--target` 지정 시 **타겟 검증을 백그라운드로** 시작 (Claude Code Bash 도구의 `run_in_background:true` 파라미터 — bash 명령이 아님) — 종료 시 PASS/FAIL 수집
 4. **리뷰 라운드 트리거 + 폴링** — 최초 라운드는 위 policy helper가 review-triggering push/base/label/ready 전에 캡처해 보존한 workflow별 최대 run ID와, 같은 시점에 export한 `ROUND_STARTED_AT`·마지막 trigger mutation 뒤에 export한 `ROUND_PUSHED_AT`을 그대로 사용한다. helper 호출 뒤에 경계를 다시 잡으면 helper 안의 라벨·ready mutation이 만든 run이 `created_at >= ROUND_STARTED_AT` 필터에서 빠진다. mutation 뒤에 다시 캡처해 새 run을 floor 안으로 흡수하지 않는다. 최초 라운드의 `request|auto=true`는 모두 floor 이후 `pull_request` run(`labeled`·`ready_for_review`·`synchronize`)만 사용한다. eligible App은 두 경로 모두 현재 head/base OID에 명시적으로 요청한다. `--auto-fix` 재푸시 라운드는 push 전에 `jhw_pr_capture_workflow_run_floors "$ROUND_HEAD" "${JHW_PR_AVAILABLE_WORKFLOWS:-}"`를 실행하고 `JHW_PR_WORKFLOW_TRIGGER_EVENT=pull_request`로 바꿔 같은 App/workflow 계약을 반복하며, 각 expected 리뷰어가 terminal 신호를 낼 때까지 (또는 timeout) 폴링한다:
@@ -2116,8 +2203,9 @@ jhw_pr_apply_existing_pr_policy() {
    - 앱/봇 리뷰어: 매 간격 `reviews`/`comments`/`issue-comments`/`reactions` 수집
 5. **분류** — 리뷰어별 `PENDING / CLEAN / FEEDBACK / FAILED / TRIGGER_FAILED` 판정. **CLEAN = 열린 블로킹 지적 0건**(블로킹 미만 nit은 보고만), **FEEDBACK = 열린 블로킹 지적 ≥1** (심각도 라벨로 판정 — "심각도 게이트" 참조). `TRIGGER_FAILED`는 리뷰가 시작되지 않은 상태이고, 시작 후 무응답인 `TIMEOUT`과 구분한다. planned reviewer별 terminal 상태를 `ROUND_REVIEW_STATUSES` 배열에 정확히 하나의 `<reviewer>=<STATUS>` 행으로 보존하고 `ROUND_EXPECTED_REVIEWERS`와 이름까지 대조한다. reviewer가 하나도 계획되지 않았으면 빈 배열을 임의의 `CLEAN`으로 바꾸지 않는다.
 6. **(--auto-fix & FEEDBACK)** — `ship_auto_fix_push_ready`가 성공하는 경우, 즉 **모든 expected 리뷰어가 CLEAN/FEEDBACK으로 terminal에 도달하고 FEEDBACK이 하나 이상일 때만** 블로킹 지적을 고쳐 커밋한다. `ship_auto_fix_push_ready`는 상태 행 검증 뒤 2단계와 같은 base workflow drift gate도 실행하며, rc 5이면 고치거나 push하지 않고 바뀐 workflow 파일을 보고한 뒤 멈춘다(이후 선택은 2단계와 같다). 커밋 뒤 **push 전에** `ROUND_HEAD="$(git rev-parse HEAD)"`와 workflow run-ID floor를 캡처하고, 직후 `ROUND_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`를 잡아 재푸시한다. 성공 직후 `ROUND_PUSHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"`, `SHA="$ROUND_HEAD"`, `ROUND_BASE_OID="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid)"`를 확정한 뒤 아래 라운드 계약을 실행하고 4로 복귀한다. `ROUND_STARTED_AT`은 run 필터 경계이고, ID floor가 같은 초의 이전 run을 분리하며, 180초 생성 유예는 느린 push 시간을 제외하도록 `ROUND_PUSHED_AT`부터 잰다. PENDING뿐 아니라 FAILED/TRIGGER_FAILED/TIMEOUT이 하나라도 있으면 다음 push를 금지하고 보고한다. **수렴 판정**: 한 라운드에서 **새 블로킹 지적이 없으면**(nit만이거나 모두 resolved/declined) → 전원 CLEAN 간주, 루프 종료(7로). `--max-rounds`(기본 5) 도달했는데 블로킹이 남으면 머지 안 하고 보고.
-7. **머지 게이트** — `--merge` AND **required CI 성공** AND **현재 head/base OID 불변** AND **전원 `CLEAN`(블로킹 0)** AND (타겟 미요청 또는 타겟 `PASS`) AND mergeable/supported method → `jhw_pr_merge_reviewed_head "$PR" "$ROUND_HEAD" "$ROUND_BASE_OID" <merge> "$EFFECTIVE_REVIEW_POLICY" "${ROUND_REVIEW_STATUSES[@]}"`. 이 helper는 review-on policy에서 상태가 0개인 vacuous CLEAN을 거부하고 모든 상태가 `CLEAN`인지 확인한 뒤, `jhw_pr_validate_round_exclusions`로 #200 제외를 다시 검사한다: 라운드 계획 때 잡은 `ROUND_PLANNED_REVIEWERS`가 없으면 거부하고, 그것이 남은 `ROUND_EXPECTED_REVIEWERS`와 `ROUND_UNAVAILABLE_REVIEWERS` 제외 리뷰어의 합과 정확히 같고 둘이 겹치지 않으며, 모든 제외 사유가 허용 목록에 있고, 제외된 run이 reviewed head에서 그 workflow의 가장 새로운 완료 run/attempt(더 새롭거나 진행 중인 run 없음 — `review:request`가 아닌 라벨 이벤트로 job이 건너뛰어진 `skipped` run만 무시)여야 한다. force-review `workflow_dispatch` run은 같은 PR head를 리뷰해도 dispatch한 ref의 SHA를 달아 head 목록에 나오지 않고 대상 PR도 드러내지 않으므로, 그 workflow의 dispatch run이 제외된 run보다 새롭거나 끝나지 않았으면 다른 PR 것이라도 거부한다(`skipped` dispatch만 무시). 두 run 목록은 빈 필드가 열을 밀지 않도록 단위 구분자로 읽고, 제외된 reviewer의 workflow 행만 판정한다. 그 행의 id·attempt가 양의 정수가 아니거나, `status`가 GitHub run 상태(`completed`·`in_progress`·`queued`·`waiting`·`requested`·`pending`)가 아니거나(빈 값·null 포함), `event`가 비었거나, 필드가 남으면 목록 조회 실패와 마찬가지로 사유를 출력하고 거부한다. 그다음 base OID를 즉시 재검증한다. 제외가 있으면 push 직전에 `jhw_pr_post_exclusion_comment`가 head별 제외 코멘트를 남기며, 게시(또는 중복 확인)에 실패하면 머지하지 않는다. native GitHub 정책을 우회하지 않도록 classic protection이 꺼져 있고 적용 active rule이 0개이며 repository가 merge commit을 허용한다는 세 조건을 권위 있게 확인하지 못하면 중단한다. 허용된 direct merge는 GitHub의 `refs/pull/<PR>/merge`가 정확한 reviewed base/head 두 부모를 갖는지 확인한 뒤, base와 동일 저장소 head를 그 merge commit으로 전진시키는 단일 `git push --atomic`에 명시적 두 ref lease를 건다. base 또는 head가 그 사이 바뀌면 어느 ref도 갱신하지 않는다. GitHub는 직접 push만으로 PR을 병합 처리한다고 보장하지 않으므로, push 뒤 GitHub가 해당 commit으로 PR을 `MERGED` 처리했는지 3초 간격 최대 10회 확인한다. 확인된 경우에만 완료로 보고하고 별도 exact lease로 head를 삭제하며, 삭제만 실패하면 완료 보고를 유지하되 branch를 안전하게 남긴다. 끝내 확인되지 않으면(상태 조회 실패·`MERGED` 미기록·다른 merge commit) helper는 **rc 4**로 끝나고 `JHW_PR_MERGE_COMMIT`에 base에 이미 반영된 commit을 남긴다. 이때 머지를 완료로 보고하지 않고, 재머지·재push·head 삭제·PR close/reopen을 하지 않는다. 대신 PR URL, base ref, merge commit SHA, 마지막 GitHub 상태를 보고하고 운영자에게 인계한다. 인계는 사실 보고까지이며, GitHub의 병합 기록 복구는 약속하지 않는다. 보호/ruleset-managed base, squash/rebase와 cross-repository PR은 자동 머지하지 않는다.
-   - 명시적 `--no-review --merge`에서는 AI gate만 면제한다. required CI, 타겟, 현재 head, mergeability와 merge method 검증은 그대로 유지하고 `AI review: explicitly skipped (--no-review; review:skip)` receipt를 남긴다.
+7. **머지 게이트** — `--merge` AND **CI 통과**(필수 검사 성공, 필수 검사가 없는 base에서는 아래 관측 CI 통과) AND **현재 head/base OID 불변** AND **전원 `CLEAN`(블로킹 0)** AND (타겟 미요청 또는 타겟 `PASS`) AND mergeable/supported method → `jhw_pr_merge_reviewed_head "$PR" "$ROUND_HEAD" "$ROUND_BASE_OID" <merge> "$EFFECTIVE_REVIEW_POLICY" "${ROUND_REVIEW_STATUSES[@]}"`. 이 helper는 review-on policy에서 상태가 0개인 vacuous CLEAN을 거부하고 모든 상태가 `CLEAN`인지 확인한 뒤, `jhw_pr_validate_round_exclusions`로 #200 제외를 다시 검사한다: 라운드 계획 때 잡은 `ROUND_PLANNED_REVIEWERS`가 없으면 거부하고, 그것이 남은 `ROUND_EXPECTED_REVIEWERS`와 `ROUND_UNAVAILABLE_REVIEWERS` 제외 리뷰어의 합과 정확히 같고 둘이 겹치지 않으며, 모든 제외 사유가 허용 목록에 있고, 제외된 run이 reviewed head에서 그 workflow의 가장 새로운 완료 run/attempt(더 새롭거나 진행 중인 run 없음 — `review:request`가 아닌 라벨 이벤트로 job이 건너뛰어진 `skipped` run만 무시)여야 한다. force-review `workflow_dispatch` run은 같은 PR head를 리뷰해도 dispatch한 ref의 SHA를 달아 head 목록에 나오지 않고 대상 PR도 드러내지 않으므로, 그 workflow의 dispatch run이 제외된 run보다 새롭거나 끝나지 않았으면 다른 PR 것이라도 거부한다(`skipped` dispatch만 무시). 두 run 목록은 빈 필드가 열을 밀지 않도록 단위 구분자로 읽고, 제외된 reviewer의 workflow 행만 판정한다. 그 행의 id·attempt가 양의 정수가 아니거나, `status`가 GitHub run 상태(`completed`·`in_progress`·`queued`·`waiting`·`requested`·`pending`)가 아니거나(빈 값·null 포함), `event`가 비었거나, 필드가 남으면 목록 조회 실패와 마찬가지로 사유를 출력하고 거부한다. 그다음 base OID를 즉시 재검증한다. 제외가 있으면 push 직전에 `jhw_pr_post_exclusion_comment`가 head별 제외 코멘트를 남기며, 게시(또는 중복 확인)에 실패하면 머지하지 않는다. native GitHub 정책을 우회하지 않도록 classic protection이 꺼져 있고 적용 active rule이 0개이며 repository가 merge commit을 허용한다는 세 조건을 권위 있게 확인하지 못하면 중단한다. 허용된 direct merge는 GitHub의 `refs/pull/<PR>/merge`가 정확한 reviewed base/head 두 부모를 갖는지 확인한 뒤, base와 동일 저장소 head를 그 merge commit으로 전진시키는 단일 `git push --atomic`에 명시적 두 ref lease를 건다. base 또는 head가 그 사이 바뀌면 어느 ref도 갱신하지 않는다. GitHub는 직접 push만으로 PR을 병합 처리한다고 보장하지 않으므로, push 뒤 GitHub가 해당 commit으로 PR을 `MERGED` 처리했는지 3초 간격 최대 10회 확인한다. 확인된 경우에만 완료로 보고하고 별도 exact lease로 head를 삭제하며, 삭제만 실패하면 완료 보고를 유지하되 branch를 안전하게 남긴다. 끝내 확인되지 않으면(상태 조회 실패·`MERGED` 미기록·다른 merge commit) helper는 **rc 4**로 끝나고 `JHW_PR_MERGE_COMMIT`에 base에 이미 반영된 commit을 남긴다. 이때 머지를 완료로 보고하지 않고, 재머지·재push·head 삭제·PR close/reopen을 하지 않는다. 대신 PR URL, base ref, merge commit SHA, 마지막 GitHub 상태를 보고하고 운영자에게 인계한다. 인계는 사실 보고까지이며, GitHub의 병합 기록 복구는 약속하지 않는다. 보호/ruleset-managed base, squash/rebase와 cross-repository PR은 자동 머지하지 않는다.
+   - **필수 검사가 없는 base의 CI 판정(#326)**: 아래 머지 직전 재조회보다 먼저 `jhw_pr_wait_observed_ci "$PR"`만 따로 실행해 CI가 끝나기를 기다린다. merge helper도 같은 판정을 다시 거치고, 그 뒤 base 보호 여부와 #200 제외를 다시 확인한다. `fail`·`cancel`이 있으면 검사 이름을 보고하고 머지하지 않는다. `pending`이면 15초 간격 160회(약 40분)까지 기다리고, 그때까지 끝나지 않으면 머지하지 않는다. `pass`·`skipping`만 있거나 검사가 하나도 없으면 통과한다. 새 run이나 후속 job이 늦게 등록될 수 있어 같은 결과가 3회 연속이어야 확정하며, 목록을 읽지 못하면 통과로 보지 않는다. Claude·Gemini·OpenCode 리뷰 workflow는 `not judged`로 표시만 하고 리뷰어 게이트가 판정한다. 한도는 `JHW_PR_CHECKS_ATTEMPTS`(3~999)·`JHW_PR_CHECKS_INTERVAL`(0~60초)로 조정하며 리뷰 대기 한도인 `--timeout`과는 별개다.
+   - 명시적 `--no-review --merge`에서는 AI gate만 면제한다. CI, 타겟, 현재 head, mergeability와 merge method 검증은 그대로 유지하고 `AI review: explicitly skipped (--no-review; review:skip)` receipt를 남긴다.
    - `review.auto=false`인 implicit auto mode는 zero-review merge exemption이 아니다. 자동 머지를 원하면 사용자가 명시적으로 `--no-review --merge`를 선택해야 한다.
    - 어느 리뷰어든 `{PENDING, FEEDBACK, FAILED, TRIGGER_FAILED, TIMEOUT}` 중 하나이거나 타겟 `FAIL`이면 **머지하지 않고** 보고. `FAILED`·`TRIGGER_FAILED`·`TIMEOUT` 또는 타겟 `FAIL`처럼 이번 실행의 머지 불가가 확정되면 다른 신호의 timeout까지 기다리지 않고 즉시 보고한다. `--auto-fix` 없는 `FEEDBACK`도 같다.
    - 머지 직전에 head/base OID 재검증과 함께 판정 뒤 추가된 PR 대화·review·inline comment를 다시 조회한다. 새 항목은 내용을 읽고, 닫기 키워드가 가리키는 Issue의 마지막 확인 뒤 코멘트에 새 완료 조건이나 범위 변경이 있으면 머지를 멈춘다. 활성 Task가 있으면 같은 시점에 `task assert-owner`를 다시 실행한다. merge helper는 canonical `task/<12-hex>-` head는 보존 플래그가 비어 있거나 `false`여도 보존한다. 비표준 Task branch도 `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`로 보존하며, completion-ready와 finish 전에는 삭제하지 않는다. 일반 branch는 기존처럼 GitHub의 exact merge 확인 뒤 삭제한다.
@@ -4173,7 +4261,7 @@ if [ -z "$(printf '%s' "${TARGET_CMD:-}" | tr -d '[:space:]')" ]; then echo "TAR
 
 ## 규칙
 
-- **머지 안전** — 머지는 되돌리기 어려우므로 **required CI 성공 + 현재 head/base 불변 + reviewer 상태 1개 이상 + 전원 CLEAN + (요청 시)타겟 PASS + merge commit method**일 때만. 어느 planned 리뷰어든(`ROUND_UNAVAILABLE_REVIEWERS` 보고 전용 행은 제외) `{PENDING, FEEDBACK, FAILED, TRIGGER_FAILED, TIMEOUT, UNAVAILABLE}`, reviewer 상태 0개, required CI 실패, head/base 변경 또는 타겟 FAIL이면 중단·보고 (전역 규칙: 롤백 불가 작업 사전 확인). #200 제외가 있으면 머지 helper의 planned 집합·허용 사유·최신 run 재검사와 제외 코멘트 게시가 모두 성공해야 하며, 보고에는 제외 리뷰어를 `UNAVAILABLE(<reviewer>: <reason>)`로 남긴다. 여기서 CLEAN은 **'블로킹 0건'**이며, 블로킹 미만 nit은 보고만 하고 머지를 막지 않는다. 명시적 `--no-review --merge`만 AI CLEAN 항목을 면제하고 다른 항목은 그대로 적용한다. protected/ruleset-managed base와 merge queue는 자동 처리하지 않고 fail-closed한다. 허용된 direct merge도 GitHub-generated merge ref, 동일 fetch/push remote와 명시적 head/base leases를 모두 증명할 수 없으면 fail-closed한다.
+- **머지 안전** — 머지는 되돌리기 어려우므로 **CI 통과 + 현재 head/base 불변 + reviewer 상태 1개 이상 + 전원 CLEAN + (요청 시)타겟 PASS + merge commit method**일 때만. 어느 planned 리뷰어든(`ROUND_UNAVAILABLE_REVIEWERS` 보고 전용 행은 제외) `{PENDING, FEEDBACK, FAILED, TRIGGER_FAILED, TIMEOUT, UNAVAILABLE}`, reviewer 상태 0개, CI 실패·미완료, head/base 변경 또는 타겟 FAIL이면 중단·보고 (전역 규칙: 롤백 불가 작업 사전 확인). #200 제외가 있으면 머지 helper의 planned 집합·허용 사유·최신 run 재검사와 제외 코멘트 게시가 모두 성공해야 하며, 보고에는 제외 리뷰어를 `UNAVAILABLE(<reviewer>: <reason>)`로 남긴다. 여기서 CLEAN은 **'블로킹 0건'**이며, 블로킹 미만 nit은 보고만 하고 머지를 막지 않는다. 명시적 `--no-review --merge`만 AI CLEAN 항목을 면제하고 다른 항목은 그대로 적용한다. protected/ruleset-managed base와 merge queue는 자동 처리하지 않고 fail-closed한다. 허용된 direct merge도 GitHub-generated merge ref, 동일 fetch/push remote와 명시적 head/base leases를 모두 증명할 수 없으면 fail-closed한다.
 - **리액션 타입 구분** — `+1`(👍)/`heart`=긍정(CLEAN 신호; Codex의 문서화된 무지적 신호는 `+1`), `hooray`/`rocket`=정보성(**CLEAN 판정에 사용 안 함**), `eyes`(👀)=확인중(PENDING 유지), `-1`/`confused`=부정(FEEDBACK 취급).
 - **봇 신원 보정 (동적 감지가 canonical)** — 본문 표의 신원은 이 리포 기준 **예시**. 앱은 동일 저장소의 PR 댓글·inline·review 또는 head-scoped 요청의 clean reaction canary로 증명하며, quota·connector·review 불가 응답은 capability 증거에서 제외한다. Codex는 `chatgpt-codex-connector`/`chatgpt-codex-connector[bot]` 중 유효한 actor가 정확히 하나일 때 그 값을 현재 invocation에 고정한다. 두 identity가 함께 보이면 추정하지 않고 `UNAVAILABLE`이다. 워크플로우는 `.github/workflow-config.yml`의 enabled 설정, Actions metadata의 exact `.github/workflows/<file>` 경로·고정 표시 이름·active 상태, `actions/runs`의 같은 표시 이름으로 식별한다. 모르는 `*[bot]` 응답은 expected reviewer로 승격하지 않고 보고에만 포함한다.
 - **워크플로우 실패 ≠ App 대체** — auto-review run의 `failure`는 코드 지적과 별도로 FAILED로 보고하고 해당 managed workflow를 재실행한다. 다른 App 결과로 성공 처리하지 않으며, planned reviewer의 FAILED는 머지를 차단한다. 예외는 '실행 실패 제외 공통 경로 (#200)'가 허용한 Gemini·OpenCode 실행 실패뿐이며, 그 라운드에서만 `UNAVAILABLE(<reviewer>: <reason>)` 보고 전용으로 바뀐다.
