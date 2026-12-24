@@ -425,6 +425,8 @@ Takeover 성공 시 반환된 새 `claim_id`로 `task status`를 다시 확인�
 
 takeover는 direct target mapping을 먼저 완전 검증한다. 명백히 무관한 missing mapping은 차단하지 않지만 같은 Task, lexical/physical path alias, 같은 repository+branch, invalid direct target, removed checkout 재등장은 fail-closed한다. status의 `process_exists: false`나 SessionEnd journal만으로 takeover를 승인하거나 실행하지 않는다.
 
+반대로 active Claim은 남아 있는데 host mapping이 아예 없으면(`recover --action status`의 `worktree_mapped: false`와 `task status`의 `WORKTREE_NOT_MAPPED`) `finish`와 `takeover`는 거부되고, 그 Claim은 위 `force-end`로 끝낸다. Claim의 host가 이 호스트이고, 같은 Task의 `removed`가 아닌 다른 mapping이 없고, 그 `worktree_ref` 자리에 아무것도 없을 때만 성공하며 history에 `outcome: worktree_unmapped`가 남는다. 그 자리에 checkout이 없고 이 Claim을 가진 session이 작업을 계속하려는 경우에는 끝내지 않고, 승인된 재개로서 같은 session·adapter의 `task start --task`를 실행하면 mapping과 checkout이 다시 만들어진다. 다른 곳으로 옮겨진 checkout은 검사하지 못하므로, 승인을 받기 전에 남은 작업이 없는지 해당 저장소의 branch와 `git worktree list`로 확인해 함께 보여준다.
+
 Claim은 release됐지만 exact host mapping만 남고 checkout은 사라졌다면, takeover와 별개의 **실행 직전 사용자 승인**을 받은 뒤 status/error가 반환한 세 좌표를 그대로 사용한다.
 
 ```bash
@@ -507,7 +509,9 @@ jhw-control guard preflight
 
 - `WORKTREE_MAPPING_AMBIGUOUS` + `removed_checkout_present`: `worktree_ref`의 removed tombstone 경로에 checkout이 다시 생긴 상태다. 해당 ref의 실제 사용 여부를 확인하고 격리·정리한다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_target_invalid`: `worktree_ref`가 가리키는 path 또는 repository identity가 없거나 안전한 디렉터리가 아니다. 해당 mapping target을 복구한다.
-- `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_duplicate`: `worktree_ref`가 takeover 대상과 Task·path·repository/branch 좌표를 중복한다. 표시된 중복 mapping을 해소한다.
+- `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_duplicate`: `worktree_ref`가 takeover 대상과 Task·path·repository/branch 좌표를 중복하거나, mapping 없는 Claim을 force-end할 때 같은 Task의 다른 mapping이 남아 있다. 표시된 중복 mapping을 해소한다.
+- `WORKTREE_NOT_MAPPED` + `error.conflicting_claim`: checkout 기준 조회가 이 Claim의 mapping을 찾지 못해 멈췄다. 조회하려던 Task와 다른 Task일 수 있다. 여섯 좌표만 보여주고, 그 Claim의 recovery status를 확인한 뒤 별도 승인을 받아 처리한다.
+- `WORKTREE_NOT_MAPPED` + `unmapped_checkout_present`: mapping은 없지만 Claim의 `worktree_ref` 자리에 디렉터리가 남아 force-end를 거부했다. 삭제하지 말고 그 디렉터리의 미커밋 변경과 commit부터 확인한다.
 - `WORKTREE_MAPPING_REPAIR_UNSAFE` + `repair_checkout_present`: 정확한 repair 대상 checkout이 아직 존재한다. 삭제나 강제 전환 없이 해당 checkout의 작업 상태를 먼저 확인한다.
 - `WORKTREE_MAPPING_REPAIR_UNSAFE` + `repair_checkout_unsafe`: 정확한 repair 대상 경로가 symlink 등 안전하지 않은 형태다. 경로의 실제 형태를 확인하고 자동 repair를 중단한다.
 - `WORKTREE_MAPPING_REPAIR_UNSAFE` + `repair_lifecycle_uncertain`: mapping이 create/remove 중간 상태다. 해당 lifecycle 복구 절차를 먼저 수행한다.

@@ -154,7 +154,7 @@ async function taskFixture(sensitiveData?: SensitiveDataPolicy) {
       behind: 0,
     }),
     removeIfSafe: vi.fn().mockResolvedValue({ removed: true }),
-    assertForceEndEligible: vi.fn().mockResolvedValue(undefined),
+    assertForceEndEligible: vi.fn().mockResolvedValue({ mapped: true }),
     assertTakeoverEligible: vi.fn().mockResolvedValue(undefined),
     rebindTakeover: vi.fn().mockResolvedValue({ changed: true }),
     repairOrphanedMapping: vi.fn(),

@@ -1900,6 +1900,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
     });
     const legacyHistory = await graph.claims.getClaimHistory(formal.id, replacementClaimId);
     expect(legacyHistory.head_sha).toBeUndefined();
+    expect(legacyHistory.outcome).toBeUndefined();
     const worktree = join(fixture.worktreeRoot, legacyHistory.worktree_ref);
     await writeFile(join(fixture.sourceRepo, ".git", "info", "exclude"), ".ai/\n.review/\n");
     await mkdir(join(worktree, ".review"));
@@ -1950,6 +1951,56 @@ describe("Phase 1A deterministic adversarial gate", () => {
     expect(JSON.parse(again.stdout).result).toMatchObject({ recovered: true, lifecycle: "removed" });
     expect(await graph.claims.getClaimHistory(formal.id, replacementClaimId)).toEqual(legacyHistory);
     expect(await exists(join(fixture.cloneA, "handoffs", formal.id, `${firstClaimId}.md`))).toBe(true);
+  }, 30_000);
+
+  it("16c. force-ends a Claim whose local worktree record is gone and restores the checkout lookup", async () => {
+    const fixture = await makeGateFixture();
+    const graph = graphFor(fixture, fixture.cloneA);
+    const dependencies = cliDependencies(graph);
+    const started = await runCli(temporaryStartArgs("control:tmp-20261224-01-unmapped", fixture.sourceRepo, "codex-lost"), dependencies);
+    expect(started.exitCode, started.stderr).toBe(0);
+    const lost = JSON.parse(started.stdout).result.claim as Record<string, string>;
+    const checkout = join(fixture.worktreeRoot, lost.worktree_ref!);
+    const statePath = join(fixture.stateDir, "worktrees.json");
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    delete state.worktrees[lost.worktree_ref!];
+    await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    const forceEnd = ["task", "recover", "--task", lost.task_id!, "--expect", lost.claim_id!, "--action", "force-end"];
+    const lookup = () => graph.tasks.currentContext({
+      project_id: "prj-control",
+      repo_id: "repo-control",
+      repository_slug: "jhw7500/control",
+      repository_path: fixture.sourceRepo,
+      origin_adapter: "codex",
+      session_id: "codex-other",
+    });
+
+    await expect(lookup()).rejects.toMatchObject({
+      code: "WORKTREE_NOT_MAPPED",
+      details: { conflicting_claim: { task_id: lost.task_id, claim_id: lost.claim_id } },
+    });
+    const occupied = await runCli(forceEnd, dependencies);
+    expect(JSON.parse(occupied.stderr)).toEqual({
+      error: { code: "WORKTREE_NOT_MAPPED", reason: "unmapped_checkout_present" },
+    });
+    expect((await graph.claims.getActive(lost.task_id!))?.claim_id).toBe(lost.claim_id);
+
+    await git(fixture.sourceRepo, "worktree", "remove", checkout);
+    const ended = await runCli(forceEnd, dependencies);
+    expect(ended.exitCode, ended.stderr).toBe(0);
+    expect(await graph.claims.getClaimHistory(lost.task_id!, lost.claim_id!)).toMatchObject({
+      status: "force-ended",
+      outcome: "worktree_unmapped",
+    });
+    await expect(lookup()).resolves.toMatchObject({ match: "none" });
+
+    const resumed = await runCli([
+      "task", "start", "--task", lost.task_id!, "--repo-path", fixture.sourceRepo,
+      "--session", "codex-resumed", "--origin-adapter", "codex",
+    ], dependencies);
+    expect(resumed.exitCode, resumed.stderr).toBe(0);
+    expect(await exists(checkout)).toBe(true);
+    await expect(lookup()).resolves.toMatchObject({ match: "none" });
   }, 30_000);
 
   it.each(["direct", "reopened during cleanup"] as const)(
