@@ -3821,8 +3821,21 @@ test_stale_hook_transactions_block_install_and_uninstall() {
   done
 }
 
+run_skill_contracts() {
+  REPO_ROOT="$SOURCE_REPO_ROOT"
+  node "$REPO_ROOT/scripts/test-pr-skill-contract.mjs"
+  node "$REPO_ROOT/scripts/test-issue-skill-contract.mjs"
+  node "$REPO_ROOT/scripts/test-commit-skill-contract.mjs"
+  node "$REPO_ROOT/scripts/test-review-skill-contract.mjs"
+  node "$REPO_ROOT/scripts/test-task-skill-contract.mjs"
+  node "$REPO_ROOT/scripts/test-skill-alias-contract.mjs"
+  node "$REPO_ROOT/scripts/test-claude-command-dir-contract.mjs"
+}
+
+# CI runs `installer` and `skill-contracts` as separate jobs; together they are `all`.
 case "${JHW_INSTALL_TEST_ONLY:-all}" in
-  all) ;;
+  all|installer) ;;
+  skill-contracts) run_skill_contracts; exit ;;
   host-v5) test_current_v5_control_host_contract_allows_activation; exit ;;
   host-v6) test_current_v6_control_host_contract_allows_activation; exit ;;
   host-v7) test_current_v7_control_host_contract_allows_activation; exit ;;
@@ -3985,11 +3998,7 @@ test_new_hooks_file_is_private
 test_unsupported_tuis_receive_no_guard_wiring
 REPO_ROOT="$SOURCE_REPO_ROOT"
 node "$REPO_ROOT/scripts/test-guard-policy-wiring.mjs"
-node "$REPO_ROOT/scripts/test-pr-skill-contract.mjs"
-node "$REPO_ROOT/scripts/test-issue-skill-contract.mjs"
-node "$REPO_ROOT/scripts/test-commit-skill-contract.mjs"
-node "$REPO_ROOT/scripts/test-review-skill-contract.mjs"
-node "$REPO_ROOT/scripts/test-task-skill-contract.mjs"
-node "$REPO_ROOT/scripts/test-skill-alias-contract.mjs"
-node "$REPO_ROOT/scripts/test-claude-command-dir-contract.mjs"
+if [ "${JHW_INSTALL_TEST_ONLY:-all}" = all ]; then
+  run_skill_contracts
+fi
 echo "installer safety: ok"

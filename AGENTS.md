@@ -38,6 +38,7 @@ npm run build          # dist 정리 → tsc → control 실행 파일 0755
 npm run typecheck      # 테스트 파일까지 타입 검사 (tsconfig.test.json)
 npm test               # vitest
 node --test scripts/test-runtime-*.mjs       # Linux 런타임 시험
+node --test scripts/test-ci-split-tests.mjs  # CI가 런타임 시험을 나누는 도구 (1초)
 node scripts/test-pr-skill-contract.mjs      # 스킬 계약 (issue·commit·review·task·skill-alias·claude-command-dir도 같은 형식)
 bash scripts/test-hook-preflight.sh         # 신뢰할 수 있는 checkout에서 guard preflight 검증
 bash scripts/test-install-safety.sh           # 격리된 임시 HOME에서 설치기 안전성 (수 분)
@@ -51,9 +52,14 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
 - `test-runtime-safety.mjs`의 "non-dumpable current-user tasks…" 테스트는 Linux `/proc`과
   Python 3가 필요하며 시험용 자식 프로세스만 집계한다.
 - `npm run test:live`는 `RUN_LIVE_NOTION_TESTS=1`일 때만 sandbox DB를 건드린다.
-- `mcp-ci.yml`은 `main` 대상 PR과 `main` push에서 Node.js 22로 서버 build·typecheck·Vitest,
-  런타임·hook preflight·설치기 안전성 시험을 실행한다. 설치기 안전성 시험에는 스킬 계약 검사도
-  포함된다. 워크플로는 저장소 읽기 권한으로 동작한다.
+- `mcp-ci.yml`은 `main` 대상 PR과 `main` push에서 Node.js 22로 시험을 여섯 작업으로 나눠 동시에 실행한다.
+  `server`(typecheck·Vitest·hook preflight·분할 도구 시험), `runtime-split-1`·`runtime-split-2`(배포기·coexist 시험의 절반씩),
+  `runtime-rest`(나머지 런타임 시험), `installer`, `skill-contracts`다. 뒤의 두 작업은 `test-install-safety.sh`를
+  `JHW_INSTALL_TEST_ONLY`로 나눠 실행한다. `MCP server and runtime tests` 작업은 여섯 작업이 모두 통과해야
+  통과한다. 워크플로는 저장소 읽기 권한으로 동작한다.
+  절반으로 나눌 파일은 `scripts/ci-split-tests.mjs`의 `SPLIT_FILES`가 정한다. 이 파일들은 최상위 시험을
+  `test-support/sharded-test.mjs`의 `test`로 선언하고 이름이 서로 겹치지 않아야 한다. 마지막 작업이 선언한
+  시험이 모두 한 번씩 실행됐는지 확인한다.
   `test-runtime-v2-integration.mjs`는 실제 `/proc`으로 초기 활성화 전 소비자 부재를 확인한다.
   프로세스 관측이 불확실하면 `DEPLOY_INVENTORY_UNCERTAIN`이 나므로 격리된 환경에서 별도로 실행한다.
   `test-runtime-sessions.mjs`의 `SESSION_LIMIT` 초과 회수 시험은 1.5초 안에 실제 디스크에서

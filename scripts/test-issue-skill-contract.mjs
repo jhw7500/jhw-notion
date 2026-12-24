@@ -535,7 +535,7 @@ async function main() {
   assert.match(issueText, /^argument-hint: "\[title\/body\] \[--review\|--no-review\] \[--timeout <min>\]"/m);
   assert.match(
     installSafetyText,
-    /test-pr-skill-contract\.mjs"\nnode "\$REPO_ROOT\/scripts\/test-issue-skill-contract\.mjs"/,
+    /test-pr-skill-contract\.mjs"\n {2}node "\$REPO_ROOT\/scripts\/test-issue-skill-contract\.mjs"/,
   );
   assert.match(agentsText, /\| `issue\.md` \|/);
   assert.match(readmeText, /\/jhw:issue .*--review.*--timeout 20/);
