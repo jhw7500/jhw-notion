@@ -598,8 +598,30 @@ if (argv[0] === "pr" && argv[1] === "checks") {
     save();
   }
   if (!argv.includes("--required")) {
-    if (state.observedChecksMessage) process.stdout.write(state.observedChecksMessage);
-    process.exit(state.observedChecksExit || 0);
+    // Each read consumes one entry of observedCheckReads; the last entry repeats.
+    const reads = state.observedCheckReads;
+    const checks = reads.length > 1 ? reads.shift() : reads[0];
+    save();
+    if (checks === "unreadable") {
+      process.stderr.write("HTTP 502: Bad Gateway\n");
+      process.exit(1);
+    }
+    if (checks.length === 0) {
+      process.stderr.write("no checks reported on the 'task/example' branch\n");
+      process.exit(1);
+    }
+    const jsonFlag = argv.indexOf("--json");
+    if (jsonFlag >= 0) {
+      const fields = argv[jsonFlag + 1].split(",");
+      if (fields.some((field) => !["bucket", "completedAt", "description", "event", "link", "name", "startedAt",
+        "state", "workflow"].includes(field))) process.exit(1);
+      process.stdout.write(JSON.stringify(checks.map((check) =>
+        Object.fromEntries(fields.map((field) => [field, check[field] ?? ""])))) + "\n");
+      process.exit(0);
+    }
+    process.stdout.write(checks.map((check) => check.name + "\t" + check.bucket + "\n").join(""));
+    const buckets = checks.map((check) => check.bucket);
+    process.exit(buckets.includes("fail") || buckets.includes("cancel") ? 1 : buckets.includes("pending") ? 8 : 0);
   }
   if (state.requiredChecksMessage) process.stderr.write(state.requiredChecksMessage);
   process.exit(state.requiredChecksExit || 0);
@@ -1252,8 +1274,7 @@ function baseState(overrides = {}) {
     },
     dispatchedWorkflows: [],
     requiredChecksExit: 0,
-    observedChecksExit: 0,
-    observedChecksMessage: "",
+    observedCheckReads: [[]],
     mergeCommitAllowed: true,
     branchMetadata: {
       protected: false,
@@ -1292,6 +1313,10 @@ function baseState(overrides = {}) {
     failPost: false,
     ...overrides,
   };
+}
+
+function observedCheck(name, bucket, workflow = "CI", event = "pull_request") {
+  return { name, bucket, workflow, event };
 }
 
 function encodedMarker(prefix, state) {
@@ -1631,6 +1656,8 @@ async function main() {
       // Empty values select the skill defaults so a developer's exported wait knobs cannot leak in.
       JHW_PR_REMOTE_HEAD_ATTEMPTS: "",
       JHW_PR_REMOTE_HEAD_INTERVAL: "",
+      JHW_PR_CHECKS_ATTEMPTS: "",
+      JHW_PR_CHECKS_INTERVAL: "",
       ...envOverrides,
     };
     const script = `source ${JSON.stringify(contractPath)}\n${commands}`;
@@ -4897,7 +4924,7 @@ async function main() {
         prHead: currentHead,
         requiredChecksExit: 1,
         requiredChecksMessage: "no required checks reported on the 'task/example' branch\n",
-        observedChecksMessage: "lint\tpass\n",
+        observedCheckReads: [[observedCheck("lint", "pass")]],
       }),
       `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`,
     );
@@ -4923,6 +4950,137 @@ async function main() {
       ],
       "the CLI diagnostic alone must not stand in for required-check policy metadata",
     );
+
+    // #326: without required checks, the CI observed on the head decides the merge. The round only reports it, so a
+    // round without --merge keeps collecting reviews.
+    const pytest = (bucket) => observedCheck("Pytest", bucket, "Pytest");
+    const lint = observedCheck("lint", "pass");
+    const roundWithFailedCi = await run(
+      baseState({
+        prHead: currentHead,
+        requiredChecksExit: 1,
+        requiredChecksMessage: "no required checks reported on the 'task/example' branch\n",
+        observedCheckReads: [[pytest("fail")]],
+      }),
+      `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`,
+    );
+    assert.match(roundWithFailedCi.stderr, /observed PR checks .*Pytest\tfail/s);
+    // gh leaves out "required" when the head has no check at all.
+    const headWithoutChecks = (overrides = {}) => baseState({
+      prHead: currentHead,
+      requiredChecksExit: 1,
+      requiredChecksMessage: "no checks reported on the 'task/it's-example' branch\n",
+      ...overrides,
+    });
+    const noChecksAtAll = await runResult(headWithoutChecks(),
+      `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`);
+    assert.equal(noChecksAtAll.code, 0, noChecksAtAll.stderr);
+    assert.match(noChecksAtAll.stderr, /required CI: none configured for main\nobserved PR checks .*no checks reported/s);
+    const requiredCheckNotRegistered = await runResult(
+      headWithoutChecks({
+        branchMetadata: {
+          protected: true,
+          protection: {
+            enabled: true,
+            required_status_checks: { enforcement_level: "everyone", contexts: ["ci/test"], checks: [] },
+          },
+        },
+      }),
+      `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`,
+    );
+    assert.equal(requiredCheckNotRegistered.code, 1,
+      "an empty check list must not satisfy a base that requires a check");
+
+    const claudeCheck = (bucket) => observedCheck("claude-review / claude-review", bucket, "Claude Code Review");
+    const geminiCheck = (bucket) => observedCheck("gemini-review / gemini-review", bucket, "Gemini Auto PR Review");
+    const opencodeCheck = (bucket) => observedCheck("opencode-review", bucket, "OpenCode Auto PR Review");
+    const observedReads = (result) =>
+      result.log.filter((args) => args[0] === "pr" && args[1] === "checks" && !args.includes("--required")).length;
+    const ciMergeCases = [
+      { name: "CI that never finishes stops at the limit", reads: [[lint, pytest("pending")]],
+        env: { JHW_PR_CHECKS_ATTEMPTS: "4" }, code: 1, observed: 4,
+        stderr: /: not finished\npending\tPytest\tPytest\tpull_request\npass\tCI\tlint\tpull_request$/m },
+      { name: "CI that finishes while waiting merges", reads: [[pytest("pending")], [pytest("pending")], [pytest("pass")]],
+        code: 0, observed: 5, stderr: /\(not required\): passed\npass\tPytest\t/ },
+      { name: "failed CI is reported by name", reads: [[lint, pytest("fail")]],
+        code: 1, observed: 3, stderr: /\(not required\): failed\nfail\tPytest\tPytest\tpull_request\n/ },
+      { name: "failed CI does not wait for the rest to finish", reads: [[pytest("fail"), observedCheck("slow", "pending")]],
+        code: 1, observed: 3, stderr: /: failed\nfail\tPytest\t/ },
+      { name: "cancelled CI is not a pass", reads: [[pytest("cancel")]],
+        code: 1, observed: 3, stderr: /: failed\ncancel\tPytest\t/ },
+      { name: "a rerun replaces the cancelled run it follows",
+        reads: [[pytest("cancel")], [pytest("pending")], [pytest("pass")]],
+        code: 0, observed: 5, stderr: /: passed\n/ },
+      { name: "a dependent job that appears after the first one passed is still waited for",
+        reads: [[lint], [lint, pytest("pending")], [lint, pytest("fail")]],
+        code: 1, observed: 5, stderr: /: failed\nfail\tPytest\t/ },
+      { name: "reads without CI do not count towards a pass",
+        reads: [[claudeCheck("pass")], [claudeCheck("pass")], [lint], [lint, pytest("pending")], [lint, pytest("fail")]],
+        code: 1, observed: 7, stderr: /: failed\nfail\tPytest\t/ },
+      { name: "a pass that is not repeated before the limit is not finished",
+        reads: [[pytest("pending")], [pytest("pending")], [pytest("pass")]],
+        env: { JHW_PR_CHECKS_ATTEMPTS: "3" }, code: 1, observed: 3, stderr: /: not finished\npass\tPytest\t/ },
+      { name: "no check at all merges", reads: [[]], code: 0, observed: 3, stderr: /\(not required\): none reported$/m },
+      { name: "a check that registers late is not mistaken for none", reads: [[], [pytest("pending")], [pytest("fail")]],
+        code: 1, observed: 5, stderr: /: failed\nfail\tPytest\t/ },
+      { name: "skipped jobs do not block", reads: [[lint, observedCheck("audit", "skipping")]],
+        code: 0, observed: 3, stderr: /: passed\npass\tCI\tlint\tpull_request\nskipping\tCI\taudit\t/ },
+      { name: "AI review workflows are listed without being judged",
+        reads: [[claudeCheck("fail"), geminiCheck("pending"), opencodeCheck("cancel"), pytest("pass")]],
+        code: 0, observed: 3, stderr: /: passed\npass\tPytest\t.*\nnot judged \(fail\)\tClaude Code Review\t/ },
+      { name: "AI review workflows alone count as no CI", reads: [[claudeCheck("pass"), geminiCheck("fail")]],
+        code: 0, observed: 3, stderr: /: none reported\nnot judged \(fail\)\tGemini Auto PR Review\t/ },
+      { name: "an AI job name in another workflow is still CI",
+        reads: [[observedCheck("claude-review / claude-review", "fail", "CI")]],
+        code: 1, observed: 3, stderr: /: failed\nfail\tCI\tclaude-review/ },
+      { name: "an external status without a workflow is CI", reads: [[observedCheck("vendor/build", "fail", "", "")]],
+        code: 1, observed: 3, stderr: /: failed\nfail\t-\tvendor\/build\t-$/m },
+      { name: "unreadable checks never merge", reads: ["unreadable"],
+        code: 1, observed: 3, stderr: /HTTP 502[\s\S]*could not be read$/m },
+      { name: "one unreadable answer is read again", reads: ["unreadable", [pytest("pass")]],
+        code: 0, observed: 4, stderr: /: passed\n/ },
+      { name: "an unknown bucket never merges and shows the answer", reads: [[pytest("surprise")]],
+        code: 1, observed: 3, stderr: /unexpected PR check list: .*surprise[\s\S]*could not be read$/m },
+      { name: "a control character in a check name cannot forge a row", reads: [[pytest("pass"),
+        observedCheck("x\nfail\tPytest", "pass")]], code: 0, observed: 3, stderr: /^pass\tCI\tx fail Pytest\t/m },
+      { name: "a head change outranks its CI result", reads: [[pytest("fail")]],
+        state: { headAfterRequiredChecks: oldHead }, code: 3, observed: 3, stderr: /PR head changed after review$/m },
+      { name: "a base change during the wait is still seen", reads: [[pytest("pass")]],
+        state: { baseOidAfterRequiredChecks: oldBaseOid }, code: 3, observed: 3, stderr: /PR base changed after review$/m },
+    ];
+    for (const { name, reads, state = {}, env = {}, code, observed, stderr } of ciMergeCases) {
+      const attempt = await runResult(baseState({ prHead: currentHead, observedCheckReads: reads, ...state }),
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge skip`, env);
+      assert.equal(attempt.code, code, `${name}: ${attempt.stderr}`);
+      assert.equal(attempt.state.prMerged, code === 0, name);
+      assert.equal(attempt.log.some((args) => args[0] === "git" && args[1] === "push"), code === 0, name);
+      assert.match(attempt.stderr, stderr, name);
+      assert.equal(observedReads(attempt), observed, name);
+      assert.deepEqual(attempt.log.filter((args) => args[0] === "sleep"),
+        Array(observed - 1).fill(["sleep", "15"]), name);
+    }
+    for (const env of [
+      { JHW_PR_CHECKS_ATTEMPTS: "2" }, { JHW_PR_CHECKS_ATTEMPTS: "1000" }, { JHW_PR_CHECKS_ATTEMPTS: "a[$(id)]" },
+      { JHW_PR_CHECKS_INTERVAL: "61" }, { JHW_PR_CHECKS_INTERVAL: "-1" },
+    ]) {
+      const invalidLimit = await runResult(baseState({ prHead: currentHead, observedCheckReads: [[pytest("pass")]] }),
+        `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge skip`, env);
+      assert.equal(invalidLimit.code, 2, JSON.stringify(env));
+      assert.match(invalidLimit.stderr, /^invalid JHW_PR_CHECKS_/m);
+      assert.equal(invalidLimit.state.prMerged, false);
+    }
+    assert.match(prText, /JHW_PR_CHECKS_ATTEMPTS:-160\}" interval="\$\{JHW_PR_CHECKS_INTERVAL:-15\}/,
+      "the default limit must stay above the slowest observed CI run");
+    const protectedBaseMerge = await runResult(
+      baseState({
+        prHead: currentHead,
+        observedCheckReads: [[pytest("pending")]],
+        branchMetadata: { protected: true, protection: { enabled: true } },
+      }),
+      `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge skip`,
+    );
+    assert.equal(protectedBaseMerge.code, 3);
+    assert.equal(observedReads(protectedBaseMerge), 0, "a base that needs a manual merge must not wait for CI first");
 
     const requiredCheckRegistrationGap = await runResult(
       baseState({
@@ -5299,7 +5457,7 @@ async function main() {
     assert.equal(invalidTaskRetention.state.prMerged, false,
       "an invalid Task retention selector must fail before any merge mutation");
 
-    assert.deepEqual(atomicMerge.log.filter((args) => args[0] === "sleep"), [],
+    assert.deepEqual(afterPush(atomicMerge.log).filter((args) => args[0] === "sleep"), [],
       "an immediate GitHub confirmation must not wait");
 
     const mergeAndReport = [
@@ -5320,7 +5478,7 @@ async function main() {
       "false must preserve a canonical Task head");
     assert.match(delayedConfirmation.stdout, new RegExp(`^rc=0 delete=RETAINED commit=${mergeCommit}$`, "m"),
       "a lagging GitHub merge record must still complete once confirmed");
-    assert.deepEqual(delayedConfirmation.log.filter((args) => args[0] === "sleep"),
+    assert.deepEqual(afterPush(delayedConfirmation.log).filter((args) => args[0] === "sleep"),
       [["sleep", "3"], ["sleep", "3"]]);
 
     const rejectedCleanup = await run(
@@ -5350,7 +5508,7 @@ async function main() {
       assert.equal(atomicPushes(unconfirmed).length, 1, `${name} must not re-push the merge commit`);
       assert.deepEqual(branchDeletes(unconfirmed), [], `${name} must not delete the head branch`);
       assert.notEqual(unconfirmed.state.remoteBranchDeleted, true);
-      assert.ok(unconfirmed.log.filter((args) => args[0] === "sleep").length <= 9,
+      assert.ok(afterPush(unconfirmed.log).filter((args) => args[0] === "sleep").length <= 9,
         `${name} must stop polling within the bound`);
     }
 
