@@ -85,7 +85,7 @@ function safeStat(stat, type) {
 // Retained descriptors anchor operations to verified directories even if a pathname
 // is replaced. Node has no openat; Linux /proc/self/fd supplies the equivalent base.
 class Directory {
-  constructor(name, parent = null, privateMode = false) {
+  constructor(name, parent = null, privateMode = false, wholeChain = true) {
     this.parent = parent;
     this.name = name;
     if (!parent) trustedDirectory(name);
@@ -96,7 +96,7 @@ class Directory {
       this.stat = fs.fstatSync(this.fd, { bigint: true });
       safeStat(this.stat, 'directory');
       if (privateMode && (Number(this.stat.mode) & 0o7777) !== 0o700) fail();
-      this.verify();
+      if (wholeChain) this.verify(); else this.verifyLink();
     } catch (error) { fs.closeSync(this.fd); throw error; }
   }
   at(name) {
@@ -106,6 +106,9 @@ class Directory {
   verify() {
     if (this.parent) this.parent.verify();
     else trustedDirectory(this.name);
+    this.verifyLink();
+  }
+  verifyLink() {
     const location = this.parent ? this.parent.at(this.name) : this.name;
     if (!objectSame(this.stat, fs.fstatSync(this.fd, { bigint: true })) ||
         !objectSame(this.stat, fs.lstatSync(location, { bigint: true }))) fail();
@@ -117,6 +120,14 @@ class Directory {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
     }
     return new Directory(name, this, privateMode);
+  }
+  // For a walk that proves its root's whole chain at both ends and every directory's own link on entry and exit:
+  // each ancestor is still open and proves its link when the walk leaves it, so no step repeats the whole chain.
+  descend(name) { return new Directory(name, this, false, false); }
+  // Leaving a directory also compares its times: a rename away and back changes ctime.
+  leave(expected) {
+    if (!same(expected, fs.fstatSync(this.fd, { bigint: true }))) fail('DEPLOY_SOURCE_CHANGED');
+    this.verifyLink();
   }
   close() { fs.closeSync(this.fd); }
 }
@@ -271,8 +282,8 @@ function revalidateEvidenceAnchors(root,anchors) {
 function captureEvidenceSnapshot(root,{repositoryRoot=null,artifactPaths=new Set(),limit=()=>MAX_FILE}={}) {
   const records=[];const artifacts=new Map();
   function visit(directory,prefix,captured=null) {
-    const children=names(directory);
-    records.push({path:prefix,type:'directory',stat:evidenceStat(captured??fs.fstatSync(directory.fd,{bigint:true})),children});
+    const children=names(directory);const stat=evidenceStat(captured??fs.fstatSync(directory.fd,{bigint:true}));
+    records.push({path:prefix,type:'directory',stat,children});
     for(const name of children){
       if(records.length>=MAX_ENTRIES)fail('DEPLOY_SOURCE_CHANGED');
       const relative=prefix?`${prefix}/${name}`:name;
@@ -283,10 +294,10 @@ function captureEvidenceSnapshot(root,{repositoryRoot=null,artifactPaths=new Set
         if(retained.target!==path.join(repositoryRoot,'mcp-server/.env')||!same(before,retained.stat))fail('DEPLOY_RELEASE_INVALID');
         records.push({path:relative,type:'symlink',stat:evidenceStat(before),target:retained.target});
       }else if(before.isDirectory()){
-        safeStat(before,'directory');const child=directory.child(name);
+        safeStat(before,'directory');const child=directory.descend(name);
         try{visit(child,relative,before);}finally{child.close();}
       }else if(before.isFile()){
-        const retained=readBytes(directory,name,limit(relative));
+        const retained=readAnchoredBytes(directory,name,limit(relative));
         if(!same(before,fs.lstatSync(directory.at(name),{bigint:true})))fail('DEPLOY_SOURCE_CHANGED');
         const record={path:relative,type:'file',stat:evidenceStat(before),sha256:digest(retained.bytes)};
         if(relative==='manifest.json')record.bytes=Buffer.from(retained.bytes);
@@ -299,9 +310,9 @@ function captureEvidenceSnapshot(root,{repositoryRoot=null,artifactPaths=new Set
       }else fail('DEPLOY_SOURCE_CHANGED');
     }
     if(canonical(children)!==canonical(names(directory)))fail('DEPLOY_SOURCE_CHANGED');
-    directory.verify();
+    directory.leave(stat);
   }
-  visit(root,'');return {records,artifacts};
+  root.verify();visit(root,'');root.verify();return {records,artifacts};
 }
 
 function revalidateEvidenceSnapshot(root, snapshot) {
@@ -316,15 +327,15 @@ function revalidateEvidenceSnapshot(root, snapshot) {
       const current=fs.lstatSync(directory.at(name),{bigint:true});
       if(!record || statKind(current)!==record.type || !same(record.stat,current))fail('DEPLOY_SOURCE_CHANGED');
       if(record.type==='directory'){
-        const child=directory.child(name);
+        const child=directory.descend(name);
         try{visit(child,relative);}finally{child.close();}
       }else if(record.type==='symlink'&&fs.readlinkSync(directory.at(name))!==record.target){
         fail('DEPLOY_SOURCE_CHANGED');
       }
     }
-    directory.verify();
+    directory.leave(expected.stat);
   }
-  visit(root,'');
+  root.verify();visit(root,'');root.verify();
 }
 function withStore(repositoryRoot, create, callback) {
   let root; let runtime;
@@ -338,6 +349,11 @@ function withStore(repositoryRoot, create, callback) {
 }
 function readBytes(directory, name, limit = MAX_FILE) {
   directory.verify();
+  const retained = readAnchoredBytes(directory, name, limit);
+  directory.verify();
+  return retained;
+}
+function readAnchoredBytes(directory, name, limit) {
   const fd = fs.openSync(directory.at(name), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK);
   try {
     const before = fs.fstatSync(fd, { bigint: true });
@@ -352,7 +368,6 @@ function readBytes(directory, name, limit = MAX_FILE) {
     }
     if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0 || !same(before, fs.fstatSync(fd, { bigint: true })) ||
         !same(before, fs.lstatSync(directory.at(name), { bigint: true }))) fail();
-    directory.verify();
     return { bytes, mode: Number(before.mode) & 0o7777 };
   } finally { fs.closeSync(fd); }
 }
