@@ -1011,12 +1011,12 @@ if (argv[0] === "rev-parse" && argv[1] === "--show-toplevel") {
 
 if (argv[0] === "diff" && argv.includes("--numstat") && argv.includes("--no-ext-diff")) {
   process.stdout.write(state.diffNumstat || "");
-  process.exit(0);
+  process.exit((state.failedDiffs || []).includes("--numstat") ? 128 : 0);
 }
 
 if (argv[0] === "diff" && argv.includes("--binary") && argv.includes("--no-ext-diff")) {
   process.stdout.write(state.diffText || "");
-  process.exit(0);
+  process.exit((state.failedDiffs || []).includes("--binary") ? 128 : 0);
 }
 
 if (argv[0] === "diff" && argv[1] === "--quiet" && argv[2] === "--no-relative") {
@@ -3991,6 +3991,37 @@ async function main() {
     assert.notEqual(codexMixedCompatibilityDuplicate.code, 0);
     assert.match(codexMixedCompatibilityDuplicate.stderr, /TRIGGER_FAILED/);
     assert.equal(countPosts(codexMixedCompatibilityDuplicate), 0);
+
+    const requestWithSnapshotState = (state, callerPipefail = "+o") => runResult(
+      baseState(state),
+      [
+        `set ${callerPipefail} pipefail`,
+        "set +e",
+        `jhw_pr_request_app_review codex ${currentHead}`,
+        "rc=$?",
+        "printf 'rc=%s status=%s reason=%s diff=%s lines=%s files=%s token=%s %s\\n' \"$rc\" \"$JHW_PR_APP_REQUEST_STATUS\" \"$JHW_PR_APP_REQUEST_REASON\" \"$JHW_PR_APP_DIFF_HASH\" \"$JHW_PR_APP_CHANGED_LINES\" \"$JHW_PR_APP_CHANGED_FILES\" \"$JHW_PR_APP_APPROVAL_TOKEN\" \"$(shopt -po pipefail)\"",
+      ].join("\n"),
+    );
+    for (const [name, state] of [
+      ["a base object that was never fetched", { failedDiffs: ["--binary", "--numstat"], diffText: "", diffNumstat: "" }],
+      ["a diff that fails after some output", { failedDiffs: ["--binary"] }],
+      ["line counts that cannot be read", { failedDiffs: ["--numstat"], diffNumstat: "" }],
+      ["line counts that fail after some output", { failedDiffs: ["--numstat"] }],
+    ]) {
+      const refused = await requestWithSnapshotState(state);
+      assert.equal(refused.stdout, "rc=1 status=TRIGGER_FAILED reason=snapshot_failed diff= lines= files= token= set +o pipefail\n",
+        `${name} must stop the request without recording a snapshot`);
+      assert.equal(countPosts(refused), 0, `${name} must not post a review request`);
+      assert.match(refused.stderr, new RegExp(`git fetch origin ${currentBaseOid} and[^]*TRIGGER_FAILED: snapshot_failed`), name);
+    }
+    const standardToken = createHash("sha256").update(`standard\0${appBudgetSnapshot}`).digest("hex");
+    for (const callerPipefail of ["+o", "-o"]) {
+      const readable = await requestWithSnapshotState({}, callerPipefail);
+      assert.equal(countPosts(readable), 1, readable.stderr);
+      assert.equal(readable.stdout.trimEnd().split("\n").at(-1),
+        `rc=0 status=STARTED reason= diff=${appBudgetDiffHash} lines=12 files=1 token=app-review-approve-v1-${standardToken} set ${callerPipefail} pipefail`,
+        "a readable diff must keep its hash, counts and token, and the caller must keep its own pipefail setting");
+    }
 
     const twoCompletedAppReviews = appBudgetHistory(2);
     const thirdAppReview = await run(

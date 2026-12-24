@@ -2279,14 +2279,15 @@ jhw_pr_app_snapshot() {
   [[ "$reviewer" == codex || "$reviewer" == gemini-code-assist ]] || return 2
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 2
   [[ "$ROUND_BASE_OID" =~ ^[0-9a-f]{40}$ ]] || return 2
-  diff_hash="$(git diff --binary --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
+  # pipefail stays inside each substitution; without it a failed git diff is hashed as an empty one.
+  diff_hash="$(set -o pipefail; git diff --binary --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
     const { createHash } = require("node:crypto");
     const chunks = [];
     process.stdin.on("data", chunk => chunks.push(chunk));
     process.stdin.on("end", () => process.stdout.write(createHash("sha256").update(Buffer.concat(chunks)).digest("hex")));
   ')" || return 1
   [[ "$diff_hash" =~ ^[0-9a-f]{64}$ ]] || return 1
-  metrics="$(git diff --numstat --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
+  metrics="$(set -o pipefail; git diff --numstat --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
     let input = "";
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", chunk => input += chunk);
@@ -2626,7 +2627,11 @@ jhw_pr_app_budget_blocked() {
 
 jhw_pr_app_budget_gate() {
   local reviewer="${1}" actor="${2}" expected reason reason_bytes request_id
-  jhw_pr_app_snapshot "$reviewer" "${3}" || return 1
+  jhw_pr_app_snapshot "$reviewer" "${3}" || {
+    echo "the App review snapshot could not be built; if git reports a missing object, run git fetch origin $ROUND_BASE_OID and request the review again" >&2
+    jhw_pr_app_request_failed snapshot_failed
+    return
+  }
   jhw_pr_app_budget_load "$reviewer" "$actor" || {
     jhw_pr_app_request_failed budget_ledger_invalid
     return
