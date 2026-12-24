@@ -47,9 +47,8 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
 
 - `typecheck`는 build·vitest가 보지 않는 테스트 하네스의 타입 오류를 잡는 유일한 게이트다
   (컴파일되지 않는 e2e 하네스가 나머지 두 게이트를 통과한 적이 있다, #43·#46). 건너뛰지 않는다.
-- `test-runtime-entry.mjs`, `test-runtime-store.mjs`, `test-runtime-coexist.mjs`의 일부는
-  `mcp-server/node_modules`의 rolldown 등을 쓴다. 새 worktree에서는 `mcp-server/`에서 먼저 `npm ci`한다
-  (없으면 bundle 테스트 5개, 기본 npm build 테스트 1개, 승인 인계 테스트가 실패한다).
+- 런타임 시험 여러 개가 `mcp-server/node_modules`(rolldown 등)와 `mcp-server/dist`를 쓴다. 새
+  worktree에서는 `mcp-server/`에서 먼저 `npm ci`와 `npm run build`를 한다(하지 않으면 그 시험들이 실패한다).
 - `test-runtime-safety.mjs`의 "non-dumpable current-user tasks…" 테스트는 Linux `/proc`과
   Python 3가 필요하며 시험용 자식 프로세스만 집계한다.
 - `npm run test:live`는 `RUN_LIVE_NOTION_TESTS=1`일 때만 sandbox DB를 건드린다.
