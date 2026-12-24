@@ -756,9 +756,20 @@ if [ "$MODE" = stopped ]; then
   fi
   if (( HOST_TRANSITION )); then
     # 종료되는 세션도 설정 파일을 쓰므로, 그 변경을 활성화가 만든 변경으로 보지 않게 기준을 다시 남긴다.
-    host_wiring_evidence >"$TMP/wiring.before" || stop "기존 설정 보존을 확인할 수 없어 활성화하지 않았습니다." 4
-    cmp -s "$TMP/wiring.initial" "$TMP/wiring.before" ||
-      echo "  참고: 활성화 전에 달라진 항목(보존 비교에서 제외): $(host_wiring_changes "$TMP/wiring.initial" "$TMP/wiring.before")"
+    # 제어 훅 링크는 세션이 쓰지 않는다. 링크가 바뀌었거나 항목을 읽을 수 없으면 세션 재개도 보류한다.
+    changed="" held=0
+    if ! host_wiring_evidence >"$TMP/wiring.before"; then
+      held=1
+    elif ! cmp -s "$TMP/wiring.initial" "$TMP/wiring.before"; then
+      changed=$(host_wiring_changes "$TMP/wiring.initial" "$TMP/wiring.before")
+      echo "  참고: 활성화 전에 달라진 항목(보존 비교에서 제외): $changed"
+      [[ ", $changed, " != *", ~/.local/bin/jhw-control-hook, "* ]] || held=1
+    fi
+    if (( held )); then
+      echo "  기존 설정 또는 제어 훅 보존을 확인할 수 없어 활성화하지 않았습니다."
+      VERDICT="=== 상태 확인 필요(활성화 전에 멈춤, live는 이전 release 그대로): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
+      exit 4
+    fi
   fi
   ACTIVATING=1
   VERDICT="=== 상태 확인 필요(활성화 도중 스크립트가 끝남): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."

@@ -30,9 +30,17 @@ if sys.argv[1] == "--activate":
 if sys.argv[1] == "--refresh-bootstrap":
     sys.exit()
 assert sys.argv[1] == "--status"
-if len(sys.argv) == 2 and change == "claude-before-activation" and not live.exists():
-    with (home / ".claude.json").open("a") as stream:  # 종료되는 세션이 자기 설정 파일을 쓰는 상황
-        stream.write("fixture-secret-session\n")
+asked, hook = home / "fixture-candidate-asked", home / ".local/bin/jhw-control-hook"
+if len(sys.argv) == 3:
+    asked.touch()  # 이 조회 바로 뒤에 첫 기준을 남긴다
+elif asked.exists() and not live.exists():
+    if change == "claude-before-activation":  # 종료되는 세션이 자기 설정 파일을 쓰는 상황
+        with (home / ".claude.json").open("a") as stream:
+            stream.write("fixture-secret-session\n")
+    elif change == "hook-before-activation":
+        hook.unlink(); hook.symlink_to("/bin/false")
+    elif change == "hook-lost-before-activation":
+        hook.unlink(missing_ok=True)
 d = dict(code="DEPLOY_STATUS", releaseId=live.read_text() if live.exists() else os.environ["FIXTURE_LIVE"], recoveryPending=0,
          inventory=dict(clear=True, uncertain=0, counts={}))
 if len(sys.argv) == 3:
@@ -179,6 +187,11 @@ check_transition_held() {
   grep -q '^=== 상태 확인 필요' "$fixture/output"
   if grep -Eq '재개 가능|다시 시작해도 됩니다' "$fixture/output"; then exit 1; fi
 }
+for change in hook-before-activation hook-lost-before-activation; do
+  check_transition_held "$change" '활성화하지 않았습니다'
+  grep -q '~/.local/bin/jhw-control-hook' "$fixture/output"
+  [[ ! -e $HOME/fixture-live ]]
+done
 check_transition_held config-during-activation '활성화 중 달라진 항목: ~/.codex/config.toml'
 check_transition_held hook-during-activation '활성화 중 달라진 항목: ~/.local/bin/jhw-control-hook'
 check_transition_held symlink-during-activation '확인할 수 없는 항목: ~/.gemini/settings.json'
@@ -186,7 +199,7 @@ run_transition 4 hook-missing
 grep -q '확인할 수 없는 항목: ~/.local/bin/jhw-control-hook' "$fixture/output"
 grep -q '^=== 배포 안 함' "$fixture/output"
 if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
-echo '6개 host wiring 전환 보존 판정 통과'
+echo '8개 host wiring 전환 보존 판정 통과'
 
 # 실제 EXIT trap을 별도 셸에서 실행해 복원 후 최종 출력과 종료 코드를 확인한다.
 sed -n '/^start_containers() {/,/^trap restore EXIT$/p' "$driver" > "$fixture/restore.sh"
