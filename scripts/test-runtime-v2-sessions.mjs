@@ -98,6 +98,37 @@ async function prepared(t) {
   return {f,pair,admissionLease};
 }
 
+async function preparedWithProbe(t,extra=0) {
+  const f=await createRuntimeFixture(t);
+  f.write('mcp-server/src/probe/deep/item.ts','export const probe = 1;\n');
+  for(let index=0;index<extra;index++)f.write(`mcp-server/src/extra/d-${index%8}/item-${index}.ts`,'export const extra = 1;\n');
+  const release=await f.prepare();
+  const deployLease=acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));
+  const pair=store.ensureBootstrapGeneration({repositoryRoot:f.root,releaseId:release.releaseId,deployLease});
+  deployLease.close();f.seedPair(pair);
+  const admissionLease=acquireLease(path.join(f.root,'.jhw-runtime/admission.lock'),{shared:true,create:true});
+  t.after(()=>admissionLease.close());
+  const bind=()=>store.bindEntryPair({repositoryRoot:f.root,kind:'session',selectedPair:pair,admissionLease});
+  return {f,bind,release:path.join(f.root,'.jhw-runtime/releases',release.releaseId)};
+}
+// Runs callback while every lstat of an entry named `leaf` is counted, and calls act() just before the at-th one.
+function onLstat(leaf,at,act,callback) {
+  const original=fs.lstatSync;let seen=0;
+  fs.lstatSync=function(location,...args){
+    if(path.basename(String(location))===leaf&&++seen===at){fs.lstatSync=original;try{act();}finally{fs.lstatSync=patched;}}
+    return original.call(this,location,...args);
+  };
+  const patched=fs.lstatSync;
+  try{callback();return seen;}finally{fs.lstatSync=original;}
+}
+function replaceDirectory(target,outside,restore) {
+  const copy=`${outside}.copy`;const kept=`${outside}.kept`;
+  fs.cpSync(target,copy,{recursive:true,preserveTimestamps:true,verbatimSymlinks:true});
+  fs.chmodSync(copy,fs.statSync(target).mode&0o7777);
+  fs.renameSync(target,kept);fs.renameSync(copy,target);
+  if(restore){fs.renameSync(target,copy);fs.renameSync(kept,target);}
+}
+
 test('v2 root and invocation records preserve the selected pair and exact closed shape', async t => {
   assert.equal(typeof store.bindEntryPair, 'function');
   assert.equal(typeof store.resolveSessionBindingV2, 'function');
@@ -195,6 +226,46 @@ test('v2 entry validation does not retain one directory descriptor per sibling',
   root.close();
   assert.ok(tracker.peak()<64,`peak directory descriptors: ${tracker.peak()}`);
 });
+
+test('v2 entry validation checks the path above a release a fixed number of times', async t => {
+  const count=async extra=>{
+    const {f,bind}=await preparedWithProbe(t,extra);let root;
+    const seen=onLstat(path.basename(f.root),0,()=>{},()=>{root=bind();});
+    root.close();return seen;
+  };
+  const small=await count(0);const large=await count(64);
+  assert.ok(small>0);
+  assert.equal(large,small,`64 more files changed the checks of the repository root from ${small} to ${large}`);
+});
+
+for(const [phase,pick] of [['first read',()=>1],['last complete check',seen=>seen]]){
+  test(`v2 entry validation rejects a directory replaced during the ${phase}`, async t => {
+    const {f,bind,release}=await preparedWithProbe(t);let root;
+    const at=pick(onLstat('item.ts',0,()=>{},()=>{root=bind();}));root.close();
+    const sessions=path.join(f.root,'.jhw-runtime/v2/sessions');const published=fs.readdirSync(sessions);
+    for(const [index,relative] of ['mcp-server/src/probe/deep','mcp-server/src/probe','mcp-server/src','mcp-server','','..'].entries()){
+      const target=path.join(release,relative);const outside=path.join(f.root,`outside-${index}`);let fired=false;
+      assert.throws(()=>onLstat('item.ts',at,()=>{fired=true;replaceDirectory(target,outside,false);},bind),
+        {code:'DEPLOY_SESSION_INVALID'},`replaced ${relative||'release'}`);
+      assert.equal(fired,true);
+      assert.deepEqual(fs.readdirSync(sessions),published);
+      fs.renameSync(target,`${outside}.copy`);fs.renameSync(`${outside}.kept`,target);
+    }
+    bind().close();
+  });
+
+  test(`v2 entry validation rejects a directory replaced and restored during the ${phase}`, async t => {
+    const {f,bind,release}=await preparedWithProbe(t);let root;
+    const at=pick(onLstat('item.ts',0,()=>{},()=>{root=bind();}));root.close();
+    for(const [index,relative] of ['mcp-server/src/probe/deep','mcp-server/src/probe','mcp-server/src','mcp-server',''].entries()){
+      let fired=false;
+      assert.throws(()=>onLstat('item.ts',at,()=>{fired=true;replaceDirectory(path.join(release,relative),path.join(f.root,`outside-${index}`),true);},bind),
+        {code:'DEPLOY_SESSION_INVALID'},`restored ${relative||'release'}`);
+      assert.equal(fired,true);
+    }
+    bind().close();
+  });
+}
 
 test('v2 moved current asks the shared router budget to retry without publishing a root', async t => {
   const {f,pair,admissionLease} = await prepared(t);
