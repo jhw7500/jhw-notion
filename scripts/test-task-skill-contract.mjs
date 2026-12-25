@@ -3,7 +3,7 @@
 // each route through a strict fake installed launcher instead of matching prose.
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1280,12 +1280,93 @@ function assertIssue274TaskGuidance(label, markdown) {
     ["sensitive rejection recovery", /SENSITIVE_DATA_REJECTED[^\n]*보호된 secret 값[^\n]*operational path[^\n]*보호 경로[\s\S]*긴 hex 식별자나 셸 문법을 일반 거부 규칙으로 추측하지 않는다/],
     ["validation byte boundaries", /각 `--integration-validation`[^\n]*각 `--validation`[^\n]*UTF-8 512 bytes 이하[\s\S]*sensitive-data 판정이 아니라 completion\/finish schema 오류/],
     ["post-finish branch deletion", /순서는 머지, completion-ready, finish 또는 승인된 exact cleanup, 원격 브랜치 삭제/],
+    ["upstream check before finish", /finish 전에[^\n]*`git rev-list --count '@\{upstream\}\.\.HEAD'`[^\n]*source checkout[^\n]*별도 승인/],
     ["no manual forced cleanup", /git worktree remove --force[^\n]*실행하거나 Registry cleanup을 우회하지 않는다/],
     ["required-check qualifier preservation", /필수 검사가 구성되지 않은 결과는 `필수 검사 없음`[^\n]*비필수 검사[\s\S]*`필수 CI 통과`로 바꾸어 쓰지 않는다/],
   ];
   for (const [name, pattern] of required) {
     assert.match(markdown, pattern, `${label}: missing #274 guidance for ${name}`);
   }
+}
+
+// #334: the documented check reads the answer itself, because a tool may exit 0 on an empty one.
+async function assertOwnerCheckContract(label, markdown) {
+  const block = lifecycleContractBlock(markdown, "assert-owner");
+  const root = await mkdtemp(join(tmpdir(), "jhw-task-owner-contract-"));
+  try {
+    const launcher = join(root, ".local", "bin", "jhw-control-host");
+    const log = join(root, "argv.log");
+    await mkdir(dirname(launcher), { recursive: true });
+    await writeFile(launcher,
+      '#!/bin/bash\nprintf "%s\\n" "$@" > "$OWNER_LOG"\nprintf "%s" "$OWNER_ANSWER"\nexit "$OWNER_EXIT"\n');
+    await chmod(launcher, 0o755);
+    const owned = '{"command":"task assert-owner","ok":true,"result":{"owned":true,"claim":{}}}';
+    for (const [name, answer, exit, passes] of [
+      ["an owned Claim", owned, 0, true],
+      ["an empty answer", "", 0, false],
+      ["an unreadable answer", "rate limited", 0, false],
+      ["owned false", owned.replace("true,\"claim\"", "false,\"claim\""), 0, false],
+      ["owned as text", owned.replace("true,\"claim\"", "\"true\",\"claim\""), 0, false],
+      ["no result", '{"command":"task assert-owner","ok":true}', 0, false],
+      ["two answers", `${owned}\n${owned}`, 0, false],
+      ["a failed command", owned, 4, false],
+    ]) {
+      const result = await execFileAsync("bash", ["-c", `${block}\necho shared-action`], {
+        env: {
+          HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, OWNER_LOG: log, OWNER_ANSWER: answer, OWNER_EXIT: String(exit),
+          JHW_CURRENT_TASK_ID: currentTaskId, JHW_CURRENT_CLAIM_ID: currentClaimId,
+        },
+      }).then((ok) => ({ code: 0, stdout: ok.stdout }), (error) => ({ code: error.code, stdout: error.stdout }));
+      assert.equal(result.code === 0, passes, `${label}: ${name}`);
+      assert.equal(result.stdout.includes("shared-action"), passes, `${label}: ${name} must decide the shared action`);
+      assert.deepEqual((await readFile(log, "utf8")).trimEnd().split("\n"),
+        ["task", "assert-owner", "--task", currentTaskId, "--claim", currentClaimId], `${label}: ${name}`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// #334: two terminals that resumed one conversation both pass the ownership check, so windows are counted first.
+async function assertConversationWindowContract(label, markdown) {
+  const block = lifecycleContractBlock(markdown, "conversation-windows");
+  const session = "018f1234-5678-7abc-8def-0123456789ad";
+  const gone = 4194304 + 7; // above the largest pid Linux allows, so no process can have it
+  const record = (pid, sessionId = session) => JSON.stringify({ pid, sessionId });
+  // This process started the check, so its record is this window's. The other window must not be one of its ancestors.
+  const other = spawn("cat", { stdio: ["pipe", "ignore", "ignore"] }); // ends when its input closes, also when an assertion fails
+  other.unref();
+  other.stdin.unref();
+  for (const [name, files, env, expected] of [
+    ["only this window", { [`${process.pid}.json`]: record(process.pid) }, {}, "windows=1\n"],
+    ["a second live window", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: record(other.pid) }, {}, "windows=2\n"],
+    ["a closed window", { [`${process.pid}.json`]: record(process.pid), [`${gone}.json`]: record(gone) }, {}, "windows=1\n"],
+    ["another conversation", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: record(other.pid, "other") }, {}, "windows=1\n"],
+    ["a record that cannot be read", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: "{" }, {}, "windows=unknown\n"],
+    ["this window's record is missing", { [`${other.pid}.json`]: record(other.pid) }, {}, "windows=unknown\n"],
+    ["a changed record format", { [`${process.pid}.json`]: JSON.stringify({ pid: process.pid }) }, {}, "windows=unknown\n"],
+    ["no records", {}, {}, "windows=unknown\n"],
+    ["no records directory", null, {}, "windows=unknown\n"],
+    ["no conversation id", { [`${process.pid}.json`]: record(process.pid) }, { CLAUDE_CODE_SESSION_ID: "" }, "windows=unknown\n"],
+  ]) {
+    const root = await mkdtemp(join(tmpdir(), "jhw-task-windows-contract-"));
+    try {
+      const sessions = join(root, ".claude", "sessions");
+      if (files) await mkdir(sessions, { recursive: true });
+      for (const [file, text] of Object.entries(files ?? {})) await writeFile(join(sessions, file), text);
+      const result = await execFileAsync("bash", ["-c", block], {
+        env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, CLAUDE_CODE_SESSION_ID: session, ...env },
+      });
+      assert.equal(result.stdout, expected, `${label}: ${name}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+  assert.match(markdown, /`windows=1`[^\n]*`windows=unknown`[^\n]*확인하지 못/,
+    `${label}: an unknown count must be reported as unknown, never as a single window`);
+  other.stdin.end();
+  assert.match(markdown, /`windows=1`[^\n]*같은 worktree를 쓰는 다른 대화는 세지 않는다[^\n]*Claude에서도[^\n]*커밋과 push 직전에 다시 비교한다/,
+    `${label}: the count covers one conversation only, so the baseline must still be compared`);
 }
 
 async function assertConsumerContract(label, taskPath) {
@@ -1305,6 +1386,8 @@ async function assertConsumerContract(label, taskPath) {
       `${label} ${route.name}: producer extras must reach the reporting boundary`);
   }
   assertStaticStartContract(label, markdown);
+  await assertOwnerCheckContract(label, markdown);
+  await assertConversationWindowContract(label, markdown);
 
   const preflightFailure = await runWorkflow(markdown, routes[0], { preflightExit: 78 });
   assert.equal(preflightFailure.exitCode, 78);

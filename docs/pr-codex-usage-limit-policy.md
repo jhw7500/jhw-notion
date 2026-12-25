@@ -45,6 +45,17 @@ Codex App의 일반 quota 댓글에는 그와 동등한 run-bound 요청/HEAD �
 뜻이며, quota 자동 제외나 성공의 대체 신호가 아니다. Gemini와 OpenCode workflow의 기존 제외
 정책은 각 workflow의 run-bound 증거와 allowlist를 만족할 때만 적용되며 Codex로 확장되지 않는다.
 
+`TIMEOUT` 뒤에 Codex의 답이 도착하면 같은 요청·HEAD·base에서 새 요청 없이 다시 판정한다. 수집기가 그
+답을 직접 확인했을 때만 `CLEAN`이나 `FEEDBACK`을 새 영수증으로 덧붙이고, 처음의 `TIMEOUT` 영수증은
+그대로 둔다. 답이 없으면 `TIMEOUT`이 유지되어 머지를 계속 차단한다.
+
+PR 본문에 달린 `+1`에는 어느 커밋을 검토했는지가 없다. 그래서 첫 결과를 기록한 뒤 다시 조회한
+`CLEAN`은 그 요청 뒤에 Codex가 이 HEAD를 검토했다고 밝혔을 때만 기록한다. 이 HEAD에 남긴 review나
+inline comment, 요청 댓글에 직접 단 `+1`, 답 댓글에 적은 `Reviewed commit`이 그 증거다. Codex는 base를
+밝히지 않으므로, 그 요청 뒤에 누구든 다른 base로 요청했으면 증거가 있어도 기록하지 않는다. 다만 base를
+적지 않은 수동 `@codex review`는 구분하지 못한다. 답 댓글의 형식은 문서화된 계약이 아니다. 형식이
+바뀌면 늦은 답을 기록하지 않아 머지를 차단한다. 첫 판정에는 이 규칙을 쓰지 않는다.
+
 ## 재검토 조건
 
 GitHub 또는 Codex App API가 응답에 검증 가능한 요청 ID와 reviewed HEAD를 함께 제공하거나,

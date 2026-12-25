@@ -202,10 +202,11 @@ jhw_pr_push_reviewed_merge() {
   [[ "$reviewed_head" =~ ^[0-9a-f]{40}$ ]] || return 2
   [[ "$reviewed_base_oid" =~ ^[0-9a-f]{40}$ ]] || return 2
   git check-ref-format --branch "$base_ref" >/dev/null 2>&1 || return 2
-  head_ref="$(jhw_pr_verified_head_ref "$reviewed_head")" || {
-    echo "PR head changed after review or is cross-repository" >&2
-    return 3
+  declare -F jhw_pr_verified_head_ref >/dev/null || {
+    echo "jhw_pr_verified_head_ref is not loaded; source pr-round-contract.sh before merging" >&2
+    return 1
   }
+  head_ref="$(jhw_pr_verified_head_ref "$reviewed_head")" || return
   [[ "$head_ref" != "$base_ref" ]] || return 2
   jhw_pr_origin_matches_repo || {
     echo "origin does not match the reviewed GitHub repository" >&2
@@ -1687,7 +1688,7 @@ jhw_pr_validate_change_evidence_snapshot() {
     echo "failed to fetch the pinned Change Evidence Contract validator" >&2
     rc=1
   elif ! python3 "$validator" --kind pull-request --path "$body_snapshot" \
-    --expected-version v1 --format json >/dev/null; then
+    --expected-version v1 --format text >&2; then
     echo "PR body does not satisfy Change Evidence Contract v1" >&2
     rc=1
   fi

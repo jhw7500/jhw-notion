@@ -53,7 +53,6 @@ const fs = require("node:fs");
 const pinnedValidatorEndpoint = "repos/jhw7500/automation/contents/scripts/validate_change_evidence.py?ref=0d97a63891ba4473a3a189eae643f8059b76eb56";
 const validatorFixture = ${JSON.stringify(`#!/usr/bin/env python3
 import argparse
-import json
 import os
 import pathlib
 import re
@@ -67,7 +66,7 @@ parser.add_argument("--path")
 parser.add_argument("--expected-version")
 parser.add_argument("--format")
 args = parser.parse_args()
-if (args.kind, args.expected_version, args.format) != ("issue", "v1", "json"):
+if (args.kind, args.expected_version, args.format) != ("issue", "v1", "text"):
     sys.exit(2)
 text = pathlib.Path(args.path).read_text(encoding="utf-8")
 validator_path = pathlib.Path(__file__)
@@ -103,7 +102,9 @@ if names == expected:
         if not in_fence and re.match(r"^ {0,3}[-*+] \\[[ xX]\\][ \\t]+\\S", line):
             checklist = True
     valid = valid and checklist
-print(json.dumps({"valid": valid, "kind": "issue", "version": "v1" if fields.get("Contract version") == "v1" else "", "findings": []}))
+# The report shape of the pinned validator's own text format.
+print(f"PASS: {args.path} satisfies Change Evidence Contract v1 (issue)" if valid else
+      f"FAIL: {args.path} does not satisfy Change Evidence Contract v1 (issue)\\n- fixture-rule: line 2: the fixture refuses this body")
 if os.environ.get("JHW_TEST_INTERRUPT_VALIDATOR_SIGNAL"):
     os.kill(os.getppid(), getattr(signal, os.environ["JHW_TEST_INTERRUPT_VALIDATOR_SIGNAL"]))
 sys.exit(0 if valid else 1)
@@ -559,6 +560,8 @@ async function main() {
   assert.match(issueText, /관련 저장소의 열린·닫힌 Issue를.*검색한다/s);
   assert.match(issueText, /한 변수만 바꾸는 값싼 대조 실험/);
   assert.match(issueText, /이전·신규 revision 사이의 모든 커밋을 열거한다/);
+  assert.match(issueText, /줄 중간[\s\S]{0,120}`<!--`[\s\S]{0,200}ambiguous-comment-opener/,
+    "the body contract must state the comment-opener rule that the validator enforces");
   assert.match(issueText, /수치 완료 조건은 그 수를 만든 명령과 패턴을 함께 적는다/);
   assert.match(issueText, /게시된 body를 다시 읽어 v1을 검증하고 초안과 byte-for-byte 대조한다/);
   assert.match(issueText, /GitHub CLI와 프로세스 치환을 한 명령에 섞지 않는다/);
@@ -959,6 +962,9 @@ async function main() {
         { JHW_TEST_INVALID_ISSUE_BODY: invalidBody, TMPDIR: tempRoot },
       );
       assert.notEqual(invalid.code, 0, `${name} must fail Change Evidence validation`);
+      assert.match(invalid.stderr,
+        /^- fixture-rule: line 2: [^\n]+\n[\s\S]*^Issue body does not satisfy Change Evidence Contract v1$/m,
+        `${name} must show the rule and the line that refused the body`);
       assert.deepEqual(invalid.state.mutations, [], `${name} must fail before mutation`);
       assert.deepEqual(invalid.log, [[
         "api",

@@ -86,7 +86,6 @@ for (const [stream, fd] of [[process.stdout, 1], [process.stderr, 2]]) {
 
 const fakeValidatorSource = String.raw`#!/usr/bin/env python3
 import argparse
-import json
 import re
 
 parser = argparse.ArgumentParser()
@@ -95,7 +94,7 @@ parser.add_argument("--path", required=True)
 parser.add_argument("--expected-version", required=True)
 parser.add_argument("--format", required=True)
 args = parser.parse_args()
-valid = args.kind == "pull-request" and args.expected_version == "v1" and args.format == "json"
+valid = args.kind == "pull-request" and args.expected_version == "v1" and args.format == "text"
 try:
     text = open(args.path, encoding="utf-8").read()
 except (OSError, UnicodeError):
@@ -137,7 +136,9 @@ if fields:
     if not issue_url and not bare_issue: valid = False
 else:
     valid = False
-print(json.dumps({"valid": valid, "kind": "pull-request", "version": "v1" if valid else ""}))
+# The report shape of the pinned validator's own text format.
+print(f"PASS: {args.path} satisfies Change Evidence Contract v1 (pull-request)" if valid else
+      f"FAIL: {args.path} does not satisfy Change Evidence Contract v1 (pull-request)\n- fixture-rule: line 2: the fixture refuses this body")
 raise SystemExit(0 if valid else 1)
 `;
 const namedCodexReview = "ROUND_EXPECTED_REVIEWERS=codex; ROUND_PLANNED_REVIEWERS=codex; export ROUND_EXPECTED_REVIEWERS ROUND_PLANNED_REVIEWERS; ";
@@ -523,6 +524,7 @@ if (argv[0] === "pr" && argv[1] === "view") {
   }
   else if (query.includes(".headRefOid") && query.includes(".headRefName") &&
       query.includes(".isCrossRepository") && query.includes("@tsv")) {
+    if (state.failHeadRefLookup) process.exit(1);
     process.stdout.write([
       state.prHead,
       state.prHeadRefName,
@@ -1513,6 +1515,18 @@ async function main() {
   assert.doesNotMatch(prText, /vars\.REVIEW_MAX_ROUNDS[\s\S]{0,80}미설정 시 2/);
   assert.doesNotMatch(prText, /최초 PR 라운드는 기존 자동 트리거/);
   assert.match(prText, /jhw_pr_request_app_review codex "\$head"/);
+  assert.match(prText, /머지 승인을 물을 때[^\n]*원격 head 브랜치를[^\n]*지우는지[^\n]*남기는지/,
+    "a merge approval question must say what happens to the remote head branch");
+  assert.match(prText, /댓글 하나가 워크플로 여러 개를 깨운다[\s\S]{0,400}`path`/,
+    "comment-triggered runs share a title, so they must be told apart by workflow file");
+  assert.match(prText, /최초 `FAILED\/signal_lookup_failed`[^\n]*`TIMEOUT`[^\n]*다시 조회/,
+    "the skill must say that a timed-out request can be judged again");
+  assert.match(codexUsageLimitPolicyText, /`TIMEOUT` 뒤[\s\S]{0,200}같은 요청[\s\S]{0,200}새 요청 없이/,
+    "the policy must say how an answer that arrives after a timeout is judged");
+  for (const [label, text] of [["skill", prText], ["policy", codexUsageLimitPolicyText]]) {
+    assert.match(text, /그 요청 뒤에 Codex가 이 HEAD를 검토했다고\s+밝혔을 때만[\s\S]{0,400}다른 base로 요청했으면[\s\S]{0,60}기록하지 않는다/,
+      `the ${label} must say when a late answer is accepted`);
+  }
   assert.match(prText, /docs\/pr-codex-usage-limit-policy\.md/,
     "the canonical PR skill must link the Codex usage-limit policy");
   assert.match(codexUsageLimitPolicyText, /요청 댓글과 응답 사이의 귀속 정보를 제공하지 않는다/);
@@ -8050,6 +8064,147 @@ async function main() {
       "each round must keep its planned reviewers before any exclusion");
     assert.match(prText, /표시 사유\([^)]*\)와 무관하게 `ship_gemini_provider_failure <run_id> <run_attempt>`를 호출한다/,
       "Gemini failures must be classified whatever reason the sticky displays");
+
+    // #334: a failed head check says which check failed, so an unread head is never reported as a changed one.
+    for (const { name, state = {}, before = "", code, stderr } of [
+      { name: "the round contract is not loaded", before: "unset -f jhw_pr_verified_head_ref\n", code: 1,
+        stderr: /^jhw_pr_verified_head_ref is not loaded; source pr-round-contract\.sh before merging\n$/ },
+      { name: "the head lookup fails", state: { failHeadRefLookup: true }, code: 1,
+        stderr: /^PR head could not be read; nothing was merged\n$/ },
+      { name: "the head answer is empty", state: { prHead: "" }, code: 1,
+        stderr: /^PR head could not be read; nothing was merged\n$/ },
+      { name: "the head moved", state: { prHead: oldHead }, code: 3, stderr: /^PR head changed after review\n$/ },
+      { name: "the head is in another repository", state: { isCrossRepository: true }, code: 3,
+        stderr: /^PR head is in another repository\n$/ },
+    ]) {
+      const refused = await runResult(baseState({ prHead: currentHead, ...state }),
+        `${before}jhw_pr_push_reviewed_merge 42 ${currentHead} ${currentBaseOid} main`);
+      assert.equal(refused.code, code, `${name}: ${refused.stderr}`);
+      assert.match(refused.stderr, stderr, name);
+      assert.equal(refused.state.prMerged, false, name);
+      assert.equal(refused.log.some((args) => args[0] === "git" && args[1] === "push"), false, name);
+    }
+
+    // #334: a refused PR body shows the rule and the line that refused it.
+    const refusedBodyPath = join(tempRoot, "refused-pr-body.md");
+    await writeFile(refusedBodyPath, validPrBody.replace("\nv1\n", "\nv2\n"), { mode: 0o600 });
+    await chmod(refusedBodyPath, 0o600);
+    const refusedBody = await runResult(baseState(),
+      `jhw_pr_validate_change_evidence_snapshot ${JSON.stringify(refusedBodyPath)}`);
+    assert.equal(refusedBody.code, 1);
+    assert.match(refusedBody.stderr,
+      /^- fixture-rule: line 2: [^\n]+\n[\s\S]*^PR body does not satisfy Change Evidence Contract v1$/m);
+
+    // #334: a request that timed out is judged again, without a new request, once its answer arrives.
+    const lateAttempt = appBudgetAttempt(97, {
+      id: 9397, head: currentHead, baseOid: currentBaseOid, diffHash: appBudgetDiffHash, snapshot: appBudgetSnapshot,
+    });
+    lateAttempt.createdAt = requestCreatedAt;
+    const latePosts = (result) => result.log.filter((args) => args.includes("POST")).length;
+    const collectLate = [
+      "ROUND_PLANNED_REVIEWERS=codex; ROUND_EXPECTED_REVIEWERS=codex; ROUND_UNAVAILABLE_REVIEWERS=''",
+      "export ROUND_PLANNED_REVIEWERS ROUND_EXPECTED_REVIEWERS ROUND_UNAVAILABLE_REVIEWERS",
+      "ship_codex_trigger",
+      "ship_codex_signal_status || true",
+      "printf 'status=%s reason=%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\" \"$SHIP_CODEX_REVIEW_REASON\"",
+    ].join("\n");
+    const lateBudgetAndMerge = [
+      collectLate,
+      `jhw_pr_app_snapshot codex ${currentHead}`,
+      "jhw_pr_app_budget_load codex jhw7500",
+      "printf 'budget=%s\\n' \"$JHW_PR_APP_BUDGET_SUMMARY\"",
+      `jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request "codex=$SHIP_CODEX_REVIEW_STATUS"`,
+    ].join("\n");
+    const afterDeadline = { SHIP_NOW_EPOCH: String(startEpoch + 60 + 20 * 60) };
+    const lateClean = { id: 7497, actor: "chatgpt-codex-connector[bot]", content: "+1", createdAt: "2026-08-29T00:29:00Z" };
+    const collectedTimeout = await run(
+      baseState({ prHead: currentHead, nextId: 10600, issueComments: [lateAttempt] }), collectLate, afterDeadline);
+    assert.equal(collectedTimeout.stdout, "status=TIMEOUT reason=\n");
+    assert.equal(latePosts(collectedTimeout), 1);
+    const manualTimeout = await run(
+      baseState({ prHead: currentHead, nextId: 10600, issueComments: [lateAttempt] }),
+      `jhw_pr_record_app_review_result codex ${lateAttempt.id} TIMEOUT review_timeout 0 none`, afterDeadline);
+    for (const [name, timedOut] of [["collected", collectedTimeout], ["recorded by hand", manualTimeout]]) {
+      const original = timedOut.state.issueComments.at(-1);
+      assert.equal(appBudgetResultState(original).status, "TIMEOUT", name);
+      const unanswered = await run(timedOut.state, collectLate, afterDeadline);
+      assert.equal(unanswered.stdout, "status=TIMEOUT reason=\n", `${name}: no answer yet is still a timeout`);
+      assert.equal(latePosts(unanswered), 0, `${name}: an unanswered recheck must not write`);
+
+      const answered = await runResult({ ...timedOut.state, commentReactions: [lateClean] }, lateBudgetAndMerge, afterDeadline);
+      assert.equal(answered.code, 0, `${name}: ${answered.stderr}`);
+      assert.match(answered.stdout, /^status=CLEAN reason=\nbudget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=0/m, name);
+      assert.equal(latePosts(answered), 1, `${name}: only the recheck receipt is written, never a new request`);
+      assert.equal(answered.state.prMerged, true, name);
+      assert.equal(answered.state.issueComments.find((item) => item.id === original.id)?.body, original.body,
+        `${name}: the timeout receipt must stay as it was written`);
+      assert.equal(appBudgetResultState(answered.state.issueComments.at(-1)).supersedes_comment_id, original.id, name);
+
+      // Evidence that an earlier collector run left in this shell must not make a verdict recorded by hand acceptable.
+      const byHand = await runResult(timedOut.state,
+        `SHIP_CODEX_HEAD_CONFIRMED=true; jhw_pr_record_app_review_result codex ${lateAttempt.id} CLEAN none 0 none`, afterDeadline);
+      assert.notEqual(byHand.code, 0, `${name}: only the collector may replace a timeout`);
+      assert.equal(latePosts(byHand), 0, name);
+
+      const movedBase = await runResult({ ...timedOut.state, prBaseOid: oldBaseOid, commentReactions: [lateClean] },
+        lateBudgetAndMerge, afterDeadline);
+      assert.notEqual(movedBase.code, 0, `${name}: a timeout is rechecked only on its own base`);
+      assert.equal(latePosts(movedBase), 0, name);
+      assert.equal(movedBase.state.prMerged, false, name);
+    }
+    const lateBlocker = await runResult({
+      ...collectedTimeout.state,
+      pullComments: [{ id: 7597, actor: "chatgpt-codex-connector[bot]", createdAt: "2026-08-29T00:29:00Z",
+        commitId: currentHead, originalCommitId: currentHead, body: "**P1** the late answer found a defect" }],
+    }, lateBudgetAndMerge, afterDeadline);
+    assert.match(lateBlocker.stdout, /^status=FEEDBACK reason=\nbudget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=1/m);
+    assert.notEqual(lateBlocker.code, 0);
+    assert.equal(lateBlocker.state.prMerged, false, "a late blocker must keep the merge closed");
+
+    // A +1 on the PR names no commit, so a late clean answer counts only when Codex said that it reviewed this head on this base.
+    const rootClean = { ...lateClean, id: 7698 };
+    const laterRequest = (scope, actor = "jhw7500") => ({
+      ...appBudgetAttempt(98, { id: 10700, diffHash: "e".repeat(64), snapshot: "f".repeat(64), ...scope }),
+      createdAt: "2026-08-29T00:27:00Z", actor,
+    });
+    const laterAnswer = (commit, { id = 10701, actor = "chatgpt-codex-connector[bot]" } = {}) => ({
+      id, actor, createdAt: "2026-08-29T00:28:55Z",
+      body: `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${commit.slice(0, 10)}\``,
+    });
+    const lateReview = (commitId) => ({
+      id: 7798, actor: "chatgpt-codex-connector[bot]", commitId, submittedAt: "2026-08-29T00:29:00Z", state: "COMMENTED", body: "**P2** a small note",
+    });
+    const lateInline = { id: 7898, actor: "chatgpt-codex-connector[bot]", createdAt: "2026-08-29T00:29:00Z",
+      commitId: currentHead, originalCommitId: currentHead, body: "**P2** a small note" };
+    const collectedLookupFailure = await run(
+      baseState({ prHead: currentHead, nextId: 10600, issueComments: [lateAttempt], failEndpoints: ["/pulls/42/reviews?"] }),
+      collectLate, afterDeadline);
+    assert.equal(collectedLookupFailure.stdout, "status=FAILED reason=signal_lookup_failed\n");
+    for (const [first, recorded] of [["timeout", collectedTimeout], ["lookup failure", collectedLookupFailure]]) {
+      for (const [name, later, accepted, signals = { issueReactions: [rootClean] }] of [
+        ["Codex named this commit", [laterAnswer(currentHead)], true],
+        ["another head was requested, but Codex named this commit", [laterRequest({ head: oldHead }), laterAnswer(currentHead)], true],
+        ["Codex reviewed this commit without a blocker", [], true, { reviews: [lateReview(currentHead)] }],
+        ["Codex left a comment on this commit without a blocker", [], true, { pullComments: [lateInline] }],
+        ["the +1 stands alone", [], false],
+        ["the +1 stands alone after a request of another account", [laterRequest({ head: oldHead }, "someone")], false],
+        ["Codex named another commit", [laterAnswer(oldHead)], false],
+        ["Codex reviewed another commit", [], false, { issueReactions: [rootClean], reviews: [lateReview(oldHead)] }],
+        ["another account named this commit", [laterAnswer(currentHead, { actor: "someone" })], false],
+        ["Codex named this commit before the request", [laterAnswer(currentHead, { id: lateAttempt.id - 1 })], false],
+        ["another base was requested", [laterRequest({ head: currentHead, baseOid: oldBaseOid }), laterAnswer(currentHead)], false],
+        ["another account requested another base", [laterRequest({ head: currentHead, baseOid: oldBaseOid }, "someone"), laterAnswer(currentHead)], false],
+      ]) {
+        const label = `${first}: ${name}`;
+        const late = await runResult({
+          ...recorded.state, failEndpoints: [], ...signals,
+          issueComments: [...recorded.state.issueComments, ...later],
+        }, lateBudgetAndMerge, afterDeadline);
+        assert.equal(late.state.prMerged, accepted, `${label}: ${late.stdout} ${late.stderr.slice(-300)}`);
+        assert.equal(latePosts(late), accepted ? 1 : 0, `${label}: a refused answer must not be recorded`);
+        assert.match(late.stdout, accepted ? /^status=CLEAN reason=\n/ : /^status=FAILED reason=result_record_failed\n/, label);
+      }
+    }
 
     console.log("pr skill contract: ok");
   } finally {

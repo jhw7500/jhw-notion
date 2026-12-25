@@ -43,6 +43,9 @@ v1
 `Not applicable: 구체적인 이유`를 field 전체 값으로 사용할 수 있다. `TBD`, `TODO`, `N/A`,
 `unknown`, `미정`, `추후` 같은 placeholder는 근거가 아니다. `Acceptance criteria`에는 중첩되지 않은
 실제 Markdown task-list item(`- [ ] ...` 또는 `- [x] ...`)이 하나 이상 있어야 한다.
+줄 중간에 HTML 주석 여는 표시 `<!--`를 쓰지 않는다. 검사기가 `ambiguous-comment-opener`로 거부한다.
+그 표시를 글자로 보여 주려면 fenced code 안에 쓴다. 본문이 거부되면 실행기가 규칙 이름과 줄 번호를
+출력하므로 그 줄을 고친다.
 
 작성 전에 현재 저장소와 문제의 원인·영향을 함께 소유하는 관련 저장소의 열린·닫힌 Issue를
 검색한다. 기존 Issue가 있으면 중복 생성하지 말고 새 근거를 그 Issue에 보탤지 판단한다. 원인 문장을
