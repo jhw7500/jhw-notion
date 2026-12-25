@@ -222,6 +222,7 @@ async function assertInstalledContractLoading(skillText) {
     assert.match(skillText, new RegExp(`^\\| \`${variable}\` \\| [^|]+ \\| [^|]+ \\|$`, "m"),
       `pr.md must say what is lost when ${variable} does not survive into a new shell`);
   }
+  assert.doesNotMatch(skillText, /(?<![A-Z_])TIMEOUT_MIN/, "the polling loop must wait as long as SHIP_TIMEOUT_MIN, the value --timeout sets");
   const loads = [...skillText.matchAll(/^\s*(?:source|\.) .*$/gm)].map(([line]) => line.trim());
   assert.deepEqual(loads, prContractNames.map((name) => `source "$JHW_PR_SCRIPTS/${name}" || exit $?`),
     "every documented load must stop when its file cannot be read");
