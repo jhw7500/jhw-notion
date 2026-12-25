@@ -1523,6 +1523,10 @@ async function main() {
     "the skill must say that a timed-out request can be judged again");
   assert.match(codexUsageLimitPolicyText, /`TIMEOUT` 뒤[\s\S]{0,200}같은 요청[\s\S]{0,200}새 요청 없이/,
     "the policy must say how an answer that arrives after a timeout is judged");
+  for (const [label, text] of [["skill", prText], ["policy", codexUsageLimitPolicyText]]) {
+    assert.match(text, /다른 HEAD나 base로 낸 Codex\s+요청[\s\S]{0,120}다른 커밋을 검토했다는 Codex의 답[\s\S]{0,120}`CLEAN`으로 바꾸지 않는다/,
+      `the ${label} must say when a late answer is refused`);
+  }
   assert.match(prText, /docs\/pr-codex-usage-limit-policy\.md/,
     "the canonical PR skill must link the Codex usage-limit policy");
   assert.match(codexUsageLimitPolicyText, /요청 댓글과 응답 사이의 귀속 정보를 제공하지 않는다/);
@@ -8155,6 +8159,39 @@ async function main() {
     assert.match(lateBlocker.stdout, /^status=FEEDBACK reason=\nbudget=attempts=1 completed=1 provider_failures=0 timeouts=0 remaining_blockers=1/m);
     assert.notEqual(lateBlocker.code, 0);
     assert.equal(lateBlocker.state.prMerged, false, "a late blocker must keep the merge closed");
+
+    // A +1 on the PR names no commit, so it must not close an older request once Codex was asked about, or answered for, another snapshot.
+    const rootClean = { ...lateClean, id: 7698 };
+    const laterRequest = (scope) => ({
+      ...appBudgetAttempt(98, { id: 10700, diffHash: "e".repeat(64), snapshot: "f".repeat(64), ...scope }),
+      createdAt: "2026-08-29T00:27:00Z",
+    });
+    const laterAnswer = (commit) => ({
+      id: 10701, actor: "chatgpt-codex-connector[bot]", createdAt: "2026-08-29T00:28:55Z",
+      body: `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${commit.slice(0, 10)}\``,
+    });
+    const collectedLookupFailure = await run(
+      baseState({ prHead: currentHead, nextId: 10600, issueComments: [lateAttempt], failEndpoints: ["/pulls/42/reviews?"] }),
+      collectLate, afterDeadline);
+    assert.equal(collectedLookupFailure.stdout, "status=FAILED reason=signal_lookup_failed\n");
+    for (const [first, recorded] of [["timeout", collectedTimeout], ["lookup failure", collectedLookupFailure]]) {
+      for (const [name, later, accepted] of [
+        ["no later request or answer", [], true],
+        ["Codex named this commit", [laterAnswer(currentHead)], true],
+        ["another head was requested later", [laterRequest({ head: oldHead })], false],
+        ["another base was requested later", [laterRequest({ head: currentHead, baseOid: oldBaseOid })], false],
+        ["Codex named another commit", [laterAnswer(oldHead)], false],
+      ]) {
+        const label = `${first}: ${name}`;
+        const late = await runResult({
+          ...recorded.state, failEndpoints: [], issueReactions: [rootClean],
+          issueComments: [...recorded.state.issueComments, ...later],
+        }, lateBudgetAndMerge, afterDeadline);
+        assert.equal(late.state.prMerged, accepted, `${label}: ${late.stdout} ${late.stderr.slice(-300)}`);
+        assert.equal(latePosts(late), accepted ? 1 : 0, `${label}: a refused answer must not be recorded`);
+        assert.match(late.stdout, accepted ? /^status=CLEAN reason=\n/ : /^status=FAILED reason=result_record_failed\n/, label);
+      }
+    }
 
     console.log("pr skill contract: ok");
   } finally {

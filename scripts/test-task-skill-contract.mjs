@@ -3,7 +3,7 @@
 // each route through a strict fake installed launcher instead of matching prose.
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1333,12 +1333,17 @@ async function assertConversationWindowContract(label, markdown) {
   const session = "018f1234-5678-7abc-8def-0123456789ad";
   const gone = 4194304 + 7; // above the largest pid Linux allows, so no process can have it
   const record = (pid, sessionId = session) => JSON.stringify({ pid, sessionId });
+  // This process started the check, so its record is this window's. The other window must not be one of its ancestors.
+  const other = spawn("cat", { stdio: ["pipe", "ignore", "ignore"] }); // ends when its input closes, also when an assertion fails
+  other.unref();
+  other.stdin.unref();
   for (const [name, files, env, expected] of [
     ["only this window", { [`${process.pid}.json`]: record(process.pid) }, {}, "windows=1\n"],
-    ["a second live window", { [`${process.pid}.json`]: record(process.pid), [`${process.ppid}.json`]: record(process.ppid) }, {}, "windows=2\n"],
+    ["a second live window", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: record(other.pid) }, {}, "windows=2\n"],
     ["a closed window", { [`${process.pid}.json`]: record(process.pid), [`${gone}.json`]: record(gone) }, {}, "windows=1\n"],
-    ["another conversation", { [`${process.pid}.json`]: record(process.pid), [`${process.ppid}.json`]: record(process.ppid, "other") }, {}, "windows=1\n"],
-    ["a record that cannot be read", { [`${process.pid}.json`]: record(process.pid), [`${process.ppid}.json`]: "{" }, {}, "windows=unknown\n"],
+    ["another conversation", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: record(other.pid, "other") }, {}, "windows=1\n"],
+    ["a record that cannot be read", { [`${process.pid}.json`]: record(process.pid), [`${other.pid}.json`]: "{" }, {}, "windows=unknown\n"],
+    ["this window's record is missing", { [`${other.pid}.json`]: record(other.pid) }, {}, "windows=unknown\n"],
     ["a changed record format", { [`${process.pid}.json`]: JSON.stringify({ pid: process.pid }) }, {}, "windows=unknown\n"],
     ["no records", {}, {}, "windows=unknown\n"],
     ["no records directory", null, {}, "windows=unknown\n"],
@@ -1359,6 +1364,9 @@ async function assertConversationWindowContract(label, markdown) {
   }
   assert.match(markdown, /`windows=1`[^\n]*`windows=unknown`[^\n]*확인하지 못/,
     `${label}: an unknown count must be reported as unknown, never as a single window`);
+  other.stdin.end();
+  assert.match(markdown, /`windows=1`[^\n]*같은 worktree를 쓰는 다른 대화는 세지 않는다[^\n]*Claude에서도[^\n]*커밋과 push 직전에 다시 비교한다/,
+    `${label}: the count covers one conversation only, so the baseline must still be compared`);
 }
 
 async function assertConsumerContract(label, taskPath) {

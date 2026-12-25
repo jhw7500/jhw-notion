@@ -79,18 +79,22 @@ node -e '
   const fs = require("node:fs"), path = require("node:path");
   const session = process.env.CLAUDE_CODE_SESSION_ID;
   const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME, ".claude"), "sessions");
+  const parent = (pid) => Number(fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[1]);
   let windows = 0;
   try {
-    windows = fs.readdirSync(dir).filter((file) => /^\d+\.json$/.test(file))
+    const own = new Set();
+    for (let pid = process.pid; pid > 1; pid = parent(pid)) own.add(pid);
+    const live = fs.readdirSync(dir).filter((file) => /^\d+\.json$/.test(file))
       .map((file) => JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")))
-      .filter(({ pid, sessionId }) => sessionId === session && fs.existsSync(`/proc/${pid}`)).length;
+      .filter(({ pid, sessionId }) => sessionId === session && fs.existsSync(`/proc/${pid}`));
+    if (live.some(({ pid }) => own.has(pid))) windows = live.length;
   } catch {}
   console.log(`windows=${session && windows > 0 ? windows : "unknown"}`);
 '
 ```
 <!-- task-lifecycle-contract: conversation-windows:end -->
 
-`windows=1`이면 이 창뿐이다. 2 이상이면 편집하지 말고 어느 창에서 작업할지 사용자에게 묻는다. `windows=unknown`이면 읽지 못한 기록이 있거나 이 창의 기록을 찾지 못한 것이다. 다른 창이 없다고 쓰지 않고 확인하지 못했다고 보고한다. 이 기록은 Claude Code의 문서화되지 않은 내부 파일이라 형식이 바뀔 수 있다. 다른 도구에는 같은 확인 방법이 없으므로, 첫 편집 전에 적어 둔 HEAD·`git status --porcelain`·reflog를 커밋과 push 직전에 다시 비교한다.
+`windows=1`이면 이 대화를 연 창은 이 창뿐이다. 같은 worktree를 쓰는 다른 대화는 세지 않는다. 기록에 있는 폴더는 대화를 연 곳이라 Task worktree와 다를 수 있어, 그것으로는 가려낼 수 없기 때문이다. 2 이상이면 편집하지 말고 어느 창에서 작업할지 사용자에게 묻는다. `windows=unknown`이면 읽지 못한 기록이 있거나 이 창의 기록을 찾지 못한 것이다. 다른 창이 없다고 쓰지 않고 확인하지 못했다고 보고한다. 이 기록은 Claude Code의 문서화되지 않은 내부 파일이라 형식이 바뀔 수 있다. Claude에서도, 이런 확인 방법이 없는 다른 도구에서도, 첫 편집 전에 적어 둔 HEAD·`git status --porcelain`·reflog를 커밋과 push 직전에 다시 비교한다.
 
 ### Formal GitHub Issue
 

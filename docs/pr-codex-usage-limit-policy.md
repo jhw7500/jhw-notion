@@ -49,6 +49,10 @@ Codex App의 일반 quota 댓글에는 그와 동등한 run-bound 요청/HEAD �
 답을 직접 확인했을 때만 `CLEAN`이나 `FEEDBACK`을 새 영수증으로 덧붙이고, 처음의 `TIMEOUT` 영수증은
 그대로 둔다. 답이 없으면 `TIMEOUT`이 유지되어 머지를 계속 차단한다.
 
+PR 본문에 달린 `+1`에는 어느 커밋을 검토했는지가 없다. 그래서 그 요청 뒤에 다른 HEAD나 base로 낸 Codex
+요청이 있거나 다른 커밋을 검토했다는 Codex의 답이 있으면, 늦게 온 답을 `CLEAN`으로 바꾸지 않는다.
+Codex의 답 댓글에 적힌 검토 커밋은 이렇게 통과를 막는 데만 쓰고, 통과의 근거로는 쓰지 않는다.
+
 ## 재검토 조건
 
 GitHub 또는 Codex App API가 응답에 검증 가능한 요청 ID와 reviewed HEAD를 함께 제공하거나,

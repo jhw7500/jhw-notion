@@ -139,12 +139,13 @@ jhw_pr_app_ledger() {
         if (matches.length !== 1) return null;
         return JSON.parse(decode(matches[0][1]));
       };
-      const comments = input.split(/\n/).filter(Boolean).map(line => {
+      const allComments = input.split(/\n/).filter(Boolean).map(line => {
         const fields = line.split("\t");
         if (fields.length !== 4 || !/^[1-9][0-9]*$/.test(fields[0]) ||
             !Number.isSafeInteger(Number(fields[0]))) throw new Error("invalid comment row");
         return { id: Number(fields[0]), actor: fields[1], createdAt: fields[2], body: decode(fields[3]) };
-      }).filter(item => item.actor === actor);
+      });
+      const comments = allComments.filter(item => item.actor === actor);
       const attempts = new Map();
       const results = new Map();
       const originals = new Map();
@@ -285,6 +286,15 @@ jhw_pr_app_ledger() {
         }
         if (existing && !(collected && reviewer === "codex" && !rechecks.has(id) &&
             originals.get(id).id > id && isUnanswered(existing) && isRecheckVerdict(verdict))) throw new Error("result conflict");
+        if (existing && verdict.status === "CLEAN") {
+          // A +1 on the PR names no commit, so it may answer a later request or review of another snapshot.
+          const { head, base_oid } = attempt.state;
+          const askedElsewhere = [...attempts].some(([other, { state }]) => other > id &&
+            (state.head !== head || state.base_oid !== base_oid));
+          const answeredElsewhere = allComments.some(item => item.id > id && item.actor === process.env.JHW_APP_CODEX_LOGIN &&
+            [...item.body.matchAll(/\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`/g)].some(match => !head.startsWith(match[1])));
+          if (askedElsewhere || answeredElsewhere) throw new Error("late clean answer may belong to another request");
+        }
         const state = attempt.state;
         process.stdout.write(["CREATE", state.head, state.base_oid, state.diff_hash, state.snapshot,
           request.createdAt, existing ? originals.get(id).id : "-"].join("\t"));
@@ -657,7 +667,7 @@ _jhw_pr_record_app_review_result() {
   local -x JHW_APP_REQUEST_ID="$request_id" JHW_APP_STATUS="$status" JHW_APP_REASON="$reason"
   local -x JHW_APP_BLOCKING_COUNT="$blocking_count" JHW_APP_FINDING_DIGEST="$finding_digest"
   local -x JHW_APP_COLLECTED="$collected" JHW_APP_HEAD="${ROUND_HEAD:-}" JHW_APP_BASE="${ROUND_BASE_OID:-}"
-  local -x JHW_APP_REQUESTED_AT="${SHIP_CODEX_REQUESTED_AT:-}"
+  local -x JHW_APP_REQUESTED_AT="${SHIP_CODEX_REQUESTED_AT:-}" JHW_APP_CODEX_LOGIN="${SHIP_CODEX_LOGIN:-}"
   parsed="$(jhw_pr_app_ledger record <<<"$raw")" || return 1
   [[ "$parsed" != EXISTING && "$parsed" != LEGACY ]] || return 0
   if [[ "$parsed" == RECHECKED ]]; then
