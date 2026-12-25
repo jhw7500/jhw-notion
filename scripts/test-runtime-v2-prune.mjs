@@ -717,6 +717,26 @@ test('public prune accepts the prepared verifier in both scans and removes only 
   assert.equal(fs.existsSync(path.join(value.runtime,'.prune.v1')),false);
 });
 
+// Break caught (#353): prune taking the extra samples of a stopped update while an open session waits for publication.lock.
+test('public prune beside an open session refuses an uncertain process sample at once', async t => {
+  const value=await retainedGenerationFixture(t,{prunePrepared:true});
+  const {row}=await startBoundSessionChild(t,value);
+  const procRoot=path.join(value.fixture.home,'uncertain-retained-prune-proc');
+  fs.mkdirSync(procRoot,{mode:0o700});
+  stableProcEntry({procRoot,repositoryRoot:value.fixture.root,pid:row.owner.pid,
+    startTime:row.owner.startTime,token:row.token});
+  fs.mkdirSync(path.join(procRoot,'999'));
+  const releaseReads=countReleaseReadsDuringProcScans(procRoot,path.join(value.runtime,'releases'));
+  let procReads;
+  try{
+    await assert.rejects(runDeployment({repositoryRoot:value.fixture.root,home:value.fixture.home,
+      procRoot,environment:value.fixture.environment,argv:['--prune','--apply']}),
+    error=>error.code==='DEPLOY_INVENTORY_UNCERTAIN'&&error.inventory.uncertain===1&&error.inventory.bound.managed===1);
+  }finally{procReads=releaseReads.close();}
+  assert.equal(procReads,2);
+  assert.equal(fs.existsSync(value.generation),true);
+});
+
 test('public prune uses baseline release validation for inactive public sessions', async t => {
   const value=await retainedGenerationFixture(t,{prunePrepared:true,inactiveRoot:true});
   const {row}=await startBoundSessionChild(t,value);

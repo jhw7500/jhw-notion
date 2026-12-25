@@ -19,8 +19,27 @@
 - 마지막 거부의 원래 오류 코드·시도 횟수·inventory를 journal의 `reacquisition`에
   남긴다. lock 획득 실패처럼 inventory가 없으면 `null`이다. 외부 결과는
   `DEPLOY_RECOVERY_REQUIRED` / `maintenance_reacquisition_failed`다.
-- 변경 전 최초 quiescence 검사는 이 재시도의 대상이 아니다. 이 정책은 operator의
-  전체 배포 명령 자동 재실행이나 consumer 종료를 허용하지 않는다.
+- 첫 설치와 v1에서 v2로의 이행이 변경 전에 하는 최초 quiescence 검사는 재시도의
+  대상이 아니다. 이 정책은 operator의 전체 배포 명령 자동 재실행이나 consumer
+  종료를 허용하지 않는다.
+
+## v2 정지 배포의 점검
+
+[#353](https://github.com/jhw7500/jhw-notion/issues/353)부터 v2 정지 배포(`--activate`)는
+pointer를 바꾸기 전의 점검 6곳을 각각 다시 잴 수 있다. v2 `--rollback`이 consumer
+부재를 확인하는 점검과 bootstrap 전환의 정지 확인도 같은 함수를 쓴다.
+
+- 표본이 `DEPLOY_INVENTORY_UNCERTAIN`이고 모든 consumer 수치가 0일 때만 다시 잰다.
+  횟수와 간격은 위와 같은 최대 5회·200 ms다. consumer가 하나라도 보인 표본은 바로
+  거부한다.
+- 통과 조건은 그대로 깨끗한 표본 하나다. 여러 표본을 합쳐 통과시키지 않는다.
+- 끝내 거부하면 결과의 `error.samples`에 그 점검이 잰 횟수를, `error.inventory`에
+  마지막 표본의 수치를 싣는다. 이 거부는 pointer를 바꾸기 전이므로 journal에 새 키를
+  남기지 않는다.
+- 게시 구간 안의 두 점검이 모두 5회를 채워도 대기는 1.6초다. 정지 배포는 admission
+  lock을 단독으로 쥐므로 이 구간의 제한은 5초다.
+- 세션을 연 채 하는 배포(`--activate-compatible`)와 `--prune`은 다시 재지 않는다. 열린
+  세션이 기다리는 publication lock을 더 오래 쥐지 않기 위해서다.
 
 ## 결정: 전체 PID 관측을 유지한다
 

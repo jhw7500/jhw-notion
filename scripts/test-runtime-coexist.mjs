@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DeploymentError, acquireLease } from './runtime-safety.mjs';
 import { prepareRelease, publishActivation, readActivation, releaseCompatibility,ensureBootstrapGeneration,inspectSessionBindingsV2,prepareRuntimeEvidence,preparePairPublicationEvidence,revalidatePairPublicationEvidence,bindEntryPair } from './runtime-store.mjs';
 import {installRouterV2} from './runtime-entry.mjs';
-import { runDeployment, wiringPhase, reconcilePairJournal } from './runtime-deploy.mjs';
+import { runDeployment, wiringPhase, reconcilePairJournal, deploymentErrorOutput } from './runtime-deploy.mjs';
 import {recordDeploymentRetention} from './runtime-prune.mjs';
 import {assertNoBindingRecords} from './test-support/runtime-v2.mjs';
 import {removeRuntimeFixture} from './test-support/runtime-fixture-cleanup.mjs';
@@ -347,6 +347,98 @@ test('v2 stopped activation preserves current when a consumer is active or inven
   assert.equal(status.releaseId,before.releaseId);
   assert.equal(status.recoveryPending,0);
 });
+
+// #353: a process that starts or ends anywhere on the host while a check reads /proc makes that one sample uncertain.
+// Each sample reads the process list twice: `before` runs ahead of the first read, `during` ahead of the second.
+function watchSamples(t,f,{before=()=>{},during=()=>{}}={}) {
+  const read=fs.readdirSync;const seen={samples:0};let reads=0;
+  t.mock.method(fs,'readdirSync',function(name,...args){
+    if(typeof name==='string'&&name.startsWith('/proc/self/fd/')&&fs.realpathSync(name)===f.procRoot){
+      if(reads++%2===0)before(++seen.samples);else during(seen.samples);
+    }
+    return read.call(this,name,...args);
+  });
+  return seen;
+}
+const passingProcess=f=>{
+  const entry=path.join(f.procRoot,'999');
+  return {start:()=>fs.mkdirSync(entry),end:()=>fs.rmSync(entry,{recursive:true,force:true})};
+};
+const deployFixture=(f,...argv)=>runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv,phaseRunner:async()=>{}});
+
+// Break caught (#353): any of the six checks before the pointer moves refusing on its first uncertain sample.
+test('v2 stopped activation samples each of its checks again when a process came and went',async t=>{
+  const f=await v2Fixture(t);write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="passing-process";');
+  const candidate=await f.prepare();const passing=passingProcess(f);
+  const seen=watchSamples(t,f,{before:sample=>{if(sample%2===1)passing.start();},during:passing.end});
+  assert.equal((await deployFixture(f,'--activate',candidate.releaseId)).code,'DEPLOY_ACTIVATED');
+  assert.equal(seen.samples,12);
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,candidate.releaseId);
+  assert.equal((await deployFixture(f,'--status')).recoveryPending,0);
+});
+// Break caught (#353): a check that accepts an uncertain sample, samples forever, or hides how often it looked.
+test('v2 stopped activation refuses a process that stays uncertain and reports how often it was sampled',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="lasting-process";');
+  const candidate=await f.prepare();passingProcess(f).start();const seen=watchSamples(t,f);let refusal;
+  await assert.rejects(deployFixture(f,'--activate',candidate.releaseId),error=>{refusal=error;return true;});
+  assert.equal(seen.samples,5);
+  assert.deepEqual(deploymentErrorOutput(refusal),{error:{code:'DEPLOY_INVENTORY_UNCERTAIN',samples:5,
+    inventory:{clear:false,counts:{tui:0,app_server:0,legacy:0,managed:0},uncertain:1}}});
+  assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  assert.equal((await deployFixture(f,'--status')).recoveryPending,0);
+});
+// Break caught (#353): a consumer being waited out because the sample that saw it was also uncertain.
+test('v2 stopped activation refuses a consumer at any check without another sample even when that sample was also uncertain',async t=>{
+  const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+  write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="passing-consumer";');
+  const candidate=await f.prepare();const passing=passingProcess(f);const consumer=path.join(f.procRoot,'101');
+  const uid=process.getuid();let refusedAt;
+  const seen=watchSamples(t,f,{before:sample=>{
+    if(sample!==refusedAt)return;
+    passing.start();fs.mkdirSync(consumer);
+    write(consumer,'status','Uid:\t'+[uid,uid,uid,uid].join('\t')+'\n',0o600);
+    write(consumer,'stat','101 (claude) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n',0o600);
+    write(consumer,'cmdline','claude\0',0o600);write(consumer,'environ','',0o600);fs.symlinkSync(f.root,path.join(consumer,'cwd'));
+  },during:()=>{passing.end();fs.rmSync(consumer,{recursive:true,force:true});}});
+  for(refusedAt=1;refusedAt<=6;refusedAt++) {
+    seen.samples=0;
+    await assert.rejects(deployFixture(f,'--activate',candidate.releaseId),error=>{
+      assert.equal(error.code,'DEPLOY_INVENTORY_UNCERTAIN',`check ${refusedAt}`);assert.equal(error.samples,1);
+      assert.equal(error.inventory.counts.tui,1);return true;
+    });
+    assert.equal(seen.samples,refusedAt);
+    assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
+  }
+  refusedAt=undefined;assert.equal((await deployFixture(f,'--status')).recoveryPending,0);
+});
+// Break caught (#353): more or longer samples than the five-second publication limit of a stopped update allows.
+test('v2 stopped activation publishes in time when both checks under the publication lock need every sample',async t=>{
+  const f=await v2Fixture(t);write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="slowest-samples";');
+  const candidate=await f.prepare();const passing=passingProcess(f);let publishing=0;let renamedAfter;
+  const seen=watchSamples(t,f,{before:()=>{if(publishing&&publishing++%5!==0)passing.start();},during:passing.end});
+  const phase=async()=>{};phase.observe=event=>{
+    if(event.phase==='publication_acquired')publishing=1;
+    if(event.phase==='pointer_renamed'){publishing=0;renamedAfter=Number(event.elapsedNs)/1e6;}
+  };
+  const activated=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
+    argv:['--activate',candidate.releaseId],phaseRunner:phase});
+  assert.equal(activated.code,'DEPLOY_ACTIVATED');assert.equal(seen.samples,14);
+  assert.ok(renamedAfter>=1600&&renamedAfter<5000,`${renamedAfter} ms`);t.diagnostic(`publication ${Math.round(renamedAfter)} ms`);
+});
+// Break caught (#353): the rollback paths keeping their own single sample.
+for(const [name,file] of [['that keeps sessions','mcp-server/src/index.ts'],['of a stopped update','mcp-server/src/control/worktree.ts']])
+  test(`v2 rollback ${name} samples its checks again when a process came and went`,async t=>{
+    const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
+    write(f.root,file,'export const generation="passing-rollback";');const candidate=await f.prepare();
+    assert.equal((await deployFixture(f,'--activate',candidate.releaseId)).code,'DEPLOY_ACTIVATED');
+    const passing=passingProcess(f);
+    const seen=watchSamples(t,f,{before:sample=>{if(sample%2===1)passing.start();},during:passing.end});
+    assert.equal((await deployFixture(f,'--rollback')).code,'DEPLOY_ROLLED_BACK');
+    assert.ok(seen.samples>4,String(seen.samples));
+    assert.equal(readActivation({repositoryRoot:f.root}).releaseId,before.releaseId);
+    assert.equal((await deployFixture(f,'--status')).recoveryPending,0);
+  });
 
 test('v2 candidate status classifies compatible and stopped releases without changing runtime state',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});

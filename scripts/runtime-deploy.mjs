@@ -13,9 +13,24 @@ import {requireManagedScope} from './runtime-managed-scope.mjs';
 const RELEASE = /^r-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{64}$/;
 const KEYS = DEPLOY_VARIABLE_KEYS;
 const ENV_ADAPTERS=['claude','codex','gemini','opencode'];
-// Reacquisition after validation: samples, the wait between them, and the refusals sampled again.
+// Reacquisition after validation and the checks of a stopped update: samples, the wait between them, and the
+// refusals that reacquisition samples again.
 const REACQUIRE_ATTEMPTS=5;const REACQUIRE_INTERVAL_MS=200;const REACQUIRE_RETRIED=['DEPLOY_LOCK_CONTENDED','DEPLOY_INVENTORY_UNCERTAIN'];
 const fail = (code,reason) => {throw new DeploymentError(code,reason);};
+const sawConsumer=error=>Object.values(error?.inventory?.counts??{}).some(count=>count>0);
+// A process that starts or ends anywhere on the host while /proc is read makes that sample uncertain. Only then look
+// again; a check still passes on one clean sample alone, and a sample that saw a consumer is never waited out.
+// The wait blocks on purpose: the callers are synchronous and nothing else may run between a check and its use.
+function sampleUntilCertain(check) {
+ for(let samples=1;;samples++) {
+  try {return check();}
+  catch(error) {
+   if(error?.code!=='DEPLOY_INVENTORY_UNCERTAIN'||!error.inventory)throw error;
+   if(samples===REACQUIRE_ATTEMPTS||sawConsumer(error))throw Object.assign(error,{samples});
+   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,REACQUIRE_INTERVAL_MS);
+  }
+ }
+}
 function exists(file) {try {fs.lstatSync(file);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
 function parse(argv) {
  if(!Array.isArray(argv)||argv.some(v=>typeof v!=='string'))fail('DEPLOY_ARGUMENTS_INVALID');
@@ -948,18 +963,22 @@ function classifyRootRevalidationError({repositoryRoot,expected,error}) {
   if(rootMembershipChanged(expected,actual))fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');
   throw error;
 }
-function deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions=false}) {
+// Only a stopped update samples again: prune holds publication.lock here while sessions are open and waiting for it.
+function deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions=false,stopped=false}) {
   if(keepSessions)return sessionKeepingProcessInventory({repositoryRoot,procRoot,roots,prepared});
-  if(managedScope===null)return pairProcessInventory({repositoryRoot,procRoot,roots,prepared});
+  if(managedScope===null){
+    const check=()=>pairProcessInventory({repositoryRoot,procRoot,roots,prepared});
+    return stopped?sampleUntilCertain(check):check();
+  }
   requireManagedScope(managedScope,repositoryRoot);
   return {boundary:'dedicated-service',sessionRoots:roots.length,invocationRecords:managedScope.hasInvocationRecords()};
 }
-function completePreparedPairInventory({repositoryRoot,procRoot,current,evidence,snapshot=pairRows(repositoryRoot),managedScope=null,keepSessions=false}) {
+function completePreparedPairInventory({repositoryRoot,procRoot,current,evidence,snapshot=pairRows(repositoryRoot),managedScope=null,keepSessions=false,stopped=false}) {
   const prepared=preparePairPublicationEvidence({repositoryRoot,evidence,current,roots:snapshot.roots});
   let roots;
   try{roots=requirePreparedRootMembership(snapshot.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared}));}
   catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
-  const processes=deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions});
+  const processes=deploymentProcessInventory({repositoryRoot,procRoot,roots,prepared,managedScope,keepSessions,stopped});
   try{roots=requirePreparedRootMembership(snapshot.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared}));}
   catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
   return {rows:snapshot.rows,roots,processes,prepared};
@@ -1365,7 +1384,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const preliminarySnapshot=readRows();
     const pairMap=new Map([pairOf(origin),candidate,...preliminarySnapshot.roots.map(pairOf)].filter(Boolean).map(pair=>[JSON.stringify(pair),pair]));
     evidence=prepareRuntimeEvidence({repositoryRoot,pairs:[...pairMap.values()]});
-    const preliminary=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot:preliminarySnapshot,managedScope,keepSessions});
+    const preliminary=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot:preliminarySnapshot,managedScope,keepSessions,stopped});
     const active=preliminary.roots.length>0||(preliminarySnapshot.calls?.length??0)>0||(managedScope!==null
       ?preliminary.processes.invocationRecords:Object.values(preliminary.processes.bound).some(value=>value>0));
     const compatible=keepSessions?interchange(candidate.releaseId)===interchange(origin.releaseId):candidate.compatibilityDigest===origin.compatibilityDigest;
@@ -1399,7 +1418,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     const prepared=preparePairActivation({repositoryRoot,pair:candidate,expectedCurrent:origin,rollback,deployLease:writer});
     directory=publishPairJournal(journalCandidate);
     const snapshot=readRows();snapshot.requireInterchangeable?.();
-    const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot,managedScope,keepSessions});
+    const before=completePreparedPairInventory({repositoryRoot,procRoot,current:origin,evidence,snapshot,managedScope,keepSessions,stopped});
     publicationEvidence=before.prepared;
     // Stopped writers hold admission.lock exclusively across this validated
     // inventory and the pointer update. bindEntryPair requires shared admission
@@ -1408,7 +1427,7 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
       fail('DEPLOY_CONSUMERS_ACTIVE','stopped_transition_required');
     if(managedScope===null&&rollback&&!stoppedRollback&&!active){
       admission=acquireLease(path.join(runtime,'admission.lock'),{create:true});
-      const quiet=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
+      const quiet=sampleUntilCertain(()=>requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]}));
       if(pairRows(repositoryRoot).roots.length)fail('DEPLOY_CONSUMERS_ACTIVE','stopped_rollback_required');
       before.processes=quiet;
     }
@@ -1418,11 +1437,11 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     try {
       started=process.hrtime.bigint();
       phaseRunner.observe?.({phase:'publication_acquired',exclusive:true,elapsedNs:'0'});
-      processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope,keepSessions});
+      processes=deploymentProcessInventory({repositoryRoot,procRoot,roots:before.roots,prepared:publicationEvidence,managedScope,keepSessions,stopped});
       try{roots=requirePreparedRootMembership(before.roots,revalidatePairPublicationEvidence({repositoryRoot,prepared:publicationEvidence,observer:phaseRunner.observe}));}
       catch(error){if(error.code==='DEPLOY_CURRENT_CHANGED')throw error;fail('DEPLOY_CONSUMERS_ACTIVE','root_membership_changed');}
       if(stopped||stoppedRollback){
-        quietAtPublication=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
+        quietAtPublication=sampleUntilCertain(()=>requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]}));
         requireIdleGenerations(repositoryRoot);
       }
       current=publishPreparedActivation({repositoryRoot,destination:prepared,expectedCurrent:origin,evidence,publicationLease:publication,admissionLease:admission??null,journalDirectory:directory,publicationStartedNs:started,
@@ -1664,7 +1683,7 @@ function transitionEqual(a,b) {
  return JSON.stringify(ordered(a))===JSON.stringify(ordered(b));
 }
 function requireStoppedTransition(repositoryRoot,procRoot) {
- const inventory=requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]});
+ const inventory=sampleUntilCertain(()=>requireQuiescence({repositoryRoot,procRoot,excludePids:[process.pid]}));
  if(inspectSessionBindings({repositoryRoot}).some(row=>row.live)||inspectSessionBindingsV2({repositoryRoot}).some(row=>row.live))
   fail('DEPLOY_CONSUMERS_ACTIVE','stopped_transition_required');
  requireIdleGenerations(repositoryRoot);
@@ -2234,8 +2253,7 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
    for(let attempt=1;;attempt++) {
     try {admission??=acquireLease(path.join(runtime,'admission.lock'));quiesce();return;}
     catch(error) {
-     const sawConsumer=Object.values(error?.inventory?.counts??{}).some(count=>count>0);
-     if(attempt<REACQUIRE_ATTEMPTS&&REACQUIRE_RETRIED.includes(error?.code)&&!sawConsumer){await new Promise(resolve=>setTimeout(resolve,REACQUIRE_INTERVAL_MS));continue;}
+     if(attempt<REACQUIRE_ATTEMPTS&&REACQUIRE_RETRIED.includes(error?.code)&&!sawConsumer(error)){await new Promise(resolve=>setTimeout(resolve,REACQUIRE_INTERVAL_MS));continue;}
      state.phase='recovery_blocked';state.reacquisition={code:error instanceof DeploymentError?error.code:'DEPLOY_FAILED',attempts:attempt,inventory:error?.inventory??null};checkpoint(directory,state);
      fail('DEPLOY_RECOVERY_REQUIRED','maintenance_reacquisition_failed');
     }
@@ -2431,7 +2449,14 @@ export async function runDeployment({repositoryRoot,home=process.env.HOME,argv=[
  finally {admission?.close();writer?.close();}
 }
 
+export function deploymentErrorOutput(error) {
+ const code=typeof error.code==='string'&&/^DEPLOY_[A-Z_]{1,55}$/.test(error.code)?error.code:'DEPLOY_FAILED';
+ const changedTools=Array.isArray(error.changedTools)&&error.changedTools.every(name=>typeof name==='string'&&name.length>0&&name.length<=256)?error.changedTools:undefined;
+ // How often a refusing process check looked, and what its last sample counted.
+ const sampled=Number.isSafeInteger(error.samples)?{samples:error.samples,inventory:error.inventory}:{};
+ return {error:{code,...(error.reason?{reason:error.reason}:{}),...(changedTools?{changedTools}:{}),...sampled}};
+}
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
  try {const result=await runDeployment({repositoryRoot:path.dirname(path.dirname(fileURLToPath(import.meta.url))),argv:process.argv.slice(2)});process.stdout.write(JSON.stringify(result)+'\n');}
- catch(error){const code=typeof error.code==='string'&&/^DEPLOY_[A-Z_]{1,55}$/.test(error.code)?error.code:'DEPLOY_FAILED';const changedTools=Array.isArray(error.changedTools)&&error.changedTools.every(name=>typeof name==='string'&&name.length>0&&name.length<=256)?error.changedTools:undefined;process.stdout.write(JSON.stringify({error:{code,...(error.reason?{reason:error.reason}:{}),...(changedTools?{changedTools}:{})}})+'\n');process.exitCode=1;}
+ catch(error){process.stdout.write(JSON.stringify(deploymentErrorOutput(error))+'\n');process.exitCode=1;}
 }
