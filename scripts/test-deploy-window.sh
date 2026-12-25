@@ -176,14 +176,6 @@ interrupted() {
   touch -d "$2" "$records/.creating.i-$1"
 }
 old_record=$(printf 'a%.0s' {1..32}) new_record=$(printf 'b%.0s' {1..32})
-# 출력은 뒤에서 도는 tee가 쓴다. 판정 줄이 로그에 남기 전에 터미널이 닫히면 사라지므로(#340) 그때까지 열어 둔다.
-cat > "$fixture/bin/in-terminal" <<'STUB'
-#!/bin/bash
-"$@"; rc=$?
-for _ in {1..100}; do grep -Eqs '^=== (배포|상태)' "$HOME"/jhw-deploy-logs/*.log && break; sleep 0.05; done
-exit "$rc"
-STUB
-chmod +x "$fixture/bin/in-terminal"
 run_compatible() {
   local expected=$1 answers=$2 result=0
   rm -rf -- "$HOME" .jhw-runtime/v2
@@ -192,8 +184,8 @@ run_compatible() {
   ln -s "$PWD/.jhw-runtime/releases/$rel/skills/claude" "$HOME/.claude/commands/jhw"
   shift 2
   while (( $# )); do interrupted "$1" "$2"; shift 2; done
-  printf "$answers" | env -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 FIXTURE_MODE=compatible FIXTURE_LIVE="$old_rel" \
-    timeout 60 script -qec "in-terminal '$driver' --checkout '$PWD'" /dev/null > "$fixture/output" 2>&1 || result=$?
+  printf "$answers" | env --default-signal=PIPE -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 \
+    FIXTURE_MODE=compatible FIXTURE_LIVE="$old_rel" timeout 60 script -qec "'$driver' --checkout '$PWD'" /dev/null > "$fixture/output" 2>&1 || result=$?
   if [[ $result != "$expected" ]]; then
     echo "호환 배포의 끊긴 기록 처리: 종료 코드 $result, 기대 $expected"
     cat "$fixture/output"
