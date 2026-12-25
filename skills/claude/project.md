@@ -89,7 +89,7 @@ Project write는 read에 지연되어 반영되므로 등록은 두 번 기다�
 
 성공 결과에 `registration_record_warning`이 실려 오면 등록은 정상이고 host-local 등록 기록만 고장난 것이다 — exit code는 `0`이며, `REGISTRATION_RECORD_UNREADABLE`·`REGISTRATION_RECORD_AT_CAPACITY`는 등록이 진행 중이 아닐 때 `project-registrations.json`을 삭제해 복구하되, 파일이 멀쩡해 보이면 state directory 자체(심링크로 바뀜, 읽기 비트 없음)를 보고, `REGISTRATION_RECORD_UNWRITABLE`은 디스크 여유와 상위 경로 권한을 확인한다. 실패한 등록의 `stderr`에도 실리므로, 재실행을 지시받은 경우 그 재시도는 좌표 없이 돈다. 방치해도 등록은 옳지만 재시도가 단건 조회로 수렴하지 못한다.
 
-실패 코드별 대응이 다르다. `PROJECT_REGISTRATION_UNSETTLED`는 아직 정착하지 않은 것이므로 같은 payload로 다시 실행한다(기존 DraftIssue 재사용). `PROJECT_REGISTRATION_MISMATCH`는 정착했는데 값이 다른 것이므로 **재실행하지 말고** Project 보드의 현재 상태를 먼저 확인한다. `DUPLICATE_PROJECT_RECORD`는 이미 중복이 생긴 상태이므로 수동 해소 후 재실행하며, 도구가 자동으로 지우지 않는다.
+실패 코드별 대응이 다르다. `PROJECT_REGISTRATION_UNSETTLED`는 아직 정착하지 않은 것이므로 같은 payload로 다시 실행한다(기존 DraftIssue 재사용). `PROJECT_REGISTRATION_MISMATCH`는 정착했는데 값이 다른 것이므로 **재실행하지 말고** Project 보드의 현재 상태를 먼저 확인한다. `DUPLICATE_PROJECT_RECORD`는 이미 중복이 생긴 상태이므로 수동 해소 후 재실행하며, 도구가 자동으로 지우지 않는다. `PORTFOLIO_ITEM_TOO_LARGE`는 새 레코드가 `portfolio status` 첫 page에 들어가지 않아 **만들기 전에** 거부한 것이므로, `objective`를 줄인 payload로 다시 승인받아 실행한다.
 
 exit `0`에 `journal_warning.code=JOURNAL_WRITE_FAILED`가 있어도 registration은 이미 성공했으므로 재시도하지 않고 measurement gap만 보고한다. nonzero에서는 stable code만 보고 secret/private path를 출력하지 않는다.
 
