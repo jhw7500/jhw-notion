@@ -175,6 +175,20 @@ Enterprise 재활성화를 위해 보존하지만 아래 명시적 정책이 기
 | 2 | `pr-round-contract.sh` | `REPO_NWO`, `PR`, `ROUND`, `ROUND_HEAD`, `ROUND_BASE_OID`, `ROUND_STARTED_AT`, `ROUND_PUSHED_AT` | 값을 검사하고 App 요청·신호 판정·예산·auto-fix 함수를 정의한다. 값이 없거나 형식이 틀리면 멈춘다 |
 | 3 | `pr-round-execute.sh` | 1·2의 함수와 값, `EFFECTIVE_REVIEW_POLICY`(`request`, `skip`, `auto=true`, `auto=false`), `JHW_PR_WORKFLOW_TRIGGER_EVENT` | 정의가 아니라 **실행**이다. 대기할 리뷰어를 확정하고 App 리뷰를 요청한 뒤 필수 검사를 기다린다 |
 
+위 표의 값은 없으면 멈춘다. 아래 값은 없어도 **오류 없이 다르게 동작한다.**
+
+| 값 | 정하는 곳 | 없으면 |
+|---|---|---|
+| `JHW_PR_AVAILABLE_WORKFLOWS` | `jhw_pr_prepare_review_plan` | 워크플로우 리뷰어가 계획에서 빠지고, 남은 리뷰어만으로 머지 게이트를 통과할 수 있다 |
+| `JHW_PR_ELIGIBLE_APPS` | `jhw_pr_prepare_review_plan` | Codex 같은 App에 요청하지 않고, 남은 리뷰어만으로 머지 게이트를 통과할 수 있다 |
+| `JHW_PR_REVIEWERS_FILTER` | `--reviewers` | 가능한 리뷰어를 모두 기다린다 |
+| `JHW_PR_APP_REVIEWERS` | `--app-reviewers`(`none`은 빈 값) | 제외한 App에도 요청한다 |
+| `JHW_PR_BASE` | `--base` | `main`을 기준으로 삼는다 |
+| `SHIP_BLOCK_ON` | `--block-on` | `must-fix`로 판정한다 |
+| `SHIP_TIMEOUT_MIN` | `--timeout` | 20분을 기다린다 |
+| `TARGET_CMD` | `--target=<cmd>` | 저장소의 `.jhw/ship-target.sh`가 있으면 그것을 대신 실행한다 |
+| `JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK` | 비표준 Task branch를 보존할 때 `true` | 머지 뒤 head branch를 지운다 |
+
 ```bash
 JHW_PR_SCRIPTS="$HOME/.claude/commands/jhw/scripts"   # 위 표에서 현재 도구의 디렉터리
 source "$JHW_PR_SCRIPTS/pr-review-mode.sh" || exit $?
@@ -184,11 +198,11 @@ source "$JHW_PR_SCRIPTS/pr-round-contract.sh" || exit $?
 source "$JHW_PR_SCRIPTS/pr-round-execute.sh" || exit $?
 ```
 
-- 세 파일은 같은 셸에서 `source`로 불러온다. `bash <파일>`로 실행하면 함수와 값이 남지 않는다. 명령마다 새 셸이 열리는 도구에서는 명령마다 다시 불러오고 필요한 값도 다시 정한다.
+- 세 파일은 같은 셸에서 `source`로 불러온다. `bash <파일>`로 실행하면 함수와 값이 남지 않는다. 명령마다 새 셸이 열리는 도구에서는 명령마다 다시 불러오고, 두 표의 값도 앞 단계와 똑같이 다시 정한다. 빈 값은 빈 값으로, 정하지 않은 값은 unset으로 둔다. 앞 단계의 값을 모르면 이어 가지 않고 멈춘다.
 - `|| exit $?`를 빼지 않는다. `source`는 파일이 없어도 다음 줄을 계속 실행한다.
 - 파일이 없거나 읽을 수 없으면 코드를 직접 만들거나 다른 도구의 경로, 저장소의 파일, 예전 스킬 본문으로 대신하지 않고 중단한 뒤 배포 누락으로 보고한다.
 - 머지 함수는 2의 함수도 쓰므로 머지하는 셸에서는 1과 2를 모두 불러온다.
-- pre-PR Tribunal 훅이 설치된 호스트에서는 새 PR을 `jhw_pr_apply_new_pr_policy`로 만들지 않는다. Tribunal PASS 뒤 그 스킬의 정식 `gh pr create` 명령으로 만들고, 만든 PR에 `jhw_pr_apply_existing_pr_policy`를 사용한다. 파일을 불러와 함수를 부르면 훅이 그 안의 PR 생성을 알아보지 못한다.
+- pre-PR Tribunal 훅이 설치된 호스트에서는 새 PR을 `jhw_pr_apply_new_pr_policy`로 만들지 않는다. Tribunal PASS 뒤 그 스킬의 정식 `gh pr create` 명령에 `--draft`를 더해 만들고, 만든 PR에 `jhw_pr_apply_existing_pr_policy`를 사용한다. 이 함수가 draft를 ready로 바꾸면서 리뷰가 시작된다. 이미 ready로 만든 PR은 `auto=true`에서 리뷰 이벤트가 없어 멈추므로 `--review`로 다시 실행한다. 파일을 불러와 함수를 부르면 훅이 그 안의 PR 생성을 알아보지 못한다.
 
 ## 리뷰 mode·라벨·event ordering 실행 계약
 
@@ -215,6 +229,7 @@ review-triggering event보다 먼저 확인하며, 생성 전제 mutation은 누
 2. **PR 생성 또는 감지**
    - `--base`는 새 PR과 기존 PR 모두에 적용한다. 기존 PR의 base가 다르면 review-triggering 라벨 변경이나 push 전에 `gh pr edit --base`로 맞추고 `baseRefName`을 재조회한다. 수정·재조회가 실패하면 리뷰를 요청하지 않는다.
    - `request`와 `auto=true`에서는 두 policy helper가 기대 base를 확정한 뒤 review-triggering 라벨·base·push·ready mutation 전에 `jhw_pr_base_workflow_drift_gate <base> <local head>`를 실행한다. 비교 대상은 저장소 기본 브랜치가 아니라 PR base이므로, PR base가 기본 브랜치가 아니면 기본 브랜치의 workflow drift는 검사하지 않는다. local head에 아직 없는 base 커밋이 `.github/workflows/**`나 `.github/workflow-config.yml`을 바꿨으면(낡은 base의 관리형 workflow는 핀 불일치로 실패한다) rc 5로 멈추고 바뀐 파일을 보고한다. 다음은 사용자가 정한다: base로 rebase한 뒤 다시 실행하거나 `--no-review`로 다시 실행한다. base tip 조회·fetch·git 실패는 rc 1로 멈춘다.
+   - pre-PR Tribunal 훅이 설치된 호스트의 새 PR은 아래 순서 대신 「설치된 계약 파일」의 Tribunal 규칙으로 만든 뒤 기존 PR로 이어 간다.
    - 새 PR: explicit title/body contract preflight → reviewer plan·현재 head workflow run-ID floor 캡처 → push → `gh pr create --draft --title "$JHW_PR_TITLE" --body-file "$body_snapshot"` → mode 라벨 reconcile/read-back → head/base/draft 검증 → ready 순서다. head 검증 전에는 GitHub의 push 반영 지연을 흡수하도록 PR `headRefOid`를 상한 있는 대기(3초 간격 최대 10회가 기본값, `JHW_PR_REMOTE_HEAD_INTERVAL` 0~60·`JHW_PR_REMOTE_HEAD_ATTEMPTS` 1~100으로 조정)로 다시 읽고, 끝까지 다르면 `remote PR head mismatch`로 실패한다. `jhw_pr_apply_new_pr_policy`가 push와 ready보다 먼저 floor를 잡는다.
    - 기존 PR의 새 head: reviewer plan·현재 local head workflow run-ID floor 캡처 → base reconcile/read-back → mode 라벨 reconcile/read-back → push → 같은 상한 대기로 원격 head 재확인 → 새 원격 head/base 검증 순서다. 기존 draft는 push와 검증 뒤 ready/read-back하여 새 head의 `ready_for_review`를 발생시킨다. `jhw_pr_apply_existing_pr_policy`가 base/label/push/ready mutation 전에 floor를 잡는다.
    - 이미 ready인 같은 head의 명시적 `request`는 synchronize push를 생략하고 `review:request`의 `labeled` event run을 사용한다. 라벨이 이미 붙어 있으면 떼었다 다시 붙여 새 `labeled` 이벤트를 만든다. `workflow_dispatch`는 보내지 않는다 — override 라벨 없는 `force_review` dispatch는 budget이 항상 거부하고, 그 거부를 이번 라운드로 판정하면 성공한 labeled 리뷰를 FAILED로 오보한다(#156). 변경 없는 ready `auto=true`는 리뷰 이벤트가 생기지 않으므로 어떤 mutation보다 먼저 멈추고 `--review` 재실행을 안내한다. 새 PR·draft PR 또는 새 head를 push하는 `request|auto=true`는 `ready_for_review|synchronize`의 `pull_request` event run을 사용한다.

@@ -216,11 +216,20 @@ async function assertInstalledContractLoading(skillText) {
     "EFFECTIVE_REVIEW_POLICY", "JHW_PR_WORKFLOW_TRIGGER_EVENT"]) {
     assert.match(skillText, new RegExp(`^\\| [123] \\|.*\`${variable}\``, "m"), `the load table must name ${variable}`);
   }
+  // A new shell that loses one of these goes on with a default, so nothing but this table warns the caller.
+  for (const variable of ["JHW_PR_AVAILABLE_WORKFLOWS", "JHW_PR_ELIGIBLE_APPS", "JHW_PR_REVIEWERS_FILTER", "JHW_PR_APP_REVIEWERS",
+    "JHW_PR_BASE", "SHIP_BLOCK_ON", "SHIP_TIMEOUT_MIN", "TARGET_CMD", "JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK"]) {
+    assert.match(skillText, new RegExp(`^\\| \`${variable}\` \\| [^|]+ \\| [^|]+ \\|$`, "m"),
+      `pr.md must say what is lost when ${variable} does not survive into a new shell`);
+  }
   const loads = [...skillText.matchAll(/^\s*(?:source|\.) .*$/gm)].map(([line]) => line.trim());
   assert.deepEqual(loads, prContractNames.map((name) => `source "$JHW_PR_SCRIPTS/${name}" || exit $?`),
     "every documented load must stop when its file cannot be read");
-  assert.match(skillText, /Tribunal[^\n]*`jhw_pr_apply_new_pr_policy`[^\n]*`jhw_pr_apply_existing_pr_policy`/,
+  assert.match(skillText, /Tribunal[^\n]*`jhw_pr_apply_new_pr_policy`[^\n]*`--draft`[^\n]*`jhw_pr_apply_existing_pr_policy`[^\n]*`auto=true`[^\n]*`--review`/,
     "pr.md must keep new PRs on the gated command where the pre-PR Tribunal hook is installed");
+  const creation = skillText.match(/\n2\. \*\*PR 생성 또는 감지\*\*\n([\s\S]*?)\n3\. /);
+  assert.ok(creation, "pr.md must keep the PR creation step");
+  assert.match(creation[1], /Tribunal[\s\S]*\n   - 새 PR: /, "the PR creation step must send Tribunal hosts to the gated command first");
   const example = skillText.match(/```bash\n(JHW_PR_SCRIPTS=[\s\S]*?)```/);
   assert.ok(example, "pr.md must show the load order");
   const home = await mkdtemp(join(tmpdir(), "jhw-pr-load-"));
@@ -3726,6 +3735,14 @@ async function main() {
       "readying an unchanged draft must not also dispatch same-head reviews");
     requireBefore(sameHeadDraftRequest.log, addRequest, ready,
       "request policy must be reconciled before readying an unchanged draft");
+
+    const sameHeadDraftAuto = await run(
+      baseState({ prDraft: true, prHead: currentHead, remoteBranchHead: currentHead }),
+      `jhw_pr_apply_existing_pr_policy auto ${currentHead}\nprintf 'event=%s\\n' "$JHW_PR_WORKFLOW_TRIGGER_EVENT"`,
+    );
+    assert.equal(sameHeadDraftAuto.state.prDraft, false, "auto mode must start its review by readying an unchanged draft");
+    assert.equal(sameHeadDraftAuto.log.filter(isGitPush).length, 0);
+    assert.match(sameHeadDraftAuto.stdout, /^event=pull_request$/m);
 
     for (const prLabels of [[], ["review:request"]]) {
       const unchangedAuto = await runResult(

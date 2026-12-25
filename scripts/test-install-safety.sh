@@ -2882,6 +2882,7 @@ try {
       ROUND_BASE_OID: 'b'.repeat(40), ROUND_STARTED_AT: '2026-01-01T00:00:00Z', ROUND_PUSHED_AT: '2026-01-01T00:00:00Z' }, encoding: 'utf8' });
     assert.equal(loaded.status, 0, loaded.stderr);
     assert.equal(loaded.stdout, 'jhw_pr_merge_reviewed_head\nship_codex_signal_status\n', 'installed PR contracts must load from ' + prDir);
+    console.log('installed PR contracts loaded from ' + prDir);
   }
   assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse),
     Array.from({ length: 4 }, () => ['task', 'finish', '--task', 'fixture-task', '--claim', 'fixture-claim',
