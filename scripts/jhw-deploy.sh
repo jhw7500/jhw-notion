@@ -866,6 +866,8 @@ elif [ "$rc" -ne 0 ] && [ "$cur" = "$LIVE" ] && [ "$pend" = 0 ] && (( links_ok )
     else
       VERDICT+=" 해당 변경을 지원하는 정지 이행 경로가 있는지 README 「배포」 표에서 확인하세요."
     fi
+  elif grep -q '"reason":"publication_time_limit"' "$TMP/activate.out"; then
+    VERDICT+=" 파일이 바뀐 것이 아니라 게시 직전 확인이 제한 시간을 넘었습니다. 서버가 한가할 때 같은 명령을 다시 실행하세요."
   elif [ "$MODE" = compatible ] && grep -q '"reason":"unbound_incompatible"' "$TMP/activate.out"; then
     VERDICT+=" 이번 버전과 함께 쓸 수 없는 이전 버전의 호출이 실행 중입니다. 오래 열려 있던 세션을 닫고 다시 실행하거나 --stopped를 쓰세요."
   fi

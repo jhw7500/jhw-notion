@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 
 import {acquireLease} from './runtime-safety.mjs';
 import * as store from './runtime-store.mjs';
-import {createRuntimeFixture} from './test-support/runtime-v2.mjs';
+import {createRuntimeFixture, onLstat, replaceDirectory} from './test-support/runtime-v2.mjs';
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` :
   value !== null && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
@@ -110,23 +110,6 @@ async function preparedWithProbe(t,extra=0) {
   t.after(()=>admissionLease.close());
   const bind=()=>store.bindEntryPair({repositoryRoot:f.root,kind:'session',selectedPair:pair,admissionLease});
   return {f,bind,release:path.join(f.root,'.jhw-runtime/releases',release.releaseId)};
-}
-// Runs callback while every lstat of an entry named `leaf` is counted, and calls act() just before the at-th one.
-function onLstat(leaf,at,act,callback) {
-  const original=fs.lstatSync;let seen=0;
-  fs.lstatSync=function(location,...args){
-    if(path.basename(String(location))===leaf&&++seen===at){fs.lstatSync=original;try{act();}finally{fs.lstatSync=patched;}}
-    return original.call(this,location,...args);
-  };
-  const patched=fs.lstatSync;
-  try{callback();return seen;}finally{fs.lstatSync=original;}
-}
-function replaceDirectory(target,outside,restore) {
-  const copy=`${outside}.copy`;const kept=`${outside}.kept`;
-  fs.cpSync(target,copy,{recursive:true,preserveTimestamps:true,verbatimSymlinks:true});
-  fs.chmodSync(copy,fs.statSync(target).mode&0o7777);
-  fs.renameSync(target,kept);fs.renameSync(copy,target);
-  if(restore){fs.renameSync(target,copy);fs.renameSync(kept,target);}
 }
 
 test('v2 root and invocation records preserve the selected pair and exact closed shape', async t => {

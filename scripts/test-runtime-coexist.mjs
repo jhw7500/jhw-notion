@@ -674,7 +674,7 @@ test('v2 publication aborts over-budget caller recheck before pointer rename',as
   write(f.root,'mcp-server/src/index.ts','export const generation="v2-budget";');const candidate=await f.prepare();
   const phase=async()=>{};phase.observe=value=>{if(value.phase==='publication_acquired'){const until=Date.now()+1050;while(Date.now()<until){}}};
   await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
-    argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase}),{code:'DEPLOY_SOURCE_CHANGED'});
+    argv:['--activate-compatible',candidate.releaseId],phaseRunner:phase}),{code:'DEPLOY_SOURCE_CHANGED',reason:'publication_time_limit'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
 });
 function slowPublication(milliseconds) {
@@ -710,14 +710,14 @@ test('v2 rollback that keeps a live session stays within the one-second publicat
   const client=startClient(t,f);await client.ready();snapshotConsumer(f,client.child.pid);
   const selected=readActivation({repositoryRoot:f.root});
   await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
-    argv:['--rollback'],phaseRunner:slowPublication(1050)}),{code:'DEPLOY_SOURCE_CHANGED'});
+    argv:['--rollback'],phaseRunner:slowPublication(1050)}),{code:'DEPLOY_SOURCE_CHANGED',reason:'publication_time_limit'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),selected);
 });
 test('stopped v2 activation still rejects publication longer than five seconds',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
   write(f.root,'mcp-server/src/control/worktree.ts','export const cleanupPolicy="over-budget";');const candidate=await f.prepare();
   await assert.rejects(runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,
-    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(5050)}),{code:'DEPLOY_SOURCE_CHANGED'});
+    argv:['--activate',candidate.releaseId],phaseRunner:slowPublication(5050)}),{code:'DEPLOY_SOURCE_CHANGED',reason:'publication_time_limit'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),before);
 });
 test('v2 rollback reconstructs a reclaimed predecessor generation from catalog source',async t=>{

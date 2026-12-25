@@ -303,6 +303,24 @@ process.stdout.write(JSON.stringify({fdEvidence,namedEvidence,releaseRoot:global
     compatibility(releaseId){return releaseCompatibility({repositoryRoot:root,releaseId});}};
 }
 
+// Runs callback while every lstat of an entry named `leaf` is counted, and calls act() just before the at-th one.
+export function onLstat(leaf,at,act,callback) {
+  const original=fs.lstatSync;let seen=0;
+  fs.lstatSync=function(location,...args){
+    if(path.basename(String(location))===leaf&&++seen===at){fs.lstatSync=original;try{act();}finally{fs.lstatSync=patched;}}
+    return original.call(this,location,...args);
+  };
+  const patched=fs.lstatSync;
+  try{callback();return seen;}finally{fs.lstatSync=original;}
+}
+export function replaceDirectory(target,outside,restore) {
+  const copy=`${outside}.copy`;const kept=`${outside}.kept`;
+  fs.cpSync(target,copy,{recursive:true,preserveTimestamps:true,verbatimSymlinks:true});
+  fs.chmodSync(copy,fs.statSync(target).mode&0o7777);
+  fs.renameSync(target,kept);fs.renameSync(copy,target);
+  if(restore){fs.renameSync(target,copy);fs.renameSync(kept,target);}
+}
+
 // The exported view omits invocations whose lease is not held, so cleanup checks also list every public record.
 export function assertNoBindingRecords(root) {
   assert.deepEqual(inspectSessionBindingsV2({repositoryRoot: root}), []);
