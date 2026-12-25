@@ -71,6 +71,27 @@ dependency 형식은 정확히 `blocked_by|observes|integrates:tsk-...`이며 �
 
 첫 편집 전에 `git submodule status`의 `-` 항목과 저장소 검사가 참조하는 git-ignored 입력을 확인해 기준선 조건을 보고한다. 서브모듈은 시험이나 변경에 실제로 필요할 때만 초기화하며, 단순히 `-` 항목이 있다는 이유로 초기화하지 않는다.
 
+Claude에서는 첫 편집 전과 재개 직후에 같은 대화를 연 창이 더 있는지도 확인한다. 같은 대화를 이어받은 두 터미널은 `assert-owner`를 모두 통과하므로 소유권 확인으로는 구분되지 않는다.
+
+<!-- task-lifecycle-contract: conversation-windows:begin -->
+```bash
+node -e '
+  const fs = require("node:fs"), path = require("node:path");
+  const session = process.env.CLAUDE_CODE_SESSION_ID;
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME, ".claude"), "sessions");
+  let windows = 0;
+  try {
+    windows = fs.readdirSync(dir).filter((file) => /^\d+\.json$/.test(file))
+      .map((file) => JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")))
+      .filter(({ pid, sessionId }) => sessionId === session && fs.existsSync(`/proc/${pid}`)).length;
+  } catch {}
+  console.log(`windows=${session && windows > 0 ? windows : "unknown"}`);
+'
+```
+<!-- task-lifecycle-contract: conversation-windows:end -->
+
+`windows=1`이면 이 창뿐이다. 2 이상이면 편집하지 말고 어느 창에서 작업할지 사용자에게 묻는다. `windows=unknown`이면 읽지 못한 기록이 있거나 이 창의 기록을 찾지 못한 것이다. 다른 창이 없다고 쓰지 않고 확인하지 못했다고 보고한다. 이 기록은 Claude Code의 문서화되지 않은 내부 파일이라 형식이 바뀔 수 있다. 다른 도구에는 같은 확인 방법이 없으므로, 첫 편집 전에 적어 둔 HEAD·`git status --porcelain`·reflog를 커밋과 push 직전에 다시 비교한다.
+
 ### Formal GitHub Issue
 
 사용자가 이슈 번호만 주면 현재 checkout의 GitHub origin과 번호로 canonical URL을 만들고 `gh issue view <number> --repo <owner>/<repo>`로 존재와 OPEN 상태를 확인한다. 부모 저장소와 서브모듈이 같은 번호를 가질 수 있으면 어느 저장소의 이슈인지 먼저 확인한다. Issue URL이 authority coordinate다. 서버가 verified repository token으로 current node ID, canonical URL, revision, `<owner>/<repo>#<number>` alias를 도출한다. 위 authorization gate 뒤에 **한 번만** 다음 formal start를 실행한다.
@@ -445,7 +466,7 @@ Claim은 release됐지만 exact host mapping만 남고 checkout은 사라졌다�
 
 exact `pending-remove`는 cleanup이 재개하는 상태다. active successor/cross-host/coordinate mismatch, dirty worktree, source checkout에 통합되지 않은 commit, `pending-create`, 또는 다른 generation의 ambiguous pending state에서만 멈춘다. 파일 삭제나 새 Claim으로 우회하지 않는다. cleanup은 worktree HEAD가 Task branch의 upstream 추적 ref(없으면 시작 기준 commit)보다 앞선 commit이 없거나 source checkout의 현재 attached branch에서 도달 가능하면 병합된 것으로 보고, commit 수와 무관하게 제거한다. remote에서만 병합되고 추적 ref가 사라졌다면 source checkout branch를 먼저 갱신해야 하며(별도 승인), local Task branch는 cleanup 뒤에도 남는다. `WORKTREE_UNPUSHED`는 이 cleanup 경로에서만 보인다 — 아직 병합되지 않았거나 source checkout이 detached인 것이므로, 병합과 checkout 상태를 확인하고 다시 실행한다. `task finish`는 이 코드를 표면화하지 않고 `worktree_removed: false`와 `cleanup_error`만 반환하므로, 사유를 알려면 위 cleanup을 실행한다.
 
-PR 머지 뒤 Task 정리가 끝나기 전에는 원격 Task head 브랜치를 삭제하지 않는다. 순서는 머지, completion-ready, finish 또는 승인된 exact cleanup, 원격 브랜치 삭제다. source checkout의 통합 판정을 유지하며, 서브모듈이 초기화됐다는 이유로 `git worktree remove --force`를 실행하거나 Registry cleanup을 우회하지 않는다.
+PR 머지 뒤 Task 정리가 끝나기 전에는 원격 Task head 브랜치를 삭제하지 않는다. 순서는 머지, completion-ready, finish 또는 승인된 exact cleanup, 원격 브랜치 삭제다. finish 전에 작업본에서 `git rev-list --count '@{upstream}..HEAD'`가 `0`인지 본다. upstream이 없거나 `0`이 아니면 finish가 `WORKTREE_CLEANUP_FAILED`로 작업본을 남길 수 있으므로, source checkout의 현재 branch가 머지 커밋을 포함하도록 먼저 갱신한다(별도 승인). source checkout의 통합 판정을 유지하며, 서브모듈이 초기화됐다는 이유로 `git worktree remove --force`를 실행하거나 Registry cleanup을 우회하지 않는다.
 
 닫힌 formal Issue의 최신 `handoff` 또는 `force-ended`에 `cleanup.target: matched`가 표시되면 위 `--action cleanup`으로 정리한다. 현재 GitHub Issue가 닫혀 있고, active Claim이 없어야 하며, exact released Claim과 mapping이 일치해야 한다. `handoff`는 기록된 HEAD가 source checkout의 attached branch에 통합돼 있어야 한다. HEAD를 저장하지 않은 `force-ended` 기록은 조회와 정리 시 작업본에서 관측한 HEAD로 통합 여부를 검증한다. 이동 뒤 재시도할 때도 보관본의 HEAD와 파일 상태를 다시 확인한다.
 
@@ -468,11 +489,23 @@ non-ancestor history를 정리할 때만 별도로 검토·보존한 private man
 
 ## raw Git 공유 경계
 
-push, PR, merge, deploy 각각의 직전에 실행한다.
+push, PR, merge, deploy 각각의 직전에 `JHW_CURRENT_TASK_ID`와 `JHW_CURRENT_CLAIM_ID`에 현재 좌표를 넣어 실행한다.
 
+<!-- task-lifecycle-contract: assert-owner:begin -->
 ```bash
-"$HOME/.local/bin/jhw-control-host" task assert-owner --task <tsk-id> --claim <current-claim-id>
+JHW_OWNER_ANSWER="$(
+"$HOME/.local/bin/jhw-control-host" task assert-owner --task "$JHW_CURRENT_TASK_ID" --claim "$JHW_CURRENT_CLAIM_ID"
+)" || exit $?
+JHW_OWNER_ANSWER="$JHW_OWNER_ANSWER" node -e '
+  let owned = false;
+  try { owned = JSON.parse(process.env.JHW_OWNER_ANSWER).result.owned === true; } catch {}
+  console.log(`owned=${owned}`);
+  process.exit(owned ? 0 : 1);
+' || exit $?
 ```
+<!-- task-lifecycle-contract: assert-owner:end -->
+
+`owned=true`이고 exit 0일 때만 통과다. nonzero exit, 빈 응답, 읽을 수 없는 응답, `owned: false`는 모두 실패다. 응답을 `jq -e`의 종료코드만으로 판정하지 않는다. jq 1.6은 입력이 비어 있으면 0을 낸다.
 
 이 확인은 raw Git을 통합 enforcement하지 않는 **advisory check**라서 확인 직후 승인된 takeover와 race할 수 있다. 안전을 보장하는 wrapper로 표현하지 않는다. 실패하면 공유 동작을 하지 않는다.
 

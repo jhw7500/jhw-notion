@@ -221,7 +221,7 @@ jhw_issue_validate_change_evidence_body() (
   printf '%s' "$body" >"$body_path" || return 1
   chmod 0600 "$validator_path" "$body_path" || return 1
   [[ -f "$validator_path" && ! -L "$validator_path" && -f "$body_path" && ! -L "$body_path" ]] || return 1
-  python3 "$validator_path" --kind issue --path "$body_path" --expected-version v1 --format json >/dev/null || {
+  python3 "$validator_path" --kind issue --path "$body_path" --expected-version v1 --format text >&2 || {
     echo "Issue body does not satisfy Change Evidence Contract v1" >&2
     return 2
   }
