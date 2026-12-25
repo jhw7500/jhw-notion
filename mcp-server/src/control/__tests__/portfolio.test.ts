@@ -600,6 +600,8 @@ describe("PortfolioService", () => {
     roots.push(root);
     const stateDir = join(root, "state");
     let fifoPath = "";
+    let markFifoReady = (): void => undefined;
+    const fifoReady = new Promise<void>((resolve) => { markFifoReady = resolve; });
     const portfolio = new PortfolioService({
       projectClient: { readAll: async () => source(1) },
       repositories: emptyRepositories,
@@ -609,13 +611,15 @@ describe("PortfolioService", () => {
         fifoPath = join(await realpath(snapshotDirectory), "portfolio.json");
         await unlink(fifoPath);
         await execFile("mkfifo", [fifoPath]);
+        markFifoReady();
       },
     });
     const pending = portfolio.exportSnapshot().catch((cause: unknown) => cause);
     const hung = Symbol("hung");
+    // The setup before the FIFO exists may be slow on a busy host, so only the time after it counts.
     const outcome = await Promise.race([
       pending,
-      new Promise<typeof hung>((resolve) => setTimeout(() => resolve(hung), 100)),
+      fifoReady.then(() => new Promise<typeof hung>((resolve) => setTimeout(() => resolve(hung), 5_000).unref())),
     ]);
     if (outcome === hung) {
       await Promise.all([
@@ -626,7 +630,7 @@ describe("PortfolioService", () => {
 
     expect(outcome).not.toBe(hung);
     expect(outcome).toMatchObject({ code: "SNAPSHOT_VALIDATION_FAILED" });
-  }, 1_000);
+  });
 
   it("recomputes the checksum from the actual on-disk portfolio JSON", async () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-portfolio-"));

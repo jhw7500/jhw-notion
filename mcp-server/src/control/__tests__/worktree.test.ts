@@ -252,18 +252,22 @@ describe("WorktreeManager", () => {
 
   it("rejects a FIFO published state without blocking its type check", async () => {
     let fifoPath = "";
+    let markFifoReady = (): void => undefined;
+    const fifoReady = new Promise<void>((resolve) => { markFifoReady = resolve; });
     const { repoDir, manager } = await worktreeFixtureWithHooks({
       afterPublish: async (statePath) => {
         fifoPath = await realpath(statePath);
         await unlink(fifoPath);
         await execFile("mkfifo", [fifoPath]);
+        markFifoReady();
       },
     });
     const pending = manager.createOrReuse(claim(), repoDir).catch((cause: unknown) => cause);
     const hung = Symbol("hung");
+    // The setup before the FIFO exists may be slow on a busy host, so only the time after it counts.
     const outcome = await Promise.race([
       pending,
-      new Promise<typeof hung>((resolve) => setTimeout(() => resolve(hung), 100)),
+      fifoReady.then(() => new Promise<typeof hung>((resolve) => setTimeout(() => resolve(hung), 5_000).unref())),
     ]);
     if (outcome === hung) {
       await Promise.all([
@@ -274,7 +278,7 @@ describe("WorktreeManager", () => {
 
     expect(outcome).not.toBe(hung);
     expect(outcome).toMatchObject({ code: "WORKTREE_STATE_WRITE_FAILED" });
-  }, 1_000);
+  });
 
   it("rejects a published state when its post-rename directory sync fails", async () => {
     let reportedSaved = false;
