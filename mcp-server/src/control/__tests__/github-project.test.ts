@@ -610,11 +610,11 @@ describe("GitHubProjectClient", () => {
     const oversized = { ...registration, objective: "가".repeat(4_096) };
     const draftCreations = (runner: QueuedGhRunner) =>
       runner.calls.filter((call) => call.args.join(" ").includes("addProjectV2DraftIssue"));
-    function register(runner: QueuedGhRunner, input: typeof registration, hints?: RegistrationHintPort) {
+    function register(runner: QueuedGhRunner, input: typeof registration, hints?: RegistrationHintPort, repositoryCount = 21) {
       return new PortfolioService({
         projectClient: client(runner, catalogFixture(), async () => undefined, hints),
         repositories: {
-          listRepositories: async () => Array.from({ length: 21 }, (_, index) => ({
+          listRepositories: async () => Array.from({ length: repositoryCount }, (_, index) => ({
             id: `repo-r${index}`, github_node_id: `R_${index}`, slug: `owner/repository-${index}`,
           })),
         },
@@ -627,12 +627,19 @@ describe("GitHubProjectClient", () => {
       return record;
     }
 
-    it("refuses it before anything is written to the GitHub Project", async () => {
+    it.each([
+      ["a long objective", oversized],
+      ["many long repository IDs", {
+        ...registration,
+        title: "제".repeat(256),
+        repo_ids: Array.from({ length: 64 }, (_, index) => `repo-${String(index).padStart(2, "0")}${"a".repeat(60)}`),
+      }],
+    ])("refuses it before anything is written to the GitHub Project: %s", async (_label, input) => {
       const runner = new QueuedGhRunner();
       runner.enqueue(projectPage({}), projectPage({}));
       const hints = new FakeHints();
 
-      await expect(register(runner, oversized, hints)).rejects.toMatchObject({ code: "PORTFOLIO_ITEM_TOO_LARGE" });
+      await expect(register(runner, input, hints)).rejects.toMatchObject({ code: "PORTFOLIO_ITEM_TOO_LARGE" });
       expect(draftCreations(runner)).toHaveLength(0);
       expect(mutations(runner)).toHaveLength(0);
       expect(hints.recorded).toEqual([]);
@@ -651,7 +658,7 @@ describe("GitHubProjectClient", () => {
       expect(mutations(runner)).toHaveLength(5);
     });
 
-    it("creates a Project that fits", async () => {
+    it.each([21, 100, 400])("creates a short Project beside %i Registry repositories", async (repositoryCount) => {
       const runner = new QueuedGhRunner();
       runner.enqueue(
         projectPage({}), projectPage({}), draftMutation(),
@@ -659,7 +666,7 @@ describe("GitHubProjectClient", () => {
         projectPage({ records: [registrationRecord("complete")] }),
       );
 
-      await expect(register(runner, registration)).resolves.toMatchObject({ project_item_id: "PVTI_1" });
+      await expect(register(runner, registration, undefined, repositoryCount)).resolves.toMatchObject({ project_item_id: "PVTI_1" });
       expect(draftCreations(runner)).toHaveLength(1);
     });
   });

@@ -312,16 +312,35 @@ function markdownPages(
   return pages;
 }
 
-/** Refuses a new Project that the first page could only show with a shortened objective. */
+/**
+ * Refuses a new Project that does not fit the first page beside the Registry
+ * repository summary. When even the smallest Project would not fit there, the
+ * summary is the cause: no edit to this Project helps, so it is not refused.
+ */
 function assertFitsFirstPage(input: RegisterProjectInput, repositories: readonly PortfolioRepositorySummary[]): void {
-  // GitHub assigns the IDs after creation, so reserve the longest ones the item schema accepts.
-  const item: ProjectSnapshotItem = {
-    ...input,
-    project_item_id: "x".repeat(256),
-    source_node_id: "x".repeat(128),
-    stale: true,
+  const fits = (project: RegisterProjectInput): boolean => {
+    // GitHub assigns the IDs after creation, so reserve the longest ones the item schema accepts.
+    const item: ProjectSnapshotItem = {
+      ...project,
+      project_item_id: "x".repeat(256),
+      source_node_id: "x".repeat(128),
+      stale: true,
+    };
+    try {
+      return boundedPages([item], repositories)[0]?.items[0] === item;
+    } catch (error) {
+      if (error instanceof ControlError) return false;
+      throw error;
+    }
   };
-  if (boundedPages([item], repositories)[0]?.items[0] !== item) {
+  const smallest: RegisterProjectInput = {
+    ...input,
+    title: "x",
+    objective: "x",
+    repo_ids: input.repo_ids.slice(0, 1),
+    fields: { ...input.fields, next_action: "wait:x" },
+  };
+  if (!fits(input) && fits(smallest)) {
     throw new ControlError("PORTFOLIO_ITEM_TOO_LARGE", "The Project does not fit one portfolio page", {
       project_id: input.project_id,
     });
