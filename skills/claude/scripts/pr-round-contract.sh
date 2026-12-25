@@ -287,13 +287,16 @@ jhw_pr_app_ledger() {
         if (existing && !(collected && reviewer === "codex" && !rechecks.has(id) &&
             originals.get(id).id > id && isUnanswered(existing) && isRecheckVerdict(verdict))) throw new Error("result conflict");
         if (existing && verdict.status === "CLEAN") {
-          // A +1 on the PR names no commit, so it may answer a later request or review of another snapshot.
+          // A +1 on the PR names no commit. Record a late clean answer only when Codex said that it reviewed this head.
           const { head, base_oid } = attempt.state;
-          const askedElsewhere = [...attempts].some(([other, { state }]) => other > id &&
-            (state.head !== head || state.base_oid !== base_oid));
-          const answeredElsewhere = allComments.some(item => item.id > id && item.actor === process.env.JHW_APP_CODEX_LOGIN &&
-            [...item.body.matchAll(/\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`/g)].some(match => !head.startsWith(match[1])));
-          if (askedElsewhere || answeredElsewhere) throw new Error("late clean answer may belong to another request");
+          const later = allComments.filter(item => item.id > id);
+          const confirmed = process.env.JHW_APP_HEAD_CONFIRMED === "true" ||
+            later.some(item => item.actor === process.env.JHW_APP_CODEX_LOGIN &&
+              [...item.body.matchAll(/\*\*Reviewed commit:\*\* `([0-9a-f]{7,40})`/g)].some(match => head.startsWith(match[1])));
+          // Codex never names the base, so a later request for another base leaves the answer open, whoever asked.
+          const otherBase = later.some(item =>
+            [...item.body.matchAll(/<!-- jhw-pr:review-request reviewer=codex head=[0-9a-f]{40} base=([0-9a-f]{40}) -->/g)].some(match => match[1] !== base_oid));
+          if (!confirmed || otherBase) throw new Error("late clean answer is not confirmed for this head and base");
         }
         const state = attempt.state;
         process.stdout.write(["CREATE", state.head, state.base_oid, state.diff_hash, state.snapshot,
@@ -668,6 +671,7 @@ _jhw_pr_record_app_review_result() {
   local -x JHW_APP_BLOCKING_COUNT="$blocking_count" JHW_APP_FINDING_DIGEST="$finding_digest"
   local -x JHW_APP_COLLECTED="$collected" JHW_APP_HEAD="${ROUND_HEAD:-}" JHW_APP_BASE="${ROUND_BASE_OID:-}"
   local -x JHW_APP_REQUESTED_AT="${SHIP_CODEX_REQUESTED_AT:-}" JHW_APP_CODEX_LOGIN="${SHIP_CODEX_LOGIN:-}"
+  local -x JHW_APP_HEAD_CONFIRMED="${SHIP_CODEX_HEAD_CONFIRMED:-false}"
   parsed="$(jhw_pr_app_ledger record <<<"$raw")" || return 1
   [[ "$parsed" != EXISTING && "$parsed" != LEGACY ]] || return 0
   if [[ "$parsed" == RECHECKED ]]; then
@@ -1397,6 +1401,7 @@ _ship_codex_signal_status() {
   SHIP_CODEX_BLOCKING_COUNT=0
   SHIP_CODEX_FINDING_BODIES=''
   SHIP_CODEX_FINDING_DIGEST=none
+  SHIP_CODEX_HEAD_CONFIRMED=false # a signal below is tied to this head or to this exact request
 
   if [[ "$SHIP_CODEX_TRIGGER_STATUS" != STARTED ]]; then
     SHIP_CODEX_REVIEW_STATUS="${SHIP_CODEX_TRIGGER_STATUS:-TRIGGER_FAILED}"
@@ -1507,6 +1512,7 @@ _ship_codex_signal_status() {
         fi
       fi
     fi
+    [[ "$outcome" == FAILED ]] || SHIP_CODEX_HEAD_CONFIRMED=true
     event_line="$(ship_codex_signal_event review "$review_id" "review:$review_id" "$occurred_at" "$outcome")" || {
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return;
     }
@@ -1563,6 +1569,7 @@ _ship_codex_signal_status() {
     else
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return
     fi
+    [[ "$outcome" == FAILED ]] || SHIP_CODEX_HEAD_CONFIRMED=true
     event_line="$(ship_codex_signal_event "$source" "$safe_id" "$group" "$occurred_at" "$outcome")" || {
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return;
     }
@@ -1610,6 +1617,7 @@ _ship_codex_signal_status() {
     [[ "$reaction_id" =~ ^[1-9][0-9]*$ ]] || {
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return;
     }
+    [[ "$outcome" != CLEAN ]] || SHIP_CODEX_HEAD_CONFIRMED=true
     event_line="$(ship_codex_signal_event comment_reaction "$reaction_id" "comment_reaction:$reaction_id" "$occurred_at" "$outcome")" || {
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return;
     }

@@ -1524,8 +1524,8 @@ async function main() {
   assert.match(codexUsageLimitPolicyText, /`TIMEOUT` 뒤[\s\S]{0,200}같은 요청[\s\S]{0,200}새 요청 없이/,
     "the policy must say how an answer that arrives after a timeout is judged");
   for (const [label, text] of [["skill", prText], ["policy", codexUsageLimitPolicyText]]) {
-    assert.match(text, /다른 HEAD나 base로 낸 Codex\s+요청[\s\S]{0,120}다른 커밋을 검토했다는 Codex의 답[\s\S]{0,120}`CLEAN`으로 바꾸지 않는다/,
-      `the ${label} must say when a late answer is refused`);
+    assert.match(text, /그 요청 뒤에 Codex가 이 HEAD를 검토했다고\s+밝혔을 때만[\s\S]{0,400}다른 base로 요청했으면[\s\S]{0,60}기록하지 않는다/,
+      `the ${label} must say when a late answer is accepted`);
   }
   assert.match(prText, /docs\/pr-codex-usage-limit-policy\.md/,
     "the canonical PR skill must link the Codex usage-limit policy");
@@ -8140,8 +8140,9 @@ async function main() {
         `${name}: the timeout receipt must stay as it was written`);
       assert.equal(appBudgetResultState(answered.state.issueComments.at(-1)).supersedes_comment_id, original.id, name);
 
+      // Evidence that an earlier collector run left in this shell must not make a verdict recorded by hand acceptable.
       const byHand = await runResult(timedOut.state,
-        `jhw_pr_record_app_review_result codex ${lateAttempt.id} CLEAN none 0 none`, afterDeadline);
+        `SHIP_CODEX_HEAD_CONFIRMED=true; jhw_pr_record_app_review_result codex ${lateAttempt.id} CLEAN none 0 none`, afterDeadline);
       assert.notEqual(byHand.code, 0, `${name}: only the collector may replace a timeout`);
       assert.equal(latePosts(byHand), 0, name);
 
@@ -8160,31 +8161,43 @@ async function main() {
     assert.notEqual(lateBlocker.code, 0);
     assert.equal(lateBlocker.state.prMerged, false, "a late blocker must keep the merge closed");
 
-    // A +1 on the PR names no commit, so it must not close an older request once Codex was asked about, or answered for, another snapshot.
+    // A +1 on the PR names no commit, so a late clean answer counts only when Codex said that it reviewed this head on this base.
     const rootClean = { ...lateClean, id: 7698 };
-    const laterRequest = (scope) => ({
+    const laterRequest = (scope, actor = "jhw7500") => ({
       ...appBudgetAttempt(98, { id: 10700, diffHash: "e".repeat(64), snapshot: "f".repeat(64), ...scope }),
-      createdAt: "2026-08-29T00:27:00Z",
+      createdAt: "2026-08-29T00:27:00Z", actor,
     });
-    const laterAnswer = (commit) => ({
-      id: 10701, actor: "chatgpt-codex-connector[bot]", createdAt: "2026-08-29T00:28:55Z",
+    const laterAnswer = (commit, { id = 10701, actor = "chatgpt-codex-connector[bot]" } = {}) => ({
+      id, actor, createdAt: "2026-08-29T00:28:55Z",
       body: `<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${commit.slice(0, 10)}\``,
     });
+    const lateReview = (commitId) => ({
+      id: 7798, actor: "chatgpt-codex-connector[bot]", commitId, submittedAt: "2026-08-29T00:29:00Z", state: "COMMENTED", body: "**P2** a small note",
+    });
+    const lateInline = { id: 7898, actor: "chatgpt-codex-connector[bot]", createdAt: "2026-08-29T00:29:00Z",
+      commitId: currentHead, originalCommitId: currentHead, body: "**P2** a small note" };
     const collectedLookupFailure = await run(
       baseState({ prHead: currentHead, nextId: 10600, issueComments: [lateAttempt], failEndpoints: ["/pulls/42/reviews?"] }),
       collectLate, afterDeadline);
     assert.equal(collectedLookupFailure.stdout, "status=FAILED reason=signal_lookup_failed\n");
     for (const [first, recorded] of [["timeout", collectedTimeout], ["lookup failure", collectedLookupFailure]]) {
-      for (const [name, later, accepted] of [
-        ["no later request or answer", [], true],
+      for (const [name, later, accepted, signals = { issueReactions: [rootClean] }] of [
         ["Codex named this commit", [laterAnswer(currentHead)], true],
-        ["another head was requested later", [laterRequest({ head: oldHead })], false],
-        ["another base was requested later", [laterRequest({ head: currentHead, baseOid: oldBaseOid })], false],
+        ["another head was requested, but Codex named this commit", [laterRequest({ head: oldHead }), laterAnswer(currentHead)], true],
+        ["Codex reviewed this commit without a blocker", [], true, { reviews: [lateReview(currentHead)] }],
+        ["Codex left a comment on this commit without a blocker", [], true, { pullComments: [lateInline] }],
+        ["the +1 stands alone", [], false],
+        ["the +1 stands alone after a request of another account", [laterRequest({ head: oldHead }, "someone")], false],
         ["Codex named another commit", [laterAnswer(oldHead)], false],
+        ["Codex reviewed another commit", [], false, { issueReactions: [rootClean], reviews: [lateReview(oldHead)] }],
+        ["another account named this commit", [laterAnswer(currentHead, { actor: "someone" })], false],
+        ["Codex named this commit before the request", [laterAnswer(currentHead, { id: lateAttempt.id - 1 })], false],
+        ["another base was requested", [laterRequest({ head: currentHead, baseOid: oldBaseOid }), laterAnswer(currentHead)], false],
+        ["another account requested another base", [laterRequest({ head: currentHead, baseOid: oldBaseOid }, "someone"), laterAnswer(currentHead)], false],
       ]) {
         const label = `${first}: ${name}`;
         const late = await runResult({
-          ...recorded.state, failEndpoints: [], issueReactions: [rootClean],
+          ...recorded.state, failEndpoints: [], ...signals,
           issueComments: [...recorded.state.issueComments, ...later],
         }, lateBudgetAndMerge, afterDeadline);
         assert.equal(late.state.prMerged, accepted, `${label}: ${late.stdout} ${late.stderr.slice(-300)}`);
