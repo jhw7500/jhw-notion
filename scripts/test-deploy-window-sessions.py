@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -19,6 +20,7 @@ import unittest
 DRIVER = Path(__file__).with_name("jhw-deploy.sh").read_text()
 HELPER = DRIVER.split("read -r -d '' HELPER <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
 STALE_FUNCTION = "find_stale_creating() {" + DRIVER.split("find_stale_creating() {", 1)[1].split("\n}", 1)[0] + "\n}"
+INSPECT_FUNCTION = "inspect_v2() {" + DRIVER.split("inspect_v2() {", 1)[1].split("\n}", 1)[0] + "\n}"
 
 
 class DeploymentSessions(unittest.TestCase):
@@ -209,17 +211,69 @@ export function inspectSessionBindingsV2() {
             return directory
 
         stale, active, complete, extra, recent = map(creating, range(1, 6))
-        self.child(active / "lease")
+        holder = self.child(active / "lease")
         (complete / "manifest.json").touch()
         (extra / "extra").touch()
         old = time.time() - 1200
         for directory in (stale, active, complete, extra):
             os.utime(directory, (old, old))
-        output = subprocess.check_output(
+        rows = {rel: (state, detail) for state, rel, detail in (row.split(" ", 2) for row in self.candidates())}
+        self.assertEqual({rel.rsplit("-", 1)[1][0]: state for rel, (state, _) in rows.items()},
+                         {"1": "ok", "2": "no", "4": "no", "5": "no"})  # 3 has a manifest, so the scan judges it
+        for directory, reason in ((active, f"사용 중인 프로세스가 있음: {holder.pid}"), (extra, "예상하지 못한 파일이 있음"),
+                                  (recent, "생긴 지 10분이 지나지 않음")):
+            self.assertIn(reason, rows["sessions/" + directory.name][1])
+
+    def candidates(self, **env):
+        return subprocess.check_output(
             ["bash", "-c", STALE_FUNCTION + "\nfind_stale_creating"],
-            env={**os.environ, "A": str(self.checkout)}, text=True,
-        )
-        self.assertEqual([row.split()[0] for row in output.splitlines()], ["sessions/" + stale.name])
+            env={**os.environ, "A": str(self.checkout), **env}, text=True,
+        ).splitlines()
+
+    def interrupted_session(self):
+        record = self.sessions / (".creating.s-" + "c" * 32)
+        record.mkdir(mode=0o700)
+        (record / "lease").touch(mode=0o600)
+        os.utime(record, (time.time() - 1200,) * 2)
+        return record
+
+    def test_quarantine_waits_for_a_call_that_holds_the_index(self):
+        record = self.interrupted_session()
+        with self.index.open() as index:
+            fcntl.flock(index, fcntl.LOCK_EX)
+            release = threading.Timer(0.6, fcntl.flock, (index, fcntl.LOCK_UN))
+            release.start()
+            rows = self.candidates()
+            release.join()
+        self.assertEqual([row.split()[:2] for row in rows], [["ok", "sessions/" + record.name]])
+
+    def test_quarantine_never_holds_the_index_longer_than_a_call_waits(self):
+        # A new call gives up after BIND_INDEX_WAIT_NS (1.5 s), so a stuck fuser must not keep the index.
+        record = self.interrupted_session()
+        tools = self.checkout / "bin"
+        tools.mkdir()
+        (tools / "fuser").write_text(f"#!/bin/sh\ntouch '{self.checkout}/started'\nexec sleep 20\n")
+        (tools / "fuser").chmod(0o755)
+        with subprocess.Popen(["bash", "-c", STALE_FUNCTION + "\nfind_stale_creating"], text=True, stdout=subprocess.PIPE,
+                              env={**os.environ, "A": str(self.checkout), "PATH": f"{tools}:{os.environ['PATH']}"}) as search:
+            while not (self.checkout / "started").exists():
+                self.assertIsNone(search.poll())
+                time.sleep(0.005)
+            begun = time.monotonic()
+            with self.index.open() as index:
+                fcntl.flock(index, fcntl.LOCK_EX)
+            self.assertLess(time.monotonic() - begun, 1.5)
+            self.assertIn("lease를 확인하지 못함", search.communicate()[0])
+        self.assertTrue(record.exists())
+
+    def test_session_check_yields_the_index_only_while_sessions_stay_open(self):
+        (self.checkout / "scripts/runtime-store.mjs").write_text(
+            "export const inspectSessionBindingsV2 = ({yieldIndex}) =>"
+            " yieldIndex ? [{kind: 'invocation', parentBinding: null}] : [];\n")
+        for mode, expected in (("compatible", "OK 1"), ("stopped", "OK 0")):
+            output = subprocess.check_output(["bash", "-c", INSPECT_FUNCTION + "\ninspect_v2"], text=True,
+                                             env={**os.environ, "A": str(self.checkout), "MODE": mode})
+            self.assertEqual(output.strip(), expected)
 
     def test_driver_stops_when_approval_is_stale(self):
         record = self.sessions / (".creating.s-" + "b" * 32)
