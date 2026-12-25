@@ -907,7 +907,10 @@ export class GitHubProjectClient {
     }
   }
 
-  async registerProject(rawInput: RegisterProjectInput): Promise<ProjectRecordLink> {
+  async registerProject(
+    rawInput: RegisterProjectInput,
+    beforeCreate?: (input: RegisterProjectInput) => Promise<void>,
+  ): Promise<ProjectRecordLink> {
     this.assertContentSafe(rawInput);
     const input = RegisterProjectInputSchema.safeParse(rawInput);
     if (!input.success) throw new ControlError("INVALID_PROJECT_REGISTRATION", "Project registration input is invalid");
@@ -935,6 +938,7 @@ export class GitHubProjectClient {
       sourceNodeId = match.content.id;
       updates = missingRegistrationFields(match.node, structure, input.data.fields);
     } else {
+      await beforeCreate?.(input.data);
       const created = await this.createDraft(structure, input.data);
       itemId = created.itemId;
       sourceNodeId = created.content.id;
