@@ -6,10 +6,11 @@ import {test} from 'node:test';
 import * as store from './runtime-store.mjs';
 import {acquireLease} from './runtime-safety.mjs';
 import {observeCompatiblePairDeployment} from './runtime-deploy.mjs';
-import {createRuntimeFixture} from './test-support/runtime-v2.mjs';
+import {createRuntimeFixture, onLstat, replaceDirectory} from './test-support/runtime-v2.mjs';
 
-async function prepared(t, {reuse = false} = {}) {
+async function prepared(t, {reuse = false, write = () => {}} = {}) {
   const f = await createRuntimeFixture(t);
+  write(f);
   const releaseA = await f.prepare();
   let deployLease = acquireLease(path.join(f.root,'.jhw-runtime/deploy.lock'));
   t.after(() => deployLease?.close());
@@ -95,12 +96,60 @@ test('v2 publication rejects mutation after complete validation', async t => {
     assert.throws(() => store.revalidateRuntimeEvidence(state.evidence), {code:'DEPLOY_SOURCE_CHANGED'});
     const lease=publicationLease(state.f.root);
     try {
+      // A changed file must not look like a publication that ran out of time.
       assert.throws(() => store.publishPreparedActivation({...state,repositoryRoot:state.f.root,
-        publicationLease:lease}), {code:'DEPLOY_SOURCE_CHANGED'});
+        publicationLease:lease}), error => error.code==='DEPLOY_SOURCE_CHANGED' && error.reason===undefined);
     } finally { lease.close(); }
     assert.deepEqual(store.readActivation({repositoryRoot:state.f.root}),before);
   });
 });
+
+const probeFile = 'mcp-server/src/probe/deep/item.ts';
+test('the publication recheck checks the path above a release a fixed number of times', async t => {
+  const count = async extra => {
+    const {f,evidence} = await prepared(t,{write:f => {
+      f.write(probeFile,'export const probe = 1;\n');
+      for(let index=0;index<extra;index++)f.write(`mcp-server/src/extra/d-${index%8}/item-${index}.ts`,'export const extra = 1;\n');
+    }});
+    return onLstat(path.basename(f.root),0,()=>{},()=>store.revalidateRuntimeEvidence(evidence));
+  };
+  const small=await count(0);const large=await count(64);
+  assert.ok(small>0);
+  assert.equal(large,small,`64 more files changed the checks of the repository root from ${small} to ${large}`);
+});
+
+// The last check of `deep` is its closing check: by then every file has been compared.
+for(const [phase,leaf] of [['the file comparison','item.ts'],['the closing check','deep']])
+  test(`the publication recheck rejects a directory replaced, or replaced and restored, during ${phase}`, async t => {
+    const {f,pair}=await prepared(t,{write:f=>f.write(probeFile,'export const probe = 1;\n')});
+    const release=path.join(f.root,'.jhw-runtime/releases',pair.releaseId);
+    const recheck=(at,act)=>{
+      const evidence=store.prepareRuntimeEvidence({repositoryRoot:f.root,pairs:[pair]});
+      try{return onLstat(leaf,at,act,()=>store.revalidateRuntimeEvidence(evidence));}finally{evidence.close();}
+    };
+    const last=recheck(0,()=>{});assert.ok(last>0);
+    for(const [index,relative] of ['mcp-server/src/probe/deep','mcp-server/src/probe','mcp-server/src','mcp-server',''].entries())
+      for(const restore of [false,true])await t.test(`${restore?'restored':'replaced'} ${relative||'release'}`,()=>{
+        const target=path.join(release,relative);const outside=path.join(f.root,`outside-${index}-${restore}`);let fired=false;
+        try{
+          assert.throws(()=>recheck(last,()=>{fired=true;replaceDirectory(target,outside,restore);}),{code:'DEPLOY_SOURCE_CHANGED'});
+          assert.equal(fired,true);
+        }finally{if(fired&&!restore){fs.renameSync(target,`${outside}.copy`);fs.renameSync(`${outside}.kept`,target);}}
+      });
+    assert.equal(recheck(0,()=>{}),last);
+  });
+for(const [name,before] of [['replaced during the recheck',false],['replaced before the recheck',true]])
+  test(`the publication recheck rejects a releases directory ${name}`, async t => {
+    const {f,evidence}=await prepared(t,{write:f=>f.write(probeFile,'export const probe = 1;\n')});
+    const releases=path.join(f.root,'.jhw-runtime/releases');const outside=path.join(f.root,'outside');let fired=false;
+    const restore=()=>{fs.renameSync(releases,`${outside}.copy`);fs.renameSync(`${outside}.kept`,releases);};
+    if(before)replaceDirectory(releases,outside,false);
+    assert.throws(()=>onLstat('item.ts',1,()=>{fired=true;if(before)restore();else replaceDirectory(releases,outside,false);},
+      ()=>store.revalidateRuntimeEvidence(evidence)),{code:'DEPLOY_SOURCE_CHANGED'});
+    // The swap that was there from the start is refused before any file is compared.
+    assert.equal(fired,!before);
+    restore();
+  });
 
 test('prepared evidence is opaque, live, repository-bound, and pair-bound', async t => {
   const state=await prepared(t);
@@ -215,7 +264,7 @@ test('the longer publication budget requires a live issued exclusive admission l
     const attempt=()=>publish(state,publication,held?admission:null,elapsedNs);
     try{
       if(published)assert.equal(attempt().activationId,state.destination.activationId);
-      else assert.throws(attempt,{code:'DEPLOY_SOURCE_CHANGED'});
+      else assert.throws(attempt,{code:'DEPLOY_SOURCE_CHANGED',reason:'publication_time_limit'});
     }finally{publication.close();admission.close();}
     assert.equal(store.readActivation({repositoryRoot:state.f.root})?.activationId,
       published?state.destination.activationId:state.expectedCurrent?.activationId);

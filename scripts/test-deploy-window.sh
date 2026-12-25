@@ -167,6 +167,17 @@ FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_CONSUMERS_
 if grep -q '오래 열려 있던 세션을 닫고' "$fixture/output"; then exit 1; fi
 echo '3개 호환 배포 안내 분기 통과'
 
+# 게시 구간의 시간 초과는 파일이 바뀐 거부와 코드가 같으므로 reason이 있을 때만 다시 실행하라고 안내한다.
+for mode in compatible stopped; do
+  FIXTURE_LINK_MODE=$mode FIXTURE_RESULT='{"error":{"code":"DEPLOY_SOURCE_CHANGED","reason":"publication_time_limit"}}' \
+    check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
+  grep -q '서버가 한가할 때 같은 명령을 다시 실행' "$fixture/output"
+done
+FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_SOURCE_CHANGED"}}' \
+  check_link_verdict 1 1 "$old_rel" "$old_rel" skills/claude missing 0
+if grep -q '서버가 한가할 때' "$fixture/output"; then exit 1; fi
+echo '3개 게시 시간 초과 안내 분기 통과'
+
 # 등록하다가 끊긴 기록이 있으면 호환 배포도 활성화를 묻기 전에 격리를 묻는다. 기록 폴더와 격리 도구는 실제 것을 쓴다.
 group="b-$(printf '1%.0s' {1..64})"
 records="$PWD/.jhw-runtime/v2/invocations/$group"

@@ -211,13 +211,15 @@ function closeEvidenceTree(tree) {
   }
 }
 
+// Every directory stays open, so its own link is proved once at the end instead of the whole chain for every file.
 function revalidateEvidenceTree(tree) {
+  const top = tree.directories[0];
+  top.verify();
   for (const record of tree.records) {
     if (record.type === 'directory') {
       if (!same(record.stat,fs.fstatSync(record.directory.fd,{bigint:true})) ||
           record.parent !== null && !same(record.stat,fs.lstatSync(record.parent.at(record.name),{bigint:true})) ||
           canonical(record.children) !== canonical(names(record.directory))) fail('DEPLOY_SOURCE_CHANGED');
-      record.directory.verify();
       continue;
     }
     const current = fs.lstatSync(record.parent.at(record.name),{bigint:true});
@@ -225,8 +227,10 @@ function revalidateEvidenceTree(tree) {
     if (record.type === 'symlink' && fs.readlinkSync(record.parent.at(record.name)) !== record.target) {
       fail('DEPLOY_SOURCE_CHANGED');
     }
-    record.parent.verify();
   }
+  // Children first: replacing a directory that was already left changes the times of its parent, which is left later.
+  for (const record of [...tree.records].reverse()) if (record.type === 'directory') record.directory.leave(record.stat);
+  top.verify();
 }
 
 function captureEvidenceFile(directory,name,limit=MAX_FILE) {
@@ -1969,6 +1973,9 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
   const now=process.hrtime.bigint();
   if(publicationStartedNs!==null&&(typeof publicationStartedNs!=='bigint'||publicationStartedNs>now))fail('DEPLOY_ACTIVATION_INVALID');
   const started=publicationStartedNs??now;
+  const withinLimit=()=>{
+    if(process.hrtime.bigint()-started>limit)throw new DeploymentError('DEPLOY_SOURCE_CHANGED','publication_time_limit');
+  };
   let root;let runtime;let temporary;let created=false;let durableWitness;let intentAttempted=false;
   try{
     root=new Directory(repositoryRoot);runtime=root.child('.jhw-runtime',false,true);
@@ -1983,7 +1990,7 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
       revalidateEvidenceSnapshot(activation,prepared.activationSnapshot);
     }finally{activation?.close();originActivation?.close();legacyActivations?.close();activations?.close();v2?.close();}
     revalidateRuntimeEvidence(evidence);
-    if(process.hrtime.bigint()-started>limit)fail('DEPLOY_SOURCE_CHANGED');
+    withinLimit();
     temporary=`.current.${randomBytes(16).toString('hex')}`;
     fs.symlinkSync(`v2/activations/${destination.activationId}`,runtime.at(temporary));created=true;
     runtime.verify();
@@ -1991,7 +1998,7 @@ export function publishPreparedActivation({repositoryRoot,destination,expectedCu
     if(journalDirectory!==null){if(prepared.originProof===undefined)fail('DEPLOY_ACTIVATION_INVALID');durableWitness=preparePointerWitness({repositoryRoot,runtime,journalDirectory,temporary,destination,
       originProof:prepared.originProof,destinationProof:prepared.destinationProof});
     }
-    if(process.hrtime.bigint()-started>limit)fail('DEPLOY_SOURCE_CHANGED');
+    withinLimit();
     intentAttempted=true;
     const intentResult=onPointerIntent?.(destination,durableWitness?Object.freeze({witness:durableWitness.descriptor}):undefined);
     if(intentResult!==null && (typeof intentResult==='object'||typeof intentResult==='function') &&
