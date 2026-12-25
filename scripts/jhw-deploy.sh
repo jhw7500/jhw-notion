@@ -68,6 +68,7 @@ QDIR="$HOME/jhw-deploy-quarantine/$STAMP"  # 중단된 등록 잔여물을 지�
 TMP=$(mktemp -d) || exit 1
 # tee -i: Ctrl-C에 tee가 같이 죽으면 restore의 출력이 끊긴 파이프에 막혀 재시작이 중간에 멈춘다.
 exec > >(tee -ia "/proc/self/fd/$log_fd") 2>&1
+TEE_PID=$!
 
 DAEMON_STOPPED=0
 MEM_STOPPED=0
@@ -320,6 +321,13 @@ restore() {
   else
     say "$VERDICT"
   fi
+  # 이 셸과 함께 터미널이 닫히면(예: script -c) tee가 아직 쓰지 못한 줄은 화면과 로그에서 사라진다. 파이프를 닫고
+  # tee가 끝나기를 기다린다. 화면이 멈췄거나 파이프를 쥔 자식이 남으면 끝나지 않으므로 5초까지만 기다린다.
+  exec >/dev/null 2>&1
+  for _ in {1..50}; do
+    kill -0 "${TEE_PID:-}" 2>/dev/null || break
+    sleep 0.1
+  done
   exit "$rc"
 }
 trap restore EXIT
