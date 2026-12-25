@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ControlError } from "../errors.js";
 import { GitHubProjectClient, type GitHubRunner, type RegistrationRecordWarning } from "../github-project.js";
+import { PortfolioService } from "../portfolio.js";
 import { RegistrationHintStore, type RegistrationHint, type RegistrationHintPort } from "../registration-hint.js";
 import type { ProjectOperationalFields } from "../schemas.js";
 import { createSensitiveDataPolicy } from "../sensitive-data.js";
@@ -603,6 +604,71 @@ describe("GitHubProjectClient", () => {
     // Resolving the record exactly is what removes the wait, not a guess.
     expect(pauses).toEqual([]);
     expect(mutations(runner)).toHaveLength(5);
+  });
+
+  describe("registering a Project that one portfolio page cannot show", () => {
+    const oversized = { ...registration, objective: "가".repeat(4_096) };
+    const draftCreations = (runner: QueuedGhRunner) =>
+      runner.calls.filter((call) => call.args.join(" ").includes("addProjectV2DraftIssue"));
+    function register(runner: QueuedGhRunner, input: typeof registration, hints?: RegistrationHintPort, repositoryCount = 21) {
+      return new PortfolioService({
+        projectClient: client(runner, catalogFixture(), async () => undefined, hints),
+        repositories: {
+          listRepositories: async () => Array.from({ length: repositoryCount }, (_, index) => ({
+            id: `repo-r${index}`, github_node_id: `R_${index}`, slug: `owner/repository-${index}`,
+          })),
+        },
+        stateDir: "/unused",
+      }).registerProject(input);
+    }
+    function recordFor(input: typeof registration, fields: "empty" | "complete") {
+      const record = registrationRecord(fields);
+      record.content.body = JSON.stringify({ id: input.project_id, objective: input.objective, repositories: input.repo_ids });
+      return record;
+    }
+
+    it.each([
+      ["a long objective", oversized],
+      ["many long repository IDs", {
+        ...registration,
+        title: "제".repeat(256),
+        repo_ids: Array.from({ length: 64 }, (_, index) => `repo-${String(index).padStart(2, "0")}${"a".repeat(60)}`),
+      }],
+    ])("refuses it before anything is written to the GitHub Project: %s", async (_label, input) => {
+      const runner = new QueuedGhRunner();
+      runner.enqueue(projectPage({}), projectPage({}));
+      const hints = new FakeHints();
+
+      await expect(register(runner, input, hints)).rejects.toMatchObject({ code: "PORTFOLIO_ITEM_TOO_LARGE" });
+      expect(draftCreations(runner)).toHaveLength(0);
+      expect(mutations(runner)).toHaveLength(0);
+      expect(hints.recorded).toEqual([]);
+    });
+
+    it("still finishes a registration whose record already exists", async () => {
+      const runner = new QueuedGhRunner();
+      runner.enqueue(
+        projectPage({ records: [recordFor(oversized, "empty")] }),
+        fieldMutation, fieldMutation, fieldMutation, fieldMutation, fieldMutation,
+        projectPage({ records: [recordFor(oversized, "complete")] }),
+      );
+
+      await expect(register(runner, oversized)).resolves.toMatchObject({ project_item_id: "PVTI_1" });
+      expect(draftCreations(runner)).toHaveLength(0);
+      expect(mutations(runner)).toHaveLength(5);
+    });
+
+    it.each([21, 100, 400])("creates a short Project beside %i Registry repositories", async (repositoryCount) => {
+      const runner = new QueuedGhRunner();
+      runner.enqueue(
+        projectPage({}), projectPage({}), draftMutation(),
+        fieldMutation, fieldMutation, fieldMutation, fieldMutation, fieldMutation,
+        projectPage({ records: [registrationRecord("complete")] }),
+      );
+
+      await expect(register(runner, registration, undefined, repositoryCount)).resolves.toMatchObject({ project_item_id: "PVTI_1" });
+      expect(draftCreations(runner)).toHaveLength(1);
+    });
   });
 
   it("records where the record is on every path, including a reused one", async () => {

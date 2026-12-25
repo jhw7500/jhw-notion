@@ -430,6 +430,91 @@ describe("PortfolioService", () => {
     expect(Buffer.byteLength(`${JSON.stringify({ command: "portfolio status", result: first })}\n`)).toBeLessThanOrEqual(12 * 1024);
   });
 
+  describe("a project that cannot fit one page by itself", () => {
+    const registry = (count: number) => ({
+      listRepositories: async () => Array.from({ length: count }, (_, index) => ({
+        id: `repo-r${index}`,
+        github_node_id: `R_${index}`,
+        slug: `jhw7500/repository-${index}`,
+      })),
+    });
+    function service(objectives: string[], repositoryCount: number, stateDir = "/unused") {
+      const large = source(objectives.length);
+      large.items = large.items.map((entry, index) => ({ ...entry, objective: objectives[index] as string }));
+      return new PortfolioService({
+        projectClient: { readAll: async () => large },
+        repositories: registry(repositoryCount),
+        stateDir,
+        now: () => new Date("2026-08-13T12:34:56.000Z"),
+      });
+    }
+    const row = (markdown: string, projectId: string) =>
+      markdown.split("\n").find((line) => line.startsWith(`${projectId} | `)) ?? "";
+
+    it.each([
+      ["three-byte text", "가".repeat(4_096), "가".repeat(200)],
+      ["escaped table separators", "|".repeat(4_096), "|".repeat(200)],
+      ["surrogate pairs", `a${"😀".repeat(2_047)}`, `a${"😀".repeat(199)}`],
+    ])("lists every project and shortens only the oversized objective: %s", async (_label, oversized, kept) => {
+      const output = await service([oversized, "Short objective"], 21).status();
+
+      expect(output.items.map((entry) => entry.project_id)).toEqual(["prj-project-1", "prj-project-2"]);
+      expect(output.items[0]?.objective).toBe(`${kept}… [shortened to fit one page]`);
+      expect(output.items[1]?.objective).toBe("Short objective");
+      expect(row(output.markdown, "prj-project-1")).toMatch(/ \| SHORTENED$/);
+      expect(row(output.markdown, "prj-project-2")).toMatch(/ \| $/);
+      // The host launcher rejects a page that carries half a character or an unknown field.
+      expect(output.items[0]?.objective).not.toMatch(/\p{Surrogate}/u);
+      expect(BoundedPortfolioPayloadSchema.safeParse(output).success).toBe(true);
+      expect(Buffer.byteLength(`${JSON.stringify({ command: "portfolio status", result: output })}\n`)).toBeLessThanOrEqual(12 * 1024);
+    });
+
+    it("marks an oversized project that is also stale with both warnings", async () => {
+      const large = source(1);
+      large.items = [{ ...item(1), objective: "가".repeat(4_096), stale: true }];
+      const output = await new PortfolioService({ projectClient: { readAll: async () => large }, repositories: registry(21), stateDir: "/unused" }).status();
+
+      expect(row(output.markdown, "prj-project-1")).toMatch(/ \| STALE, SHORTENED$/);
+    });
+
+    it("shortens a stored objective once the growing repository summary leaves no room for it", async () => {
+      const objective = "a".repeat(4_096);
+
+      expect((await service([objective], 21).status()).items[0]?.objective).toBe(objective);
+      expect((await service([objective], 60).status()).items[0]?.objective).toBe(`${"a".repeat(200)}… [shortened to fit one page]`);
+    });
+
+    it("keeps an objective that fits the page it lands on", async () => {
+      // Too large beside the first page's repository table, but not on a later page.
+      const objective = "가".repeat(1_500);
+      const portfolio = service([objective, objective], 21);
+
+      expect((await portfolio.status()).items[0]?.objective).toContain("[shortened to fit one page]");
+      expect((await portfolio.status(undefined, "page-2")).items.map((entry) => entry.objective)).toEqual([objective]);
+    });
+
+    it("still fails closed when even a short project does not fit beside the repository summary", async () => {
+      await expect(service(["Short objective"], 100).status()).rejects.toMatchObject({ code: "PORTFOLIO_ITEM_TOO_LARGE" });
+      await expect(service(["가".repeat(4_096)], 100).status()).rejects.toMatchObject({ code: "PORTFOLIO_ITEM_TOO_LARGE" });
+    });
+
+    it("exports a shortened Markdown row beside the full objective in the JSON snapshot", async () => {
+      const root = await mkdtemp(join(tmpdir(), "jhw-portfolio-"));
+      roots.push(root);
+      const stateDir = join(root, "state");
+      const objective = "가".repeat(4_096);
+
+      const exported = await service([objective, "Short objective"], 21, stateDir).exportSnapshot();
+
+      const json = JSON.parse(await readFile(join(stateDir, "snapshots", exported.jsonPath), "utf8"));
+      expect(json.items.map((entry: { objective: string }) => entry.objective)).toEqual([objective, "Short objective"]);
+      const markdown = await readFile(join(stateDir, "snapshots", exported.markdownPath), "utf8");
+      expect(row(markdown, "prj-project-1")).toContain(` | ${"가".repeat(200)}… [shortened to fit one page] | `);
+      expect(row(markdown, "prj-project-1")).toMatch(/ \| SHORTENED$/);
+      expect(row(markdown, "prj-project-2")).toMatch(/ \| $/);
+    });
+  });
+
   it("fails closed when a project source contains non-allowlisted data", async () => {
     const invalid = source(1) as ProjectSnapshotSource & { token?: string };
     invalid.token = "must-not-enter-output";

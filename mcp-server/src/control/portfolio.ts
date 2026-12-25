@@ -29,7 +29,11 @@ const readFileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NO
 
 export interface ProjectSnapshotReader {
   readAll(): Promise<ProjectSnapshotSource>;
-  registerProject?(input: RegisterProjectInput): Promise<ProjectRecordLink>;
+  /** Calls beforeCreate right before a new record is written, and never for a record that already exists. */
+  registerProject?(
+    input: RegisterProjectInput,
+    beforeCreate?: (input: RegisterProjectInput) => Promise<void>,
+  ): Promise<ProjectRecordLink>;
   updateProject?(input: UpdateProjectInput): Promise<ProjectRecordUpdate>;
 }
 
@@ -92,6 +96,24 @@ function sortItems(items: readonly ProjectSnapshotItem[]): ProjectSnapshotItem[]
     (a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0));
 }
 
+const SHORTENED_OBJECTIVE_CHARACTERS = 200;
+const shortenedItems = new WeakSet<ProjectSnapshotItem>();
+
+/**
+ * Makes room for an item that exceeds a page by itself. The strict result
+ * contract has no field for this, so the text and the Warning column say it.
+ * Returns undefined for an objective that is already this short or already shortened.
+ */
+function shortenObjective(item: ProjectSnapshotItem): ProjectSnapshotItem | undefined {
+  // Whole code points: the launcher rejects a page that carries half a surrogate pair.
+  const characters = [...item.objective];
+  if (shortenedItems.has(item) || characters.length <= SHORTENED_OBJECTIVE_CHARACTERS) return undefined;
+  const objective = `${characters.slice(0, SHORTENED_OBJECTIVE_CHARACTERS).join("")}… [shortened to fit one page]`;
+  const shortened = { ...item, objective };
+  shortenedItems.add(shortened);
+  return shortened;
+}
+
 const itemColumns = "Project ID | Title | Objective | Repositories | Status | Health | Next Action | Last Reviewed | Warning";
 const itemSeparator = "--- | --- | --- | --- | --- | --- | --- | --- | ---";
 
@@ -119,7 +141,7 @@ function renderMarkdown(
       item.fields.health,
       item.fields.next_action,
       item.fields.last_reviewed,
-      item.stale ? "STALE" : "",
+      [item.stale ? "STALE" : "", shortenedItems.has(item) ? "SHORTENED" : ""].filter(Boolean).join(", "),
     ].map(markdownCell).join(" | "));
   }
   // The Registry-derived repository summary renders once, on the first page.
@@ -154,9 +176,10 @@ function pageName(index: number): string {
 }
 
 function boundedPages(
-  items: readonly ProjectSnapshotItem[],
+  sourceItems: readonly ProjectSnapshotItem[],
   repositories: readonly PortfolioRepositorySummary[],
 ): BoundedPayload[] {
+  const items = [...sourceItems];
   const pages: BoundedPayload[] = [];
   let offset = 0;
   while (offset < items.length || pages.length === 0) {
@@ -187,6 +210,11 @@ function boundedPages(
             throw new ControlError("PORTFOLIO_REPOSITORY_SECTION_TOO_LARGE", "The Registry repository summary exceeds the bounded payload limit", {
               repositories: repositories.length,
             });
+          }
+          const shortened = shortenObjective(candidateItems[0] as ProjectSnapshotItem);
+          if (shortened) {
+            items[offset] = shortened;
+            continue;
           }
           throw new ControlError("PORTFOLIO_ITEM_TOO_LARGE", "One portfolio item exceeds the bounded payload limit", {
             project_id: candidateItems[0]?.project_id,
@@ -225,9 +253,10 @@ function boundedPages(
 }
 
 function markdownPages(
-  items: readonly ProjectSnapshotItem[],
+  sourceItems: readonly ProjectSnapshotItem[],
   repositories: readonly PortfolioRepositorySummary[],
 ): string[] {
+  const items = [...sourceItems];
   const pages: string[] = [];
   let offset = 0;
   while (offset < items.length || pages.length === 0) {
@@ -249,6 +278,11 @@ function markdownPages(
             throw new ControlError("PORTFOLIO_REPOSITORY_SECTION_TOO_LARGE", "The Registry repository summary exceeds the bounded payload limit", {
               repositories: repositories.length,
             });
+          }
+          const shortened = shortenObjective(candidate[0] as ProjectSnapshotItem);
+          if (shortened) {
+            items[offset] = shortened;
+            continue;
           }
           throw new ControlError("PORTFOLIO_ITEM_TOO_LARGE", "One portfolio markdown item exceeds the byte boundary");
         }
@@ -276,6 +310,41 @@ function markdownPages(
     if (items.length === 0) break;
   }
   return pages;
+}
+
+/**
+ * Refuses a new Project that does not fit the first page beside the Registry
+ * repository summary. When even the smallest Project would not fit there, the
+ * summary is the cause: no edit to this Project helps, so it is not refused.
+ */
+function assertFitsFirstPage(input: RegisterProjectInput, repositories: readonly PortfolioRepositorySummary[]): void {
+  const fits = (project: RegisterProjectInput): boolean => {
+    // GitHub assigns the IDs after creation, so reserve the longest ones the item schema accepts.
+    const item: ProjectSnapshotItem = {
+      ...project,
+      project_item_id: "x".repeat(256),
+      source_node_id: "x".repeat(128),
+      stale: true,
+    };
+    try {
+      return boundedPages([item], repositories)[0]?.items[0] === item;
+    } catch (error) {
+      if (error instanceof ControlError) return false;
+      throw error;
+    }
+  };
+  const smallest: RegisterProjectInput = {
+    ...input,
+    title: "x",
+    objective: "x",
+    repo_ids: input.repo_ids.slice(0, 1),
+    fields: { ...input.fields, next_action: "wait:x" },
+  };
+  if (!fits(input) && fits(smallest)) {
+    throw new ControlError("PORTFOLIO_ITEM_TOO_LARGE", "The Project does not fit one portfolio page", {
+      project_id: input.project_id,
+    });
+  }
 }
 
 function safeGeneratedDirectory(date: Date): { generatedAt: string; directoryName: string } {
@@ -460,7 +529,8 @@ export class PortfolioService {
     if (!this.options.projectClient.registerProject) {
       throw new ControlError("PROJECT_REGISTRATION_UNAVAILABLE", "Project snapshot reader does not support registration");
     }
-    return this.options.projectClient.registerProject(input);
+    return this.options.projectClient.registerProject(input, async (project) =>
+      assertFitsFirstPage(project, await this.repositorySummaries()));
   }
 
   async updateProject(input: UpdateProjectInput): Promise<ProjectRecordUpdate> {

@@ -36,6 +36,8 @@ jhw-control portfolio export
 
 status·export 공통 산출물 구성: 항목은 Priority(P0→P3)→project_id로 정렬되고 markdown은 `## P1` 식 그룹 헤딩 아래 Objective·Repositories 컬럼을 포함한다(Priority는 컬럼이 아니라 헤딩). Registry 파생 `## Repositories` 요약(`allow_public` = Record에 영속된 opt-in이며 live 공개여부가 아님)은 **page-1 markdown에만** 렌더되고(export는 `portfolio.md`), JSON 쪽 `repositories` 배열은 status 전 페이지 payload와 `schema_version: 2` snapshot에 항상 실린다. status와 export는 페이지 예산 계산이 달라 page-N 항목 구성이 서로 일치하지 않을 수 있다. 두 명령 모두 Registry 요약을 읽으므로 Registry 손상 시 corruption 계열 오류로 fail-closed한다.
 
+혼자서도 한 page에 들어가지 않는 항목은 `objective`를 앞 200글자와 `… [shortened to fit one page]`로 줄여 표시하고, markdown의 Warning 열에 `SHORTENED`를 적는다. 줄인 글을 원문으로 옮겨 적지 않는다. 원문은 export JSON에 남는다. 보안 런처의 status 출력에는 `objective`와 markdown이 없어 이 표시도 보이지 않는다. `objective`를 줄여도 들어가지 않으면 `PORTFOLIO_ITEM_TOO_LARGE`로 실패한다.
+
 ## preflight
 
 사용자가 live go/no-go를 명시적으로 요청한 경우에만 실행한다.
