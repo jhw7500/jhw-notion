@@ -1,0 +1,1 @@
+../../../claude/scripts/pr-review-mode.sh

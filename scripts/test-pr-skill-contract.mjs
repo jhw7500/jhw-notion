@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Consumer contract for canonical /jhw:pr review rounds and /jhw:ship alias.
-// The canonical Markdown exposes executable Bash helpers; a stateful fake gh
+// The canonical skill loads installed Bash helpers; a stateful fake gh
 // verifies trigger/current-round boundaries without touching GitHub.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,8 @@ const readmePath = join(repoRoot, "README.md");
 const codexUsageLimitPolicyPath = join(repoRoot, "docs", "pr-codex-usage-limit-policy.md");
 const codexPrSkill = join(repoRoot, "skills", "codex", "jhw-pr", "SKILL.md");
 const codexPrReference = join(repoRoot, "skills", "codex", "jhw-pr", "references", "pr.md");
+// In load order.
+const prContractNames = ["pr-review-mode.sh", "pr-round-contract.sh", "pr-round-execute.sh"];
 const codexShipSkill = join(repoRoot, "skills", "codex", "jhw-ship", "SKILL.md");
 const currentHead = "a".repeat(40);
 const oldHead = "b".repeat(40);
@@ -194,28 +196,55 @@ const pullRequestOnlyWorkflowContract = [
   "",
 ].join("\n");
 
-function contractBlock(markdown) {
-  const match = markdown.match(
-    /<!-- pr-round-contract: trigger-and-scope:begin -->\n```bash\n([\s\S]*?)```\n<!-- pr-round-contract: trigger-and-scope:end -->/,
-  );
-  assert.ok(match, "pr skill must expose an executable auto-fix round contract");
-  return match[1];
+// Each installed file is its former pr.md block, byte for byte, after one interpreter line.
+async function prContract(name) {
+  const text = await readFile(join(repoRoot, "skills", "claude", "scripts", name), "utf8");
+  const interpreter = "#!/usr/bin/env bash\n";
+  assert.ok(text.startsWith(interpreter), `${name} must start with the interpreter line`);
+  return text.slice(interpreter.length);
 }
 
-function policyContractBlock(markdown) {
-  const match = markdown.match(
-    /<!-- pr-review-mode-contract:begin -->\n```bash\n([\s\S]*?)```\n<!-- pr-review-mode-contract:end -->/,
-  );
-  assert.ok(match, "pr skill must expose an executable review-mode contract");
-  return match[1];
-}
-
-function reviewRoundBlock(markdown) {
-  const match = markdown.match(
-    /<!-- pr-round-contract: execute:begin -->\n```bash\n([\s\S]*?)```\n<!-- pr-round-contract: execute:end -->/,
-  );
-  assert.ok(match, "pr skill must expose the shared review round");
-  return match[1];
+// The skill keeps only paths, load order and judgment rules, and loading stops at the first unusable file.
+async function assertInstalledContractLoading(skillText) {
+  assert.doesNotMatch(skillText, /^_?(?:jhw_pr|ship)_\w+\(\) [({]/m, "pr.md must not carry a copy of the contract functions");
+  assert.doesNotMatch(skillText, /pr-(?:review-mode|round)-contract(?:: [a-z-]+)?:begin/, "pr.md must not carry the former contract blocks");
+  for (const directory of [
+    "$HOME/.claude/commands/jhw/scripts", "$HOME/.gemini/commands/jhw/scripts",
+    "$HOME/.config/opencode/skills/jhw/scripts", "$HOME/.codex/skills/jhw-pr/references",
+  ]) assert.ok(skillText.includes(`\`${directory}\``), `pr.md must name the installed directory ${directory}`);
+  for (const variable of ["REPO_NWO", "PR", "ROUND", "ROUND_HEAD", "ROUND_BASE_OID", "ROUND_STARTED_AT", "ROUND_PUSHED_AT",
+    "EFFECTIVE_REVIEW_POLICY", "JHW_PR_WORKFLOW_TRIGGER_EVENT"]) {
+    assert.match(skillText, new RegExp(`^\\| [123] \\|.*\`${variable}\``, "m"), `the load table must name ${variable}`);
+  }
+  const loads = [...skillText.matchAll(/^\s*(?:source|\.) .*$/gm)].map(([line]) => line.trim());
+  assert.deepEqual(loads, prContractNames.map((name) => `source "$JHW_PR_SCRIPTS/${name}" || exit $?`),
+    "every documented load must stop when its file cannot be read");
+  assert.match(skillText, /Tribunal[^\n]*`jhw_pr_apply_new_pr_policy`[^\n]*`jhw_pr_apply_existing_pr_policy`/,
+    "pr.md must keep new PRs on the gated command where the pre-PR Tribunal hook is installed");
+  const example = skillText.match(/```bash\n(JHW_PR_SCRIPTS=[\s\S]*?)```/);
+  assert.ok(example, "pr.md must show the load order");
+  const home = await mkdtemp(join(tmpdir(), "jhw-pr-load-"));
+  try {
+    const installed = join(home, ".claude", "commands", "jhw", "scripts");
+    await mkdir(installed, { recursive: true });
+    for (const name of prContractNames) await writeFile(join(installed, name), `echo ${name}\n`);
+    const load = () => execFileAsync("bash", ["-c", `${example[1]}\necho went-on`], { env: { HOME: home, PATH: process.env.PATH } })
+      .then(({ stdout }) => ({ code: 0, stdout }), ({ code, stdout }) => ({ code, stdout }));
+    assert.deepEqual(await load(), { code: 0, stdout: `${prContractNames.join("\n")}\nwent-on\n` });
+    for (const [index, name] of prContractNames.entries()) {
+      const before = prContractNames.slice(0, index).map((earlier) => `${earlier}\n`).join("");
+      const path = join(installed, name);
+      if (process.getuid?.() !== 0) {
+        await chmod(path, 0o000);
+        assert.deepEqual(await load(), { code: 1, stdout: before }, `an unreadable ${name} must stop the round`);
+      }
+      await rm(path, { force: true });
+      assert.deepEqual(await load(), { code: 1, stdout: before }, `a missing ${name} must stop the round`);
+      await writeFile(path, `echo ${name}\n`);
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 }
 
 function collectorContractBlock(markdown) {
@@ -225,8 +254,7 @@ function collectorContractBlock(markdown) {
 }
 
 // Real git, not the fake, checks the drift gate's pathspecs and single fetch against actual clones (#282).
-async function assertRealGitDriftGate(markdown) {
-  const policy = policyContractBlock(markdown);
+async function assertRealGitDriftGate(policy) {
   const extractFunction = (name) => {
     const match = policy.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}$`, "m"));
     assert.ok(match, `${name} must be defined in the review-mode contract`);
@@ -334,7 +362,7 @@ async function assertRealGitDriftGate(markdown) {
 
 // The real-git drift fixture runs with a decoy GIT_DIR, as git exports one to rebase -x commands and hooks
 // in a linked worktree, and must leave that repository untouched (#282).
-async function assertRealGitDriftGateKeepsCallerRepository(markdown) {
+async function assertRealGitDriftGateKeepsCallerRepository(policy) {
   const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
   const root = await mkdtemp(join(tmpdir(), "jhw-pr-decoy-repo-"));
   const env = {
@@ -371,7 +399,7 @@ async function assertRealGitDriftGateKeepsCallerRepository(markdown) {
     let scenarioError;
     try {
       process.env.GIT_DIR = gitDir;
-      await assertRealGitDriftGate(markdown);
+      await assertRealGitDriftGate(policy);
     } catch (error) {
       scenarioError = error;
     } finally {
@@ -1444,7 +1472,10 @@ function withDirectCodexReceipt(state = {}) {
 }
 
 async function main() {
-  const prText = await readFile(canonicalPr, "utf8");
+  const skillText = await readFile(canonicalPr, "utf8");
+  const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
+  const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
+  await assertInstalledContractLoading(skillText);
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {
     const rendered = prText.replace(/\$([1-9])/g, (token, index) => args[Number(index) - 1] ?? token);
     assert.ok(rendered === prText,
@@ -1501,7 +1532,7 @@ async function main() {
   assert.match(prText, /git push --atomic/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$base_ref:\$reviewed_base_oid/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$head_ref:\$reviewed_head/);
-  assert.doesNotMatch(policyContractBlock(prText), /gh pr merge/,
+  assert.doesNotMatch(modeContract, /gh pr merge/,
     "the reviewed-base merge path must not fall back to a head-only GitHub API merge");
   assert.match(
     prText,
@@ -1556,12 +1587,16 @@ async function main() {
   assert.ok(existsSync(codexPrSkill), "generated Codex jhw-pr skill must exist");
   assert.ok(lstatSync(codexPrReference).isSymbolicLink(),
     "generated Codex jhw-pr reference must be a relative symlink");
+  for (const name of prContractNames) {
+    assert.equal(await readlink(join(dirname(codexPrReference), name)), `../../../claude/scripts/${name}`,
+      `the Codex skill must use the canonical ${name}`);
+  }
   assert.match(await readFile(codexShipSkill, "utf8"), /deprecated/i);
   const contract = [
-    contractBlock(prText),
-    policyContractBlock(prText),
+    roundContract,
+    modeContract,
     collectorContractBlock(prText),
-    `run_review_round() {\n${reviewRoundBlock(prText)}\n}`,
+    `run_review_round() {\n${executeContract}\n}`,
   ].join("\n");
   const tempRoot = await mkdtemp(join(tmpdir(), "jhw-pr-contract-"));
   const fakeGh = join(tempRoot, "gh");
@@ -3457,7 +3492,7 @@ async function main() {
       "the fixture must take the unchanged ready-head label refresh path");
     requireBefore(gateBeforeRelabel.log, isBaseTipLookup, removeRequestLabel,
       "the drift gate must run before the review:request relabel");
-    await assertRealGitDriftGateKeepsCallerRepository(prText);
+    await assertRealGitDriftGateKeepsCallerRepository(modeContract);
     assert.match(prText,
       /jhw_pr_base_workflow_drift_gate <base> <local head>[^\n]*PR base[^\n]*기본 브랜치가 아니면[^\n]*검사하지 않는다/,
       "the gate description must state that it checks the PR base, not the default branch");
@@ -7759,7 +7794,7 @@ async function main() {
     );
     assert.equal(opencodeNextRound.stdout, "excluded=codex\nnext=opencode,codex available=opencode-auto-review.yml\n",
       "the quota exclusion must last one round and leave the preflighted workflow list intact");
-    assert.match(prText, /```bash\nROUND_UNAVAILABLE_REVIEWERS=''\nexport ROUND_UNAVAILABLE_REVIEWERS\ncase "\$EFFECTIVE_REVIEW_POLICY" in/,
+    assert.match(executeContract, /^ROUND_UNAVAILABLE_REVIEWERS=''\nexport ROUND_UNAVAILABLE_REVIEWERS\ncase "\$EFFECTIVE_REVIEW_POLICY" in/,
       "each round must clear the report-only OpenCode quota row before selecting reviewers");
 
     // #200: one allowlist decides every exclusion, and only clear execution failures are on it.
