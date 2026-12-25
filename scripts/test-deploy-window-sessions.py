@@ -299,6 +299,52 @@ session_step
         self.assertTrue((record / "manifest.json").exists())
         self.assertFalse(list(dest.rglob(record.name)))
 
+    def test_interrupted_driver_restores_services_and_keeps_its_verdict(self):
+        # The driver's own output wiring, traps, prompt and restore run; only the steps between them are left out.
+        output = "exec > >(tee" + DRIVER.split("exec > >(tee", 1)[1].split("\n\n# ---- Python helper", 1)[0]
+        ask = "ask() {" + DRIVER.split("\nask() {", 1)[1].split("\n", 1)[0]
+        restore = "say() {" + DRIVER.split("\nsay() {", 1)[1].split("\ntrap restore EXIT\n", 1)[0]
+        script = "\n".join(('set -u -o pipefail; LOG="$HOME/log"; TMP=$(mktemp -d); exec {log_fd}>>"$LOG"', output, ask,
+                            restore, "trap restore EXIT", "MEM_STOPPED=1 MEMWORKER=fixture", "ask continue"))
+        worker = self.checkout / ".bun/bin/bun"
+        worker.parent.mkdir(parents=True)
+        worker.write_text('#!/bin/sh\nsleep 1\ntouch "$HOME/restored"\n')
+        worker.chmod(0o755)
+        restored, log = self.checkout / "restored", self.checkout / "log"
+        def terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        for case, expected in (("ctrl-c", 130), ("closed", 129)):
+            with self.subTest(case=case):
+                restored.unlink(missing_ok=True)
+                log.unlink(missing_ok=True)
+                master, slave = pty.openpty()
+                with subprocess.Popen(["bash", "-c", script], stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal,
+                                      env={**os.environ, "HOME": str(self.checkout)}) as runner:
+                    os.close(slave)
+                    screen = b""
+                    while b"[y/N]" not in screen:
+                        self.assertTrue(select.select([master], [], [], 10)[0], "prompt timed out")
+                        screen += os.read(master, 2048)
+                    if case == "ctrl-c":
+                        os.write(master, b"\x03")
+                    else:
+                        os.close(master)
+                    try:
+                        self.assertEqual(runner.wait(timeout=20), expected)
+                    finally:
+                        runner.kill()
+                if case == "ctrl-c":
+                    try:
+                        while chunk := os.read(master, 2048):
+                            screen += chunk
+                    except OSError:  # every writer has closed the terminal
+                        pass
+                    os.close(master)
+                    self.assertIn("=== 배포 안 함", screen.decode())
+                self.assertTrue(restored.exists())
+                self.assertIn("=== 배포 안 함", log.read_text())
+
     def test_quarantine_approval(self):
         root = self.sessions.parent
         dest = self.checkout / "evidence"

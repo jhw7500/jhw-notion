@@ -1260,8 +1260,18 @@ export class WorktreeManager {
 
       const mapping = state.worktrees[claim.worktree_ref];
       if (!mapping) {
+        // One unmapped Claim blocks the whole lookup, so the operator must learn
+        // which one it is. The CLI re-validates these six coordinates.
         throw new ControlError("WORKTREE_NOT_MAPPED", "Active Claim has no host-local worktree mapping", {
           worktree_ref: claim.worktree_ref,
+          conflicting_claim: {
+            task_id: claim.task_id,
+            claim_id: claim.claim_id,
+            host: claim.host,
+            branch: claim.branch,
+            worktree_ref: claim.worktree_ref,
+            started_at: claim.started_at,
+          },
         });
       }
       root ??= await this.readOnlyWorktreeRoot();
@@ -1343,9 +1353,17 @@ export class WorktreeManager {
     await this.verifyWorktree(mapping.path, parsed.data.branch, repository.identity, root);
   }
 
-  async assertForceEndEligible(previous: ActiveClaim): Promise<void> {
+  /** `mapped: false` means this host holds neither a record nor a checkout for the Claim. */
+  async assertForceEndEligible(previous: ActiveClaim): Promise<{ mapped: boolean }> {
+    validateClaim(previous);
+    this.assertLocalHost(previous);
+    const state = await this.loadState();
+    if (!state.worktrees[previous.worktree_ref]) {
+      await this.assertUnmappedForceEnd(state, previous);
+      return { mapped: false };
+    }
     const status = await this.recoveryStatus(previous);
-    if (status.lifecycle === "active") return;
+    if (status.lifecycle === "active") return { mapped: true };
     if (status.lifecycle === "pending-create") {
       throw new ControlError("WORKTREE_CREATE_PENDING", "Worktree creation must be reconciled before force-end");
     }
@@ -1353,6 +1371,24 @@ export class WorktreeManager {
       throw new ControlError("WORKTREE_REMOVE_PENDING", "Worktree removal must be reconciled before force-end");
     }
     throw new ControlError("WORKTREE_REMOVED", "Removed worktree generation cannot be force-ended");
+  }
+
+  private async assertUnmappedForceEnd(state: WorktreeState, claim: ActiveClaim): Promise<void> {
+    for (const [ref, mapping] of Object.entries(state.worktrees)) {
+      if (mapping.task_id === claim.task_id && mapping.lifecycle !== "removed") {
+        throw new ControlError("WORKTREE_MAPPING_AMBIGUOUS", "Task keeps a worktree record under another ref", {
+          reason: "mapping_duplicate",
+          worktree_ref: ref,
+        });
+      }
+    }
+    const root = await this.worktreeRoot();
+    if (await this.mappedWorktreeExists(this.worktreePath(root, claim.worktree_ref), root)) {
+      throw new ControlError("WORKTREE_NOT_MAPPED", "An unrecorded checkout still occupies the Claim worktree ref", {
+        reason: "unmapped_checkout_present",
+        worktree_ref: claim.worktree_ref,
+      });
+    }
   }
 
   async rebindTakeover(previous: ClaimHistory, successor: ActiveClaim): Promise<WorktreeTakeoverRebindResult> {

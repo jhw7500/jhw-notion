@@ -2642,7 +2642,7 @@ function lockHolder(cause: unknown): LockHolderSummary | undefined {
 function conflictingClaim(cause: unknown): ConflictingClaimSummary | undefined {
   if (
     !(cause instanceof ControlError) ||
-    !new Set(["TASK_ALREADY_CLAIMED", "TASK_SESSION_BUSY"]).has(cause.code)
+    !new Set(["TASK_ALREADY_CLAIMED", "TASK_SESSION_BUSY", "WORKTREE_NOT_MAPPED"]).has(cause.code)
   ) return undefined;
   const parsed = ConflictingClaimSummarySchema.safeParse(cause.details.conflicting_claim);
   return parsed.success ? parsed.data : undefined;
