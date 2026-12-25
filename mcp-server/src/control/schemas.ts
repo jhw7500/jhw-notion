@@ -336,6 +336,8 @@ export const ERROR_REASONS = [
   "removed_checkout_present",
   "mapping_target_invalid",
   "mapping_duplicate",
+  // WORKTREE_NOT_MAPPED — force-end found a checkout that no record explains.
+  "unmapped_checkout_present",
   // WORKTREE_MAPPING_REPAIR_UNSAFE — why exact orphan proof failed.
   "repair_checkout_present",
   "repair_checkout_unsafe",

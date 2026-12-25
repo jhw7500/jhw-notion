@@ -83,7 +83,7 @@ export interface WorktreeManagerPort {
   createOrReuse(claim: ActiveClaim, repositoryPath: string): Promise<WorktreeCreateResult>;
   inspect(claim: ActiveClaim): Promise<WorktreeInspection>;
   removeIfSafe(claim: ActiveClaim): Promise<WorktreeRemovalResult>;
-  assertForceEndEligible(previous: ActiveClaim): Promise<void>;
+  assertForceEndEligible(previous: ActiveClaim): Promise<{ mapped: boolean }>;
   assertTakeoverEligible(previous: ActiveClaim): Promise<void>;
   rebindTakeover(previous: ClaimHistory, successor: ActiveClaim): Promise<{ changed: boolean }>;
   repairOrphanedMapping(input: WorktreeMappingRepairInput): Promise<WorktreeMappingRepairResult>;
@@ -1164,8 +1164,11 @@ export class TaskService {
     }
     if (input.action.kind === "force-end") {
       const previous = await this.claims.assertOwner(input.task_id, input.claim_id);
-      await this.worktrees.assertForceEndEligible(previous);
-      const recovered = await this.claims.recoverClaim(input.task_id, input.claim_id, input.action);
+      const { mapped } = await this.worktrees.assertForceEndEligible(previous);
+      const recovered = await this.claims.recoverClaim(input.task_id, input.claim_id, {
+        kind: "force-end",
+        ...(mapped ? {} : { outcome: "worktree_unmapped" as const }),
+      });
       if (recovered.kind !== "force-end") {
         throw new ControlError("INVALID_RECOVERY_RESULT", "Force-end recovery did not return force-end");
       }

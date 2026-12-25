@@ -2097,7 +2097,30 @@ describe("ClaimService", () => {
     const result = await claims.recoverClaim(active.task_id, active.claim_id, { kind: "force-end" });
 
     expect(result).toMatchObject({ history: { claim_id: active.claim_id, status: "force-ended" } });
+    expect(result.history.outcome).toBeUndefined();
     await expect(claims.assertOwner(active.task_id, active.claim_id)).rejects.toMatchObject({ code: "CLAIM_NOT_FOUND" });
+  });
+
+  it("records in committed history that a force-ended Claim had no local worktree record", async () => {
+    const { claims, task } = await claimsFixture();
+    const active = await claims.claimTask(claimInput(task.id));
+
+    await claims.recoverClaim(active.task_id, active.claim_id, { kind: "force-end", outcome: "worktree_unmapped" });
+
+    await expect(claims.getClaimHistory(active.task_id, active.claim_id)).resolves.toMatchObject({
+      status: "force-ended",
+      outcome: "worktree_unmapped",
+    });
+  });
+
+  it("rejects a force-end outcome outside its closed vocabulary", async () => {
+    const { claims, task } = await claimsFixture();
+    const active = await claims.claimTask(claimInput(task.id));
+
+    await expect(claims.recoverClaim(active.task_id, active.claim_id, {
+      kind: "force-end", outcome: "caller text",
+    } as never)).rejects.toMatchObject({ code: "INVALID_RECOVERY_ACTION" });
+    await expect(claims.assertOwner(active.task_id, active.claim_id)).resolves.toMatchObject({ claim_id: active.claim_id });
   });
 
   it("validates public Task and Claim IDs before constructing Registry paths", async () => {

@@ -1838,6 +1838,29 @@ describe("runCli", () => {
     expect(journal.error_detail.stderr_head).toBe("\u0000".repeat(512));
   });
 
+  it("emits only the six bounded coordinates of an unmapped Claim that blocks a lookup", async () => {
+    const blocking = {
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      host: "build-host",
+      branch: "task/control",
+      worktree_ref: "wt-control",
+      started_at: "2026-08-13T00:00:00.000Z",
+    };
+    const throwing = (conflicting_claim: Record<string, unknown>) => makeCliDependencies({
+      taskService: {
+        start: async () => {
+          throw new ControlError("WORKTREE_NOT_MAPPED", "raw-secret-message", { conflicting_claim });
+        },
+      },
+    });
+
+    const result = await runCli(formalStartArgs(), throwing(blocking));
+    expect(JSON.parse(result.stderr)).toEqual({ error: { code: "WORKTREE_NOT_MAPPED", conflicting_claim: blocking } });
+    const widened = await runCli(formalStartArgs(), throwing({ ...blocking, session_id: "private-session" }));
+    expect(JSON.parse(widened.stderr)).toEqual({ error: { code: "WORKTREE_NOT_MAPPED" } });
+  });
+
   it("never emits conflicting_claim for unrelated errors", async () => {
     const result = await runCli(formalStartArgs(), makeCliDependencies({
       taskService: {

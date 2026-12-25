@@ -62,6 +62,16 @@ function repairInput(previous = claim()) {
   };
 }
 
+async function editState(
+  fixture: RegistryFixture,
+  edit: (state: { worktrees: Record<string, { lifecycle: string }> }) => void,
+): Promise<void> {
+  const statePath = join(fixture.root, "state", "worktrees.json");
+  const state = JSON.parse(await readFile(statePath, "utf8"));
+  edit(state);
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+}
+
 async function worktreeFixture(): Promise<{
   fixture: RegistryFixture;
   repoDir: string;
@@ -481,6 +491,30 @@ describe("WorktreeManager", () => {
     });
     await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(stat(stateDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("names the unmapped Claim that blocks a checkout lookup without its session", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    const mapped = claim();
+    await manager.createOrReuse(mapped, repoDir);
+    const blockingTask = "tsk-0198aabb-ccdd-7eef-8abc-0123456789ac";
+    const blocking = claim({
+      task_id: blockingTask,
+      claim_id: "clm-0198aabb-ccdd-7eef-8abc-0123456789ac",
+      ...worktreePlan(blockingTask, mapped.task_alias),
+    });
+
+    const error = await manager.claimsMappedToCheckout([mapped, blocking], repoDir, CANONICAL_SLUG).catch((cause) => cause);
+
+    expect(error).toMatchObject({ code: "WORKTREE_NOT_MAPPED" });
+    expect(error.details.conflicting_claim).toEqual({
+      task_id: blocking.task_id,
+      claim_id: blocking.claim_id,
+      host: blocking.host,
+      branch: blocking.branch,
+      worktree_ref: blocking.worktree_ref,
+      started_at: blocking.started_at,
+    });
   });
 
   it("rejects malformed initialized state instead of treating it as absent", async () => {
@@ -1650,6 +1684,90 @@ describe("WorktreeManager", () => {
     await expect(manager.createOrReuse(active, repoDir)).rejects.toThrow("state write failed after git create");
 
     await expect(manager.assertForceEndEligible(active)).rejects.toMatchObject({ code: "WORKTREE_CREATE_PENDING" });
+  });
+
+  it("tells a mapped force-end target apart from one without any local record", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    const active = claim();
+
+    await expect(manager.assertForceEndEligible(active)).resolves.toEqual({ mapped: false });
+    await manager.createOrReuse(active, repoDir);
+    await expect(manager.assertForceEndEligible(active)).resolves.toEqual({ mapped: true });
+  });
+
+  it("refuses to force-end an unmapped Claim while a checkout still occupies its worktree ref", async () => {
+    const { fixture, repoDir, manager } = await worktreeFixture();
+    const active = claim();
+    const created = await manager.createOrReuse(active, repoDir);
+    await editState(fixture, (state) => { delete state.worktrees[active.worktree_ref]; });
+
+    await expect(manager.assertForceEndEligible(active)).rejects.toMatchObject({
+      code: "WORKTREE_NOT_MAPPED",
+      details: { reason: "unmapped_checkout_present", worktree_ref: active.worktree_ref },
+    });
+    expect((await stat(created.path)).isDirectory()).toBe(true);
+  });
+
+  it.each(["file", "dangling symlink"] as const)(
+    "refuses to force-end an unmapped Claim when a %s occupies its worktree ref",
+    async (kind) => {
+      const { fixture, manager } = await worktreeFixture();
+      const active = claim();
+      const root = join(fixture.root, "worktrees");
+      await mkdir(root, { mode: 0o700 });
+      const occupied = join(root, active.worktree_ref);
+      if (kind === "file") await writeFile(occupied, "not a checkout\n");
+      else await symlink(join(fixture.root, "missing-target"), occupied);
+
+      await expect(manager.assertForceEndEligible(active)).rejects.toMatchObject({ code: "UNSAFE_WORKTREE_PATH" });
+    },
+  );
+
+  it.each([
+    ["pending-create", "WORKTREE_CREATE_PENDING"],
+    ["pending-remove", "WORKTREE_REMOVE_PENDING"],
+    ["removed", "WORKTREE_REMOVED"],
+  ] as const)("refuses to force-end a Claim whose own worktree record is %s", async (lifecycle, code) => {
+    const { fixture, repoDir, manager } = await worktreeFixture();
+    const active = claim();
+    await manager.createOrReuse(active, repoDir);
+    await editState(fixture, (state) => { state.worktrees[active.worktree_ref]!.lifecycle = lifecycle; });
+
+    await expect(manager.assertForceEndEligible(active)).rejects.toMatchObject({ code });
+  });
+
+  it("refuses to force-end another host's unmapped Claim", async () => {
+    const { manager } = await worktreeFixture();
+
+    await expect(manager.assertForceEndEligible(claim({ host: "other-host" }))).rejects.toMatchObject({
+      code: "HOST_MISMATCH",
+    });
+  });
+
+  it.each(["active", "pending-create", "pending-remove"] as const)(
+    "refuses to force-end an unmapped Claim while its Task keeps a %s record under another ref",
+    async (lifecycle) => {
+      const { fixture, repoDir, manager } = await worktreeFixture();
+      const alias = "wlan:tmp-20260813-02-renamed";
+      const other = claim({ task_alias: alias, ...worktreePlan(TASK_ID, alias) });
+      await manager.createOrReuse(other, repoDir);
+      await editState(fixture, (state) => { state.worktrees[other.worktree_ref]!.lifecycle = lifecycle; });
+
+      await expect(manager.assertForceEndEligible(claim())).rejects.toMatchObject({
+        code: "WORKTREE_MAPPING_AMBIGUOUS",
+        details: { reason: "mapping_duplicate", worktree_ref: other.worktree_ref },
+      });
+    },
+  );
+
+  it("ignores a removed record of the same Task when it force-ends an unmapped Claim", async () => {
+    const { repoDir, manager } = await worktreeFixture();
+    const alias = "wlan:tmp-20260813-02-renamed";
+    const other = claim({ task_alias: alias, ...worktreePlan(TASK_ID, alias) });
+    await manager.createOrReuse(other, repoDir);
+    await manager.removeIfSafe(other);
+
+    await expect(manager.assertForceEndEligible(claim())).resolves.toEqual({ mapped: false });
   });
 
   it("rejects a pending-create mapping that contradicts Handoff lifecycle evidence", async () => {

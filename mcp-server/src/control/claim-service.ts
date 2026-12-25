@@ -82,7 +82,10 @@ const FinishOutcomeSchema = z.object({
 });
 
 const RecoveryStatusActionSchema = z.object({ kind: z.literal("status") }).strict();
-const RecoveryForceEndActionSchema = z.object({ kind: z.literal("force-end") }).strict();
+const RecoveryForceEndActionSchema = z.object({
+  kind: z.literal("force-end"),
+  outcome: z.literal("worktree_unmapped").optional(),
+}).strict();
 const RecoveryTakeoverActionSchema = z.object({
   kind: z.literal("takeover"),
   origin_adapter: GuardAdapterSchema,
@@ -383,7 +386,7 @@ export class ClaimService {
     const action = parse(RecoveryActionSchema, rawAction, "INVALID_RECOVERY_ACTION", "Invalid Claim recovery action");
 
     if (action.kind === "status") return this.recoveryStatus(taskId, expectedClaimId);
-    if (action.kind === "force-end") return this.forceEnd(taskId, expectedClaimId);
+    if (action.kind === "force-end") return this.forceEnd(taskId, expectedClaimId, action.outcome);
     return this.takeover(taskId, expectedClaimId, action.origin_adapter, action.session_id);
   }
 
@@ -618,7 +621,11 @@ export class ClaimService {
     };
   }
 
-  private async forceEnd(taskId: string, expectedClaimId: string): Promise<RecoveryForceEnd> {
+  private async forceEnd(
+    taskId: string,
+    expectedClaimId: string,
+    outcome: RecoveryForceEndAction["outcome"],
+  ): Promise<RecoveryForceEnd> {
     await this.assertActivePathComponents(taskId);
     const releasedAt = this.timestamp();
     const year = this.historyYear(releasedAt);
@@ -628,7 +635,7 @@ export class ClaimService {
     await this.registry.transact(`registry: force-end claim ${expectedClaimId}`, async () => {
       const task = await this.catalog.getTask(taskId);
       const active = await this.requireOwner(task, expectedClaimId);
-      history = this.recoveryHistory(active, "force-ended", releasedAt);
+      history = this.recoveryHistory(active, "force-ended", releasedAt, outcome);
       await this.assertHistoryDestinationAbsent(historyRelative, taskId, expectedClaimId);
       await this.catalog.records.writeJson(historyRelative, history);
       await this.catalog.records.remove(activeClaimRelativePath(taskId));
@@ -1225,6 +1232,7 @@ export class ClaimService {
     active: ActiveClaim,
     status: "force-ended",
     releasedAt: string,
+    outcome: RecoveryForceEndAction["outcome"],
   ): ClaimHistory {
     return parse(
       ClaimHistorySchema,
@@ -1232,6 +1240,7 @@ export class ClaimService {
         ...this.claimHistoryBase(active),
         released_at: releasedAt,
         status,
+        ...(outcome ? { outcome } : {}),
       },
       "INVALID_CLAIM_HISTORY",
       "Claim history record failed validation",
