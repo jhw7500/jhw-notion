@@ -14,7 +14,7 @@
 #   CHECK_ONLY=1 ~/jhw-deploy.sh ...   목록과 gate만 보여 주고 checkout·프로세스·컨테이너·release를 바꾸지 않는다
 #
 # 단계: 0 사전 확인(+checkout 이동·prepare) → 1 consumer 목록·y/n 종료 → 2 v2 세션 검사·잔여물 격리
-#       → 3 healthcheck 컨테이너 정지(y/n) → 4 status gate → 5 활성화(y/n)·검증.
+#       → 3 healthcheck 컨테이너 정지(y/n) → 4 status gate → 5 활성화(y/n)·검증. 호환 배포는 0 → 2 → 5만 한다.
 # 끝나면 멈춘 서비스를 다시 시작하고, 마지막 줄(===)에 다른 세션을 재개해도 되는지 적는다.
 # 반영한 함정은 Claude memory의 deploy-quiescence-traps.md·deploy-script-yn-terminate.md에 있다.
 set -u -o pipefail
@@ -336,22 +336,27 @@ clean_releases_for() {
 }
 # --activate-compatible·--prune이 쓰는 v2 세션 검사(읽기 전용)를 checkout 코드로 그대로 실행한다.
 # 출력: "OK <살아 있는 unbound invocation 수>", "ERR <code>", 이 API가 없는 checkout이면 "SKIP"
+# 호환 배포는 세션을 연 채 검사하므로, 새 호출이 등록할 수 있게 index 잠금을 중간중간 놓는다(yieldIndex).
 inspect_v2() {
   node --input-type=module -e '
 const s = await import(process.argv[1]);
 if (typeof s.inspectSessionBindingsV2 !== "function") { console.log("SKIP"); process.exit(0); }
-try { const r = s.inspectSessionBindingsV2({ repositoryRoot: process.argv[2] });
+try { const r = s.inspectSessionBindingsV2({ repositoryRoot: process.argv[2], yieldIndex: process.argv[3] === "compatible" });
   console.log("OK", r.filter(x => x.kind === "invocation" && x.parentBinding === null).length); }
-catch (e) { console.log("ERR", e.code || "unknown"); }' "$A/scripts/runtime-store.mjs" "$A" 2>/dev/null || echo "ERR node"
+catch (e) { console.log("ERR", e.code || "unknown"); }' "$A/scripts/runtime-store.mjs" "$A" "$MODE" 2>/dev/null || echo "ERR node"
 }
-# 등록 도중 끊긴 .creating 항목: manifest.json 없이 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없다.
+# 등록 도중 끊긴 .creating 항목(manifest.json 없음)을 "ok <경로> <증거>"나 "no <경로> <옮길 수 없는 이유>"로 출력한다.
+# ok는 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없는 항목이다.
 find_stale_creating() {
   local root="$A/.jhw-runtime/v2" d rel evidence
   for d in "$root"/invocations/b-*/.creating.* "$root"/sessions/.creating.*; do
-    [ -d "$d" ] || continue
+    [ -d "$d" ] && [ ! -e "$d/manifest.json" ] || continue
     rel=${d#"$root"/}
-    evidence=$(python3 "$A/scripts/deploy-quarantine.py" "$root" "$rel" 2>/dev/null) || continue
-    printf '%s %s\n' "$rel" "$evidence"
+    if evidence=$(python3 "$A/scripts/deploy-quarantine.py" "$root" "$rel" 2>&1); then
+      printf 'ok %s %s\n' "$rel" "$evidence"
+    elif [ -d "$d" ]; then  # 그 사이 등록이 끝난 호출은 이 이름이 사라진다
+      printf 'no %s %s\n' "$rel" "${evidence##*$'\n'}"
+    fi
   done
 }
 
@@ -630,19 +635,26 @@ consumer_step() {
 }
 
 session_step() {
-  local row rel dest evidence quarantine root="$A/.jhw-runtime/v2"
+  local row state rel dest evidence quarantine held=0 root="$A/.jhw-runtime/v2"
   IR=$(inspect_v2)
   echo "  세션 검사: $IR"
   [ "$IR" = "ERR DEPLOY_SESSION_INVALID" ] || return 0
   [ -r "$A/scripts/deploy-quarantine.py" ] || stop "이 checkout에는 안전한 격리 도구가 없습니다. 세션 기록을 보존합니다." 3
-  mapfile -t STALE < <(find_stale_creating)
-  if (( ${#STALE[@]} == 0 )); then
+  STALE=()
+  while read -r state rel evidence; do
+    if [ "$state" = ok ]; then
+      STALE+=("$rel $evidence")
+      echo "  잔여물: $rel (10분 이상 경과, 사용 중인 lease 없음)"
+    else
+      held=$((held + 1))
+      echo "  옮길 수 없는 잔여물: $rel ($evidence)"
+    fi
+  done < <(find_stale_creating)
+  if (( ${#STALE[@]} + held == 0 )); then
     stop "세션 검사가 DEPLOY_SESSION_INVALID인데 격리할 잔여물(manifest 없는 .creating 항목)을 찾지 못했습니다. 이 출력을 작업 세션에 붙여 주세요." 3
   fi
-  for row in "${STALE[@]}"; do
-    echo "  잔여물: ${row%% *} (10분 이상 경과, 사용 중인 lease 없음)"
-  done
   if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] 옮기지 않습니다."; return 0; fi
+  (( held == 0 )) || stop "옮길 수 없는 잔여물이 있으면 세션 검사를 통과하지 못하므로 아무것도 옮기지 않았습니다. 위 이유가 풀린 뒤 다시 실행하세요." 3
   echo "  등록 도중 끊긴 기록이라 세션 검사가 실패합니다(--prune도 같은 이유로 실패). 지우지 않고 ${QDIR/#$HOME/~} 로 옮깁니다."
   ask "위 ${#STALE[@]}개 항목을 격리할까요?" || stop "격리하지 않았습니다." 3
   mkdir -p -- "$(dirname "$QDIR")" || stop "격리 경로를 만들 수 없습니다." 1
@@ -733,6 +745,13 @@ if [ "$MODE" = stopped ]; then
   stopped_window
 else
   echo "  호환 배포: 기존 세션과 서비스를 유지합니다. 설치기가 게시 전에 소비자와 계약을 검증합니다."
+  # 설치기도 같은 검사로 거부하지만 어떤 기록 때문인지는 알려 주지 않으므로, 활성화를 묻기 전에 확인한다.
+  echo; echo "=== 2. 중단된 등록 잔여물 확인 (v2 세션 검사)"
+  session_step
+  case "$IR" in
+    OK\ *|SKIP) ;;
+    *) [ "$CHECK_ONLY" = 1 ] || stop "세션 검사가 실패합니다($IR). 이 출력을 작업 세션에 붙여 주세요." 3 ;;
+  esac
 fi
 if [ "$CHECK_ONLY" = 1 ] || [ -z "$REL" ]; then
   VERDICT="=== CHECK_ONLY: 활성화하지 않음. live는 이전 release 그대로이므로 다른 세션 재개 가능."

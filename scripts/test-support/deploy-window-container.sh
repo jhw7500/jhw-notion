@@ -90,6 +90,33 @@ git commit -qm 'add compatible MCP Tool'
 addition=$(git rev-parse HEAD)
 git -C "$scratch/origin.git" fetch -q "$repo" "+$addition:refs/heads/main"
 git checkout -q --detach "$baseline"
+
+# A call that died while registering leaves a record without its manifest. The real installer refuses it; the driver
+# reports it, keeps live when the operator declines, and deploys after moving it aside. This image has no fuser, so the
+# record is one that died before its lease was written; test-deploy-window-sessions.py covers records with a lease.
+bootstrap=$(python3 -c 'import json; print(json.load(open(".jhw-runtime/current/manifest.json"))["bootstrapId"])')
+"$HOME/.local/bin/jhw-control" preflight >/dev/null 2>&1 || true  # a real call creates the record directory and index
+interrupted=".jhw-runtime/v2/invocations/$bootstrap/.creating.i-$(printf 'a%.0s' {1..32})"
+mkdir -m 700 "$interrupted"
+touch -d '20 minutes ago' "$interrupted"
+declined_log="$scratch/interrupted-declined.log"
+declined=0
+printf 'y\ny\nn\n' | timeout 240 script -qec \
+  'bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main' /dev/null >"$declined_log" 2>&1 || declined=$?
+if [[ $declined != 3 || ! -e $interrupted ]] || ! grep -Fq '1개 항목을 격리할까요' "$declined_log"; then
+  cat "$declined_log"
+  exit 1
+fi
+refused=$(./install.sh --activate-compatible "$(basename .jhw-runtime/releases/r-"$addition"-*)" 2>&1) && exit 1
+grep -Fq 'DEPLOY_SESSION_INVALID' <<< "$refused" || { echo "$refused"; exit 1; }
+./install.sh --status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["releaseId"] == sys.argv[1]
+assert status["recoveryPending"] == 0
+' "$release"
+echo '끊긴 등록 기록의 설치기 거부와 격리 거절 시 live 유지 통과'
+
 addition_log="$scratch/contract-addition.log"
 printf 'y\ny\ny\n' | timeout 240 script -qec \
   'bash scripts/jhw-deploy.sh --checkout "$PWD" --to origin/main' /dev/null | tee "$addition_log"
@@ -107,7 +134,11 @@ status = json.load(sys.stdin)
 assert status["releaseId"].startswith("r-" + sys.argv[1] + "-")
 assert status["recoveryPending"] == 0
 ' "$addition"
-echo '신규 MCP 도구 추가의 호환 활성화 통과'
+if [[ -e $interrupted || ! -d $(echo "$HOME"/jhw-deploy-quarantine/*/"${interrupted#.jhw-runtime/v2/}") ]]; then
+  cat "$addition_log"
+  exit 1
+fi
+echo '끊긴 등록 기록 격리 뒤 신규 MCP 도구 추가의 호환 활성화 통과'
 
 exercise() {
   local file=$1 code=$2 previous target log

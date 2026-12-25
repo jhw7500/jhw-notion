@@ -15,14 +15,21 @@ def identity(st):
     return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
 
 
-def lock(stack, path):
+def lock(stack, path, busy, wait=0):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     stack.callback(os.close, fd)
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1:
         raise ValueError(f"invalid lock: {path}")
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return st
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return st
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ValueError(busy) from None
+            time.sleep(0.005)
 
 
 def inspect_or_move(root, relative, expected=None, destination=None):
@@ -37,23 +44,30 @@ def inspect_or_move(root, relative, expected=None, destination=None):
         raise ValueError("unexpected symbolic link")
 
     with ExitStack() as stack:
-        # createV2Record and retirement use this same exclusive namespace index.
-        index_stat = lock(stack, index)
+        # createV2Record and retirement use this same exclusive namespace index. Sessions may stay open, so wait for
+        # a call that is registering, and keep the index for less time than such a call waits for it (1.5 s).
+        index_stat = lock(stack, index, "다른 호출이 등록 잠금을 놓지 않음", wait=2)
         info = item.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError("unexpected registration directory")
         if time.time_ns() - info.st_mtime_ns <= 600_000_000_000:
-            raise ValueError("recent registration")
+            ready = time.strftime("%H:%M", time.localtime(info.st_mtime + 660))
+            raise ValueError(f"생긴 지 10분이 지나지 않음, {ready}부터 옮길 수 있음")
         entries = os.listdir(item)
         lease_id = "-"
         if entries == ["lease"]:
             lease = item / "lease"
-            probe = subprocess.run(["fuser", str(lease)], capture_output=True)
+            try:
+                probe = subprocess.run(["fuser", str(lease)], capture_output=True, text=True, timeout=1)
+            except subprocess.TimeoutExpired:
+                raise ValueError("lease를 확인하지 못함: fuser가 1초 안에 끝나지 않음") from None
+            if probe.returncode == 0:
+                raise ValueError(f"사용 중인 프로세스가 있음: {' '.join(probe.stdout.split())}")
             if probe.returncode != 1 or probe.stderr.strip():
-                raise ValueError("lease is open or could not be inspected")
-            lease_id = identity(lock(stack, lease))
+                raise ValueError("lease를 확인하지 못함")
+            lease_id = identity(lock(stack, lease, "사용 중인 lease"))
         elif entries:
-            raise ValueError("unexpected registration contents")
+            raise ValueError("예상하지 못한 파일이 있음")
         token = ",".join((identity(index_stat), identity(info), lease_id))
         if expected is None:
             return token

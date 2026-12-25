@@ -277,7 +277,8 @@ release 포인터를 전환한다.
 그대로 두고 확인한다.
 
 - 활성화 전에 제어 훅 링크가 바뀌었거나 항목을 읽을 수 없는 경우: 활성화하지 않았으므로 live는 이전 release다.
-  표시된 항목을 바로잡고 배포 명령을 다시 실행한다.
+  표시된 항목을 바로잡고 배포 명령을 다시 실행한다. 다시 실행한 명령은 앞선 실행이 멈춘 서비스를 켜지 않는다.
+  배포가 끝나면 첫 실행의 로그에 적힌 시작 명령으로 그 서비스를 켠 뒤 세션을 재개한다.
 - 활성화 중 달라진 항목이 있는 경우: `./install.sh --status`의 `releaseId`가 후보와 같고 `recoveryPending`이
   0이며, 표시된 파일의 jhw-notion 항목과 제어 훅 링크가 맞으면 재개해도 된다. 배포 명령을 다시 실행해도 설정을
   비교하거나 서비스를 켜지 않으므로, 로그에 적힌 시작 명령으로 멈춘 서비스를 켠 뒤 세션을 재개한다.
@@ -344,6 +345,12 @@ parent pair와 bootstrap 세대 lease를 사용하므로 기존 root는 전환 �
   `DEPLOY_INVENTORY_UNCERTAIN`으로 거부한다. 작업 폴더가 지워졌거나 읽을 수 없으면 상대 경로가 어디를 가리키는지
   알 수 없으므로 런타임 파일과 이름만 같아도 거부한다. 명령줄도 읽을 수 없는 프로세스는 확인하지 못한다.
 
+등록하다가 끊긴 호출 기록(`manifest.json`이 없는 `.creating.*`)이 있으면 설치기는 `DEPLOY_SESSION_INVALID`로
+거부한다. `~/jhw-deploy.sh`는 활성화를 묻기 전에 같은 검사를 하고, 그런 기록이 있으면 목록을 보여 준 뒤 y/n 승인을
+받아 `~/jhw-deploy-quarantine/`으로 옮기고 계속한다. 세션은 연 채로 두면 된다. 기록은 지우지 않으며 되돌리는 명령을
+로그에 남긴다. 생긴 지 10분이 지나지 않았거나 사용 중인 프로세스가 있는 기록은 옮기지 않는다. 그런 기록이 하나라도
+있으면 이유를 표시하고 live를 유지한 채 끝나므로, 이유가 풀린 뒤 배포 명령을 다시 실행한다.
+
 정지 배포, `--prune`, 전담 서비스 UID로 쓰는 관리형 모드는 기존처럼 살아 있는 일반 호출이 있으면 거부한다.
 관리형 모드에서는 설치기 구현만 다른 후보도 `DEPLOY_COMPATIBILITY_MISMATCH`로 거부한다. 실행 중인 호출이나
 bound 세션이 하나도 없을 때의 `--rollback`은 정지 rollback으로 처리하므로, 판별할 수 없는 프로세스가 있으면
@@ -405,8 +412,9 @@ shared fingerprint와 bootstrap을 확인해 확실한 미게시/게시 상태�
 - 위 정리 경로에는 전제가 있다. 생성이나 retire 도중 끊겨 버려졌음을 증명하지 못한 잔여물
   (`.creating.*`·`.retired.*`)이 어느 v2 namespace에든 하나라도 남아 있으면 `--prune`
   (`--apply` 포함)과 `--activate-compatible`이 `DEPLOY_SESSION_INVALID`로 거부되고, entry
-  회수도 그 항목을 지우지 않는다. 이 잔여물을 정리하는 지원 명령은 없으므로 항목을 지우지
-  말고 보존한 채 수동으로 검토한다.
+  회수도 그 항목을 지우지 않는다. `manifest.json`이 없는 `.creating.*`는 `~/jhw-deploy.sh`가
+  배포할 때 y/n 승인을 받아 `~/jhw-deploy-quarantine/`으로 옮긴다(위 「일반 세션을 연 채 배포하기」).
+  그 밖의 잔여물을 정리하는 지원 명령은 없으므로 항목을 지우지 말고 보존한 채 수동으로 검토한다.
 
 v1에서 stable router를 처음 도입하는 운영 순서는 다음과 같다. 각 mutation 명령은 별도
 maintenance gate를 통과하며, Codex 설정 이행이 끝나지 않으면 bootstrap 이행을 거부한다.
@@ -1025,9 +1033,9 @@ bash scripts/test-deploy-window.sh
 python3 scripts/test-deploy-window-sessions.py -v
 ```
 
-두 시험은 MCP CI의 `server` 작업에서도 실행된다. 첫 시험은 배포 방식 선택, host wiring 전환의 설정 보존 판정, 실패 시 서비스 복원을 검사한다. 두 번째 시험은 임시 세션 디렉터리와 시험용 자식 프로세스로 PID 시작 시각 대조, 재조회한 owner, 열린 lease, 격리 후보 선정을 확인한다. 승인 후에는 런타임 등록에 쓰는 인덱스 잠금을 획득하고 디렉터리·lease의 식별 정보와 내용을 다시 확인한다. 사용 중이거나 바뀐 항목은 보존한다. 시험은 세션과 invocation의 실제 격리 이동, 승인 대기 중 항목 교체, lease 사용, manifest 생성, 인덱스 잠금 충돌을 임시 디렉터리에서 확인한다.
+두 시험은 MCP CI의 `server` 작업에서도 실행된다. 첫 시험은 배포 방식 선택, 호환 배포에서 끊긴 등록 기록의 격리, host wiring 전환의 설정 보존 판정, 실패 시 서비스 복원을 검사한다. 두 번째 시험은 임시 세션 디렉터리와 시험용 자식 프로세스로 PID 시작 시각 대조, 재조회한 owner, 열린 lease, 격리 후보 선정을 확인한다. 승인 후에는 런타임 등록에 쓰는 인덱스 잠금을 획득하고 디렉터리·lease의 식별 정보와 내용을 다시 확인한다. 사용 중이거나 바뀐 항목은 보존한다. 시험은 세션과 invocation의 실제 격리 이동, 승인 대기 중 항목 교체, lease 사용, manifest 생성, 인덱스 잠금 충돌을 임시 디렉터리에서 확인한다.
 
-실제 설치기까지 검증하려면 빌드 서버에서 `bash scripts/test-deploy-candidate-integration.sh`를 실행한다. Docker 이미지 `jhw-notion-261-qa:node24`와 npm 레지스트리 접근이 필요하다. 시험은 `git archive HEAD`로 전달한 커밋을 사용하며 컨테이너 안에 임시 HOME, 배포 checkout, 로컬 bare origin을 만든다. 각 후보에 대해 운영 진입점의 `--to origin/main`을 실행하고 checkout 이동, prepare, 활성화 결과, 링크 및 최종 상태를 확인한다. 컨테이너에는 호스트의 Docker 소켓이나 운영 HOME을 마운트하지 않는다.
+실제 설치기까지 검증하려면 빌드 서버에서 `bash scripts/test-deploy-candidate-integration.sh`를 실행한다. Docker 이미지 `jhw-notion-261-qa:node24`와 npm 레지스트리 접근이 필요하다. 시험은 `git archive HEAD`로 전달한 커밋을 사용하며 컨테이너 안에 임시 HOME, 배포 checkout, 로컬 bare origin을 만든다. 각 후보에 대해 운영 진입점의 `--to origin/main`을 실행하고 checkout 이동, prepare, 활성화 결과, 링크 및 최종 상태를 확인한다. 끊긴 등록 기록을 실제 설치기가 거부하고, 격리한 뒤에는 활성화하는지도 확인한다. 컨테이너에는 호스트의 Docker 소켓이나 운영 HOME을 마운트하지 않는다.
 
 공용 wiring 전환은 활성 release의 source revision과 준비된 후보를 명시해 별도 검증한다. 운영
 근거에는 아래처럼 `JHW_HOST_WIRING_INCLUDE_WORKTREE=0`과 두 release ID 및 전체 revision을
