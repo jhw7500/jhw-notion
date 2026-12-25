@@ -2853,10 +2853,10 @@ fs.mkdirSync(fakeBin, { mode: 0o755 });
 fs.writeFileSync(path.join(fakeBin, 'gh'),
   '#!/bin/sh\nprintf unexpected-gh >> "$JHW_RUNNER_GH_LOG"\nexit 91\n', { mode: 0o755 });
 const adapters = [
-  ['.claude/commands/jhw/scripts', '.claude/commands/jhw/scripts'],
-  ['.gemini/commands/jhw/scripts', '.gemini/commands/jhw/scripts'],
-  ['.config/opencode/skills/jhw/scripts', '.config/opencode/skills/jhw/scripts'],
-  ['.codex/skills/jhw-task/references', '.codex/skills/jhw-issue/references'],
+  ['.claude/commands/jhw/scripts', '.claude/commands/jhw/scripts', '.claude/commands/jhw/scripts'],
+  ['.gemini/commands/jhw/scripts', '.gemini/commands/jhw/scripts', '.gemini/commands/jhw/scripts'],
+  ['.config/opencode/skills/jhw/scripts', '.config/opencode/skills/jhw/scripts', '.config/opencode/skills/jhw/scripts'],
+  ['.codex/skills/jhw-task/references', '.codex/skills/jhw-issue/references', '.codex/skills/jhw-pr/references'],
 ];
 try {
   fs.writeFileSync(host, '#!' + process.execPath + '\n' +
@@ -2867,7 +2867,7 @@ try {
     JHW_FINISH_STATUS: 'handoff', JHW_CURRENT_TASK_ID: 'fixture-task',
     JHW_CURRENT_CLAIM_ID: 'fixture-claim', JHW_RUNNER_INSTALL_LOG: log, JHW_RUNNER_GH_LOG: ghLog,
   };
-  for (const [taskDir, issueDir] of adapters) {
+  for (const [taskDir, issueDir, prDir] of adapters) {
     const task = path.join(home, taskDir, 'task-finish.sh');
     const issue = path.join(home, issueDir, 'issue-contract.sh');
     assert.equal(fs.statSync(task).mode & 0o777, 0o755);
@@ -2876,11 +2876,18 @@ try {
     assert.equal(finished.status, 0, finished.stderr);
     const invalidIssue = spawnSync('bash', [issue], { env, encoding: 'utf8' });
     assert.equal(invalidIssue.status, 2, 'installed Issue entrypoint must reject missing arguments before gh');
+    const loaded = spawnSync('bash', ['-c', 'source "$1/pr-review-mode.sh" || exit $?; declare -F jhw_pr_merge_reviewed_head\n' +
+      'test -r "$1/pr-round-execute.sh" || exit 8; source "$1/pr-round-contract.sh" || exit $?; declare -F ship_codex_signal_status',
+      'load', path.join(home, prDir)], { env: { ...env, REPO_NWO: 'example/repo', PR: '1', ROUND: '1', ROUND_HEAD: 'a'.repeat(40),
+      ROUND_BASE_OID: 'b'.repeat(40), ROUND_STARTED_AT: '2026-01-01T00:00:00Z', ROUND_PUSHED_AT: '2026-01-01T00:00:00Z' }, encoding: 'utf8' });
+    assert.equal(loaded.status, 0, loaded.stderr);
+    assert.equal(loaded.stdout, 'jhw_pr_merge_reviewed_head\nship_codex_signal_status\n', 'installed PR contracts must load from ' + prDir);
+    console.log('installed PR contracts loaded from ' + prDir);
   }
   assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse),
     Array.from({ length: 4 }, () => ['task', 'finish', '--task', 'fixture-task', '--claim', 'fixture-claim',
       '--status', 'handoff', '--validation', 'literal $(not-executed)', '--validation', 'second validation']));
-  assert.equal(fs.existsSync(ghLog), false, 'invalid installed Issue entry must not call real or fake gh');
+  assert.equal(fs.existsSync(ghLog), false, 'invalid Issue entry and loading the PR contracts must not call real or fake gh');
 } finally {
   fs.writeFileSync(host, saved);
   fs.chmodSync(host, savedMode);

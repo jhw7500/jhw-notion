@@ -18,10 +18,11 @@ async function fixture(run) {
     await mkdir(join(root, 'scripts'), { recursive: true });
     await mkdir(join(root, 'skills/claude/scripts'), { recursive: true });
     await copyFile(sourceGenerator, join(root, 'scripts/sync-codex-skills.mjs'));
-    for (const command of ['issue', 'task', 'recall']) {
+    for (const command of ['issue', 'task', 'pr', 'recall']) {
       await writeFile(join(root, `skills/claude/${command}.md`), `---\ndescription: ${command} contract\n---\n`);
     }
-    for (const [name, text] of [['issue-contract.sh', 'issue-runner'], ['task-finish.sh', 'task-runner']]) {
+    for (const [name, text] of [['issue-contract.sh', 'issue-runner'], ['task-finish.sh', 'task-runner'],
+      ['pr-review-mode.sh', 'pr-mode'], ['pr-round-contract.sh', 'pr-round'], ['pr-round-execute.sh', 'pr-execute']]) {
       await writeFile(join(root, 'skills/claude/scripts', name), `#!/bin/bash\nprintf '%s\\n' '${text}' "$@"\n`, { mode: 0o755 });
       await chmod(join(root, 'skills/claude/scripts', name), 0o755);
     }
@@ -40,6 +41,9 @@ test('generated helper references execute the correct canonical runner and survi
     for (const [command, name, expected] of [
       ['issue', 'issue-contract.sh', 'issue-runner'],
       ['task', 'task-finish.sh', 'task-runner'],
+      ['pr', 'pr-review-mode.sh', 'pr-mode'],
+      ['pr', 'pr-round-contract.sh', 'pr-round'],
+      ['pr', 'pr-round-execute.sh', 'pr-execute'],
     ]) {
       const reference = join(root, `skills/codex/jhw-${command}/references`, name);
       assert.equal((await lstat(reference)).isSymbolicLink(), true, `${command}: helper reference must be generated`);

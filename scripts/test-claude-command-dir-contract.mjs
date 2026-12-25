@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const commandDir = join(repoRoot, "skills", "claude");
 const entries = readdirSync(commandDir).sort();
-const runnerNames = ["issue-contract.sh", "task-finish.sh"];
+const runnerNames = ["issue-contract.sh", "pr-review-mode.sh", "pr-round-contract.sh", "pr-round-execute.sh", "task-finish.sh"];
 let skillCount = 0;
 
 assert.ok(entries.length > 0, "skills/claude must contain skill documents");
@@ -22,7 +22,7 @@ for (const name of entries) {
   if (name === "scripts") {
     assert.ok(lstatSync(path).isDirectory(), "scripts: contract assets must be a real directory");
     assert.deepEqual(readdirSync(path).sort(), runnerNames,
-      "scripts: only the two executable contracts belong in the command asset directory");
+      "scripts: only the listed contract scripts belong in the command asset directory");
     for (const runner of runnerNames) {
       const info = lstatSync(join(path, runner));
       assert.ok(info.isFile(), `${runner}: contract asset must be a regular file`);

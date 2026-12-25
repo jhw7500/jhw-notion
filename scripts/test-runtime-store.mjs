@@ -229,9 +229,11 @@ test('generated skill .omx state is rejected and its private stage is removed', 
 });
 
 test('skill runner bytes and modes are manifest-bound without requiring them in retained releases', async t => {
+  const runners = [['issue', 'issue-contract.sh'], ['task', 'task-finish.sh'], ['pr', 'pr-review-mode.sh'],
+    ['pr', 'pr-round-contract.sh'], ['pr', 'pr-round-execute.sh']];
   const root = fixture(t);
   const retained = await prepare(root);
-  for (const [commandName, runner] of [['issue', 'issue-contract.sh'], ['task', 'task-finish.sh']]) {
+  for (const [commandName, runner] of runners) {
     const source = fs.readFileSync(new URL('../skills/claude/scripts/' + runner, import.meta.url), 'utf8');
     write(root, 'skills/claude/scripts/' + runner, source, 0o755);
     const references = path.join(root, 'skills/codex/jhw-' + commandName + '/references');
@@ -240,7 +242,7 @@ test('skill runner bytes and modes are manifest-bound without requiring them in 
   }
   const current = await prepare(root);
   const published = releasePath(root, current);
-  for (const [commandName, runner] of [['issue', 'issue-contract.sh'], ['task', 'task-finish.sh']]) {
+  for (const [commandName, runner] of runners) {
     const file = path.join(published, 'skills/claude/scripts', runner);
     assert.equal(fs.statSync(file).mode & 0o777, 0o755);
     assert.equal(fs.readFileSync(file, 'utf8'), fs.readFileSync(path.join(root, 'skills/claude/scripts', runner), 'utf8'));
