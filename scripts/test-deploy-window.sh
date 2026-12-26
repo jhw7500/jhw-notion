@@ -16,7 +16,7 @@ import json, os, sys
 from pathlib import Path
 home, live = Path(os.environ["HOME"]), Path(os.environ["HOME"], "fixture-live")
 change = os.environ.get("FIXTURE_CHANGE", "")
-if sys.argv[1].startswith("--activate") and "FIXTURE_REFUSED" in os.environ:
+if sys.argv[1].startswith(os.environ.get("FIXTURE_REFUSED_BY", "--activate")) and "FIXTURE_REFUSED" in os.environ:
     print(json.dumps(dict(error=dict(code=os.environ["FIXTURE_REFUSED"])), separators=(",", ":")))
     sys.exit(1)
 if sys.argv[1] == "--activate":
@@ -69,11 +69,13 @@ chmod +x install.sh
 mkdir scripts
 cp "$(dirname "$driver")/deploy-quarantine.py" scripts/
 # 판별하지 못한 프로세스 목록만 정해 준다. 한 줄이 점검 한 번의 결과이고, 마지막 줄은 계속 되풀이한다.
+# FIXTURE_UNREAD는 환경 변수까지 읽는 점검(판정 함수를 넘긴 호출)에서만 나오는 것이다.
 cat > scripts/runtime-safety.mjs <<'STUB'
 const samples = (process.env.FIXTURE_UNCLASSIFIED ?? '[]').split('\n').map(line => JSON.parse(line));
+const unread = JSON.parse(process.env.FIXTURE_UNREAD ?? '[]');
 let next = 0;
 export const inspectUnclassified = process.env.FIXTURE_NO_LIST ? undefined
-  : () => samples[Math.min(next++, samples.length - 1)];
+  : (options, verify) => [...samples[Math.min(next++, samples.length - 1)], ...(verify ? unread : [])];
 STUB
 git add .
 git -c user.name=test -c user.email=test@localhost commit -qm fixture
@@ -331,8 +333,9 @@ if shows_pid 4100001 || shows_pid 4100002; then exit 1; fi
 grep -q '^=== 배포 안 함' "$fixture/output"
 [[ ! -e $HOME/fixture-live ]]
 # 다시 보니 없으면 없다고 한다. 소비자 때문에만 거부됐거나 목록을 낼 수 없는 설치기이면 지금까지처럼 수만 보여 준다.
-run_refused 3 stopped FIXTURE_COUNTS='1 0'
+run_refused 3 stopped FIXTURE_COUNTS='1 0' FIXTURE_UNREAD="[$(row 4400001 record_unreadable true)]"
 grep -q '지금은 판별하지 못한 프로세스가 없습니다' "$fixture/output"
+grep -q '계속 거부되면 이 출력을 작업 세션에' "$fixture/output"
 run_refused 3 stopped FIXTURE_COUNTS='0 1' FIXTURE_UNCLASSIFIED="[$always]"
 if shows_pid "$resident" || grep -q '판별하지 못한 프로세스' "$fixture/output"; then exit 1; fi
 run_refused 3 stopped FIXTURE_COUNTS='1 0' FIXTURE_NO_LIST=1
@@ -349,15 +352,23 @@ shows_pid "$resident"
 grep -q '^=== 배포 거부(rc 1, DEPLOY_INVENTORY_UNCERTAIN), live는 이전 release 그대로' "$fixture/output"
 run_refused 1 stopped FIXTURE_REFUSED=DEPLOY_CONSUMERS_ACTIVE FIXTURE_UNCLASSIFIED="[$always]"
 if shows_pid "$resident" || grep -q '판별하지 못한 프로세스' "$fixture/output"; then exit 1; fi
-# 세션을 연 채 하는 배포는 이 저장소의 런타임 파일을 가리키는 것만 거부하므로 그것만 보여 준다.
+# 활성화 다음의 bootstrap 갱신이 거부해도 보여 준다.
+run_refused 4 stopped FIXTURE_REFUSED=DEPLOY_INVENTORY_UNCERTAIN FIXTURE_REFUSED_BY=--refresh-bootstrap \
+  FIXTURE_UNCLASSIFIED="[$always]"
+shows_pid "$resident"
+grep -q '^=== 상태 확인 필요(activate rc 0, refresh rc 1,' "$fixture/output"
+# 세션을 연 채 하는 배포는 이 저장소의 런타임 파일을 가리키는 것만 거부하므로 그것만 보여 준다. 그 배포는 실행 중인
+# 서버의 환경 변수도 읽으므로, 환경 변수를 읽지 못한 것도 보여 준다.
 run_refused 1 compatible FIXTURE_REFUSED=DEPLOY_INVENTORY_UNCERTAIN \
-  FIXTURE_UNCLASSIFIED="[$always,$(row 4300001 record_unreadable true),$list_changed]"
+  FIXTURE_UNCLASSIFIED="[$always,$(row 4300001 record_unreadable true),$list_changed]" \
+  FIXTURE_UNREAD="[$(row 4400001 record_unreadable true)]"
 shows_pid 4300001
+shows_pid 4400001
 if shows_pid "$resident" || grep -q '목록이 바뀐' "$fixture/output"; then exit 1; fi
 kill "$resident"
 resident=
 rm "$fixture/bin/sleep"
-echo '8개 프로세스 점검 거부 안내 분기 통과'
+echo '9개 프로세스 점검 거부 안내 분기 통과'
 
 # 출력은 뒤에서 도는 tee가 화면과 로그에 쓴다. script가 만든 터미널은 배포 스크립트가 끝나면 바로 닫히므로,
 # 스크립트는 tee가 다 쓸 때까지 기다려야 한다. 가짜 tee로 쓰기가 늦는 경우, 끝나지 않는 경우, 먼저 죽은 경우를

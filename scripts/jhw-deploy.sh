@@ -265,12 +265,14 @@ const REASONS = {
   identity_changed: '점검하는 동안 바뀜',
   process_vanished: '점검하는 동안 끝남',
 };
+// 세션을 연 채 하는 배포는 실행 중인 서버의 환경 변수도 읽는다. 같은 것을 읽게 하려면 판정 함수를 넘겨야 한다.
+const verify = mode === 'compatible' ? () => false : undefined;
 const seen = new Map();
 let listChanged = 0;
 let unreadable = 0;
 for (let sample = 0; sample < SAMPLES; sample++) {
   if (sample) await new Promise(resolve => setTimeout(resolve, 200));
-  for (const {pid, cause, stopsCompatible} of inspectUnclassified({repositoryRoot: repo})) {
+  for (const {pid, cause, stopsCompatible} of inspectUnclassified({repositoryRoot: repo}, verify)) {
     if (mode === 'compatible' && !stopsCompatible) continue;
     if (pid !== null) seen.set(pid, {cause, count: (seen.get(pid)?.count ?? 0) + 1});
     else if (cause === 'pid_set_changed') listChanged++;
@@ -297,7 +299,7 @@ if (brief || listChanged) {
   console.log(`  잠깐 나타난 프로세스 ${brief}개, 목록이 바뀐 점검 ${SAMPLES}번 중 ${listChanged}번: 프로세스를 짧은 주기로 만드는 작업이 있으면 멈추고 다시 실행하세요.`);
 }
 if (!resident.length && !unreadable && !brief && !listChanged) {
-  console.log('  지금은 판별하지 못한 프로세스가 없습니다. 다시 실행하세요.');
+  console.log('  지금은 판별하지 못한 프로세스가 없습니다. 다시 실행하고, 계속 거부되면 이 출력을 작업 세션에 붙여 주세요.');
 }
 JS
 
@@ -871,7 +873,8 @@ else
   ./install.sh --activate-compatible "$REL" 2>&1 | tee "$TMP/activate.out"; rc=${PIPESTATUS[0]}
 fi
 code=$(grep -o '"code":"[A-Z_]*"' "$TMP/activate.out" | head -1 | cut -d'"' -f4)
-if [ "$code" = DEPLOY_INVENTORY_UNCERTAIN ]; then show_unclassified; fi
+if [ "$code" = DEPLOY_INVENTORY_UNCERTAIN ] ||
+   grep -qs '"code":"DEPLOY_INVENTORY_UNCERTAIN"' "$TMP/refresh.out"; then show_unclassified; fi
 after=$(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("releaseId") or "",d.get("recoveryPending"))')
 cur=${after% *}; pend=${after#* }
 echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"

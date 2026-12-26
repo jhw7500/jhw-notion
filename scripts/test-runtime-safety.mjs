@@ -9,7 +9,7 @@ import test from 'node:test';
 import {
   DeploymentError, trustedDirectory, trustedFile, acquireLease,
   inspectConsumers,
-  inspectUnclassified, observeSessionConsumers, requireQuiescence,
+  inspectRuntimeServers, inspectUnclassified, observeSessionConsumers, requireQuiescence,
 } from './runtime-safety.mjs';
 
 const uid = process.getuid();
@@ -66,6 +66,24 @@ test('unclassified processes are named for the deployment script while inventori
     }
     return true;
   });
+});
+
+test('the unclassified list reads the same records as an update that keeps sessions open', t => {
+  const options = procFixture(t);
+  const server = path.join(options.repositoryRoot, 'mcp-server/dist/index.js');
+  const binding = 'JHW_RUNTIME_SESSION_BINDING=opaque\0';
+  for (const [pid, environment] of [[100, Buffer.from([0x41, 0x3d, 0xb0, 0xa1, 0])], [101, binding + binding], [102, 'A=b\0']]) {
+    fs.writeFileSync(path.join(addProcess(options, pid, ['node', server]), 'environ'), environment);
+  }
+  const unbound = () => false;
+  assert.deepEqual(inspectRuntimeServers(options, unbound).unresolved, [100, 101]);
+  assert.deepEqual(inspectUnclassified(options, unbound), [
+    { pid: 100, cause: 'record_unreadable', stopsCompatible: true },
+    { pid: 101, cause: 'classification_unknown', stopsCompatible: true },
+  ]);
+  // A stopped update reads no environment and counts all three as consumers.
+  assert.deepEqual(inspectUnclassified(options), []);
+  assert.equal(inspectConsumers(options).counts.legacy, 3);
 });
 
 test('unclassified processes separate a changed process list and an unreadable one from a single process', t => {

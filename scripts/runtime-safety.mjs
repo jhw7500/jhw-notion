@@ -783,10 +783,11 @@ export function inspectConsumers(options = {}) {
 
 // For the deployment script alone: which processes one inventory could not classify, and why. Inventories, refusals and
 // journals keep counts only, so process numbers never reach the installer's output. stopsCompatible marks what an
-// update that keeps sessions open refuses over.
-export function inspectUnclassified(options = {}) {
+// update that keeps sessions open refuses over. That update also reads each server's environment, which happens only
+// with a verifier, so the script passes one to list the same processes.
+export function inspectUnclassified(options = {}, verifySessionConsumer) {
   const unclassified = [];
-  scanConsumers(options, undefined, null, unclassified);
+  scanConsumers(options, verifySessionConsumer, null, unclassified);
   return unclassified;
 }
 
