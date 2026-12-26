@@ -27,15 +27,20 @@
 
 [#353](https://github.com/jhw7500/jhw-notion/issues/353)부터 v2 정지 배포(`--activate`)는
 pointer를 바꾸기 전의 점검 6곳을 각각 다시 잴 수 있다. v2 `--rollback`이 consumer
-부재를 확인하는 점검과 bootstrap 전환의 정지 확인도 같은 함수를 쓴다.
+부재를 확인하는 점검도 같은 함수를 쓴다. 첫 설치와 v1·v2 전환은 최초 검사 뒤의 정지
+확인과 중단된 작업의 복구에 이 함수를 쓴다.
 
 - 표본이 `DEPLOY_INVENTORY_UNCERTAIN`이고 모든 consumer 수치가 0일 때만 다시 잰다.
   횟수와 간격은 위와 같은 최대 5회·200 ms다. consumer가 하나라도 보인 표본은 바로
   거부한다.
 - 통과 조건은 그대로 깨끗한 표본 하나다. 여러 표본을 합쳐 통과시키지 않는다.
-- 끝내 거부하면 결과의 `error.samples`에 그 점검이 잰 횟수를, `error.inventory`에
-  마지막 표본의 수치를 싣는다. 이 거부는 pointer를 바꾸기 전이므로 journal에 새 키를
-  남기지 않는다.
+- 끝내 `DEPLOY_INVENTORY_UNCERTAIN`으로 거부하면 결과의 `error.samples`에 그 점검이 잰
+  횟수를, `error.inventory`에 마지막 표본의 수치를 싣는다. `DEPLOY_CONSUMERS_ACTIVE`로
+  거부하면 앞 표본이 불확실했더라도 두 값을 싣지 않는다.
+- 이 점검들의 거부는 journal에 새 키를 남기지 않는다. 정지 배포와 v2 `--rollback`의 점검은
+  모두 pointer를 바꾸기 전에 한다. 첫 설치와 v1·v2 전환은 pointer를 게시하고 검증한
+  뒤에도 정지 확인을 한다. 여기서 거부하면 새 pointer가 live인 채 journal이 pending으로
+  남으므로, 원인을 없앤 뒤 같은 명령으로 복구한다.
 - 게시 구간 안의 두 점검이 모두 5회를 채워도 대기는 1.6초다. 정지 배포는 admission
   lock을 단독으로 쥐므로 이 구간의 제한은 5초다.
 - 세션을 연 채 하는 배포(`--activate-compatible`)와 `--prune`은 다시 재지 않는다. 열린
