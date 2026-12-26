@@ -106,7 +106,14 @@ function firstFailure(error, ms) {
   let first = error;
   while (first.cause instanceof Error) first = first.cause;
   const where = String(first.stack).split('\n').slice(0, 5).map(line => line.trim()).join(' < ');
-  return `${error.code ?? error.message} after ${Math.round(ms)} ms: ${where}`;
+  return `${error.code ?? error.message}${ms === undefined ? '' : ` after ${Math.round(ms)} ms`}: ${where}`;
+}
+// Wherever the body fails, the test output names the first error, not only the shared code.
+function showFirst(body) {
+  return async t => {
+    try { await body(t); }
+    catch (error) { if (error.cause instanceof Error) error.message = firstFailure(error); throw error; }
+  };
 }
 function canonical(value) {
   return Array.isArray(value) ? '[' + value.map(canonical).join(',') + ']' :
@@ -1145,11 +1152,12 @@ test('a session failure keeps its first error as a cause that JSON leaves out', 
     assert.equal(error.message, 'DEPLOY_SESSION_INVALID');
     assert.doesNotMatch(JSON.stringify(error), /cause|stack/);
   }
-  assert.match(firstFailure(waited, 0), /at sessionIndexLease /);
-  assert.doesNotMatch(firstFailure(damaged, 0), /at sessionIndexLease /);
+  assert.match(firstFailure(waited), /at sessionIndexLease /);
+  assert.doesNotMatch(firstFailure(damaged), /at sessionIndexLease /);
+  await assert.rejects(showFirst(() => { throw waited; })(), { code: 'DEPLOY_SESSION_INVALID', message: /at sessionIndexLease / });
 });
 
-test('inventory treats a record retired after its snapshot as not live', async t => {
+test('inventory treats a record retired after its snapshot as not live', showFirst(async t => {
   const f = await fixture(t);
   // Deterministic seam: retire a held record right before its post-snapshot lease probe.
   const binding = create(f, { kind: 'invocation' });
@@ -1192,4 +1200,4 @@ test('inventory treats a record retired after its snapshot as not live', async t
   assert.equal(code, 0, stderr);
   assert.deepEqual(errors, []);
   assert.ok(Number(output.split('\n')[1]) > 0 && inspections > 0, 'churn and inventory both ran: ' + JSON.stringify({ output, inspections }));
-});
+}));
