@@ -45,6 +45,10 @@ ship_timestamp_epoch() {
     date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$value" +%s 2>/dev/null
 }
 
+# The polling deadline is computed from these, so an unreadable value must stop here.
+ship_timestamp_epoch "$ROUND_STARTED_AT" >/dev/null || { echo "invalid ROUND_STARTED_AT" >&2; return 2 2>/dev/null || exit 2; }
+ship_timestamp_epoch "$ROUND_PUSHED_AT" >/dev/null || { echo "invalid ROUND_PUSHED_AT" >&2; return 2 2>/dev/null || exit 2; }
+
 ship_at_or_after() {
   local value_epoch boundary_epoch
   value_epoch="$(ship_timestamp_epoch "${1}")" || return 1
@@ -57,15 +61,16 @@ jhw_pr_app_snapshot() {
   [[ "$reviewer" == codex || "$reviewer" == gemini-code-assist ]] || return 2
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 2
   [[ "$ROUND_BASE_OID" =~ ^[0-9a-f]{40}$ ]] || return 2
-  # pipefail stays inside each substitution; without it a failed git diff is hashed as an empty one.
-  diff_hash="$(set -o pipefail; git diff --binary --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
+  # Plumbing diff-tree ignores porcelain diff config such as diff.relative, which can hide changes; -M is what git diff does by default.
+  # pipefail stays inside each substitution; without it a failed git diff-tree is hashed as an empty one.
+  diff_hash="$(set -o pipefail; git diff-tree -r -p -M --binary --no-ext-diff --ignore-submodules=none "$ROUND_BASE_OID" "$head" | node -e '
     const { createHash } = require("node:crypto");
     const chunks = [];
     process.stdin.on("data", chunk => chunks.push(chunk));
     process.stdin.on("end", () => process.stdout.write(createHash("sha256").update(Buffer.concat(chunks)).digest("hex")));
   ')" || return 1
   [[ "$diff_hash" =~ ^[0-9a-f]{64}$ ]] || return 1
-  metrics="$(set -o pipefail; git diff --numstat --no-ext-diff "$ROUND_BASE_OID" "$head" | node -e '
+  metrics="$(set -o pipefail; git diff-tree -r -M --numstat --no-ext-diff --ignore-submodules=none "$ROUND_BASE_OID" "$head" | node -e '
     let input = "";
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", chunk => input += chunk);

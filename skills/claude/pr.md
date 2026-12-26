@@ -259,7 +259,7 @@ review-triggering event보다 먼저 확인하며, 생성 전제 mutation은 누
 
 ## auto-fix 라운드 트리거 계약
 
-이 계약은 **재푸시 라운드(2+)에서만** 실행한다. `ROUND_STARTED_AT`은 push 직전 필터 경계, `ROUND_PUSHED_AT`은 성공한 push 직후 생성 유예 경계이고, `ROUND_HEAD`와 `ROUND_BASE_OID`는 push/base reconcile 후의 정확한 40자리 SHA다. App 요청 상태 파일은 요청 코멘트 ID·GitHub가 반환한 생성 시각·대상 HEAD·base OID를 보존하며, 같은 HEAD/base OID를 재시도할 때만 숨은 마커로 기존 요청을 재사용한다. 상태 갱신은 검증된 부모 디렉터리에서 `mktemp`로 배타 생성한 0600 regular file을 쓴 뒤 원자적으로 교체하며, 심링크·비정규 target은 거부한다. Claude/Gemini workflow는 push 완료 후 3회 폴링에 해당하는 180초 동안 현재 HEAD의 새 run 생성을 확인하고, 그 뒤에도 없으면 `TRIGGER_FAILED`다. 20분 `SHIP_TIMEOUT_MIN`은 **시작된 리뷰의 응답 대기**에만 적용한다.
+이 계약은 **재푸시 라운드(2+)에서만** 실행한다. `ROUND_STARTED_AT`은 push 직전 필터 경계, `ROUND_PUSHED_AT`은 성공한 push 직후 생성 유예 경계이고, `ROUND_HEAD`와 `ROUND_BASE_OID`는 push/base reconcile 후의 정확한 40자리 SHA다. App 요청 상태 파일은 요청 코멘트 ID·GitHub가 반환한 생성 시각·대상 HEAD·base OID를 보존하며, 같은 HEAD/base OID를 재시도할 때만 숨은 마커로 기존 요청을 재사용한다. 상태 갱신은 검증된 부모 디렉터리에서 `mktemp`로 배타 생성한 0600 regular file을 쓴 뒤 원자적으로 교체하며, 심링크·비정규 target은 거부한다. Claude/Gemini workflow는 push 완료 후 3회 폴링에 해당하는 180초 동안 현재 HEAD의 새 run 생성을 확인하고, 그 뒤에도 없으면 `TRIGGER_FAILED`다. 20분 `SHIP_TIMEOUT_MIN`은 **시작된 리뷰의 응답 대기**에만 적용한다. App 리뷰의 제한 시각은 요청 시각에, 워크플로우 리뷰의 제한 시각은 `ROUND_PUSHED_AT`에 이 시간을 더한 값이다. 새 셸에는 이 라운드에서 처음 정한 `ROUND_PUSHED_AT`을 그대로 넘긴다.
 
 라운드 계약은 `pr-round-contract.sh`와 `pr-round-execute.sh`에 있다. 이 둘만 떼어 실행하지 않는다. 같은 셸에서 `pr-review-mode.sh`를 먼저 불러오며, 복제한 접착 스크립트를 쓰는 경우 실행 전에 옛 repository·PR·head·base 좌표가 남았는지 고정 문자열로 검색한다.
 
@@ -335,9 +335,12 @@ collect
 폴링 루프(간격·타임아웃 적용). 본 하니스에서 긴 foreground `sleep`이 막히면 짧은 간격으로 반복하거나 `gh run watch`(BG)를 병용한다:
 
 ```bash
-INTERVAL=60; DEADLINE=$(( $(date +%s) + ${SHIP_TIMEOUT_MIN:-20}*60 ))
+INTERVAL=60
+# 라운드의 ROUND_PUSHED_AT이 기준이라, 이 블록을 새 셸에서 다시 실행해도 제한 시각이 밀리지 않는다.
+ROUND_PUSHED_EPOCH="$(ship_timestamp_epoch "$ROUND_PUSHED_AT")" || { echo "invalid ROUND_PUSHED_AT" >&2; return 2 2>/dev/null || exit 2; }
+DEADLINE=$(( ROUND_PUSHED_EPOCH + SHIP_TIMEOUT_MIN * 60 ))
 # 폴링은 "한 번 collect → 에이전트가 판정"의 반복이다. 긴 foreground sleep이 막히면
-# break 하지 말고 **에이전트가 다음 차례에 collect()를 다시 호출**(≈INTERVAL 간격)해 DEADLINE까지 반복한다.
+# break 하지 말고 **에이전트가 다음 차례에 collect()를 다시 호출**(≈INTERVAL 간격)해 아래 종료 조건까지 반복한다.
 SHIP_SIGNAL_FILE=''; SHIP_SIGNAL_DIR=''
 ship_signal_file_prepare || return
 if ! ship_signal_cleanup_install; then
@@ -354,8 +357,9 @@ fi
 ship_signal_cleanup_finish || return
 # 워크플로우 리뷰어는 Bash 도구의 run_in_background:true로 `gh run watch <run-id> --exit-status`를
 # 실행해 라이브 대기(완료 시 task-notification). 셸 `&`/nohup이 아니라 하니스가 추적하는 BG.
-# 모든 expected 리뷰어가 terminal(CLEAN/FEEDBACK/FAILED/TRIGGER_FAILED)이거나
-# 시작된 리뷰가 now>=DEADLINE(→남은 PENDING=TIMEOUT)이면 종료한다.
+# 모든 expected 리뷰어가 terminal(CLEAN/FEEDBACK/FAILED/TRIGGER_FAILED/TIMEOUT)이면 종료한다.
+# DEADLINE은 워크플로우 리뷰어에만 적용한다. now>=DEADLINE이면 남은 PENDING을 TIMEOUT으로 판정한다.
+# App 리뷰어는 요청 시각부터 SHIP_TIMEOUT_MIN분을 기다린다. Codex는 ship_codex_signal_status의 TIMEOUT만 따른다.
 # auto-fix 재푸시 후엔 ROUND_HEAD/SHA를 다시 잡고 라운드 트리거 계약부터 재시작한다.
 ```
 

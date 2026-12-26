@@ -1049,12 +1049,12 @@ if (argv[0] === "rev-parse" && argv[1] === "--show-toplevel") {
   process.exit(0);
 }
 
-if (argv[0] === "diff" && argv.includes("--numstat") && argv.includes("--no-ext-diff")) {
+if (argv.slice(0, -2).join(" ") === "diff-tree -r -M --numstat --no-ext-diff --ignore-submodules=none") {
   process.stdout.write(state.diffNumstat || "");
   process.exit((state.failedDiffs || []).includes("--numstat") ? 128 : 0);
 }
 
-if (argv[0] === "diff" && argv.includes("--binary") && argv.includes("--no-ext-diff")) {
+if (argv.slice(0, -2).join(" ") === "diff-tree -r -p -M --binary --no-ext-diff --ignore-submodules=none") {
   process.stdout.write(state.diffText || "");
   process.exit((state.failedDiffs || []).includes("--binary") ? 128 : 0);
 }
@@ -1483,11 +1483,120 @@ function withDirectCodexReceipt(state = {}) {
   };
 }
 
+// Git settings that change what git diff shows must not change the snapshot of an App request (#357).
+async function assertAppSnapshotIgnoresGitSettings(roundContract) {
+  const source = roundContract.match(/^jhw_pr_app_snapshot\(\) \{\n[\s\S]*?\n\}$/m);
+  assert.ok(source, "jhw_pr_app_snapshot must be defined in the round contract");
+  const root = await mkdtemp(join(tmpdir(), "jhw-pr-real-snapshot-"));
+  // Inherited GIT_* variables could point these calls at the caller's repository, as in the drift fixture above.
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "contract",
+    GIT_AUTHOR_EMAIL: "contract@example.invalid",
+    GIT_COMMITTER_NAME: "contract",
+    GIT_COMMITTER_EMAIL: "contract@example.invalid",
+  };
+  const git = async (...args) => (await execFileAsync("git", args, { cwd: root, env, encoding: "buffer" })).stdout;
+  const gitlink = (commit) => git("update-index", "--add", "--cacheinfo", `160000,${commit},module`);
+  try {
+    await git("init", "-q");
+    await mkdir(join(root, "src"));
+    const numbered = Array.from({ length: 20 }, (_, index) => `line ${index}\n`).join("");
+    // Git matches submodule.<name>.ignore to a path only through .gitmodules.
+    await writeFile(join(root, ".gitmodules"), "[submodule \"module\"]\n\tpath = module\n\turl = ./module\n");
+    await writeFile(join(root, "root.txt"), "one\n");
+    await writeFile(join(root, "old-name.txt"), numbered);
+    await writeFile(join(root, "src", "app.txt"), "one\n");
+    await git("add", "--all");
+    await gitlink("1".repeat(40));
+    await git("commit", "-qm", "base");
+    const base = String(await git("rev-parse", "HEAD")).trim();
+    await writeFile(join(root, "root.txt"), "two\n");
+    await writeFile(join(root, "src", "app.txt"), "two\n");
+    await git("mv", "old-name.txt", "new-name.txt");
+    await git("add", "root.txt", "src/app.txt");
+    await gitlink("2".repeat(40));
+    await git("commit", "-qm", "head");
+    const head = String(await git("rev-parse", "HEAD")).trim();
+    // Without any setting the snapshot is the plain git diff, so tokens issued before #357 stay valid.
+    const hash = createHash("sha256").update(await git("diff", "--binary", "--no-ext-diff", base, head)).digest("hex");
+    for (const folder of [".", "src"]) {
+      for (const setting of [null, ["diff.relative", "true"], ["diff.ignoreSubmodules", "all"],
+        ["submodule.module.ignore", "all"], ["diff.renames", "false"], ["diff.noprefix", "true"]]) {
+        const { stdout } = await execFileAsync("bash", ["-c", [
+          source[0],
+          `jhw_pr_app_snapshot codex ${head} || exit`,
+          "printf '%s files=%s lines=%s' \"$JHW_PR_APP_DIFF_HASH\" \"$JHW_PR_APP_CHANGED_FILES\" \"$JHW_PR_APP_CHANGED_LINES\"",
+        ].join("\n")], {
+          cwd: join(root, folder),
+          env: {
+            ...env, REPO_NWO: "example/repo", PR: "42", ROUND_BASE_OID: base,
+            ...(setting ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: setting[0], GIT_CONFIG_VALUE_0: setting[1] } : {}),
+          },
+        });
+        assert.equal(stdout, `${hash} files=4 lines=6`,
+          `the App snapshot in ${folder} with ${setting ? setting.join("=") : "no setting"} must cover every change`);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// The polling block runs again in a new shell on every turn, so its deadline must come from the round (#357).
+async function assertPollingDeadline(skillText) {
+  const block = skillText.match(/```bash\n(INTERVAL=[\s\S]*?)\nSHIP_SIGNAL_FILE=/);
+  assert.ok(block, "pr.md must set the polling deadline at the start of the polling block");
+  // The block is run as written, at the top level, and inside a function; `changed` replaces a value after the contract is loaded.
+  const poll = async (now, values, { changed = "", topLevel = false } = {}) => {
+    const script = [
+      `source '${join(repoRoot, "skills", "claude", "scripts", "pr-round-contract.sh")}' || exit`,
+      "date() { if [[ \"$*\" == +%s ]]; then printf '%s\\n' \"$TEST_NOW\"; else command date \"$@\"; fi; }",
+      changed,
+      topLevel ? block[1] : `poll() {\n${block[1]}\n}\npoll || exit`,
+      "printf '%s' \"$DEADLINE\"",
+    ].join("\n");
+    try {
+      return (await execFileAsync("bash", ["-c", script], {
+        env: {
+          PATH: process.env.PATH, TEST_NOW: String(now), REPO_NWO: "example/repo", PR: "42", ROUND: "1",
+          ROUND_HEAD: currentHead, ROUND_BASE_OID: currentBaseOid,
+          ROUND_STARTED_AT: roundStartedAt, ROUND_PUSHED_AT: requestCreatedAt, ...values,
+        },
+      })).stdout;
+    } catch (error) {
+      return `stopped rc=${error.code} ${error.stdout}${error.stderr}`;
+    }
+  };
+  for (const [values, minutes] of [[{}, 20], [{ SHIP_TIMEOUT_MIN: "7" }, 7]]) {
+    for (const now of [requestEpoch + 5, requestEpoch + 3600]) {
+      assert.equal(await poll(now, values), String(requestEpoch + minutes * 60),
+        `a new shell ${now - requestEpoch} seconds into the round must keep the ${minutes} minute deadline of the round`);
+    }
+  }
+  assert.equal(await poll(requestEpoch + 5, {}, { topLevel: true }), String(requestEpoch + 20 * 60));
+  for (const name of ["ROUND_STARTED_AT", "ROUND_PUSHED_AT"]) {
+    assert.equal(await poll(requestEpoch + 5, { [name]: "yesterday" }, { changed: "printf 'loaded '" }), `stopped rc=2 invalid ${name}\n`,
+      `an unreadable ${name} must stop the contract from loading`);
+  }
+  for (const topLevel of [false, true]) {
+    assert.equal(await poll(requestEpoch + 5, {}, { changed: "ROUND_PUSHED_AT=yesterday", topLevel }), "stopped rc=2 invalid ROUND_PUSHED_AT\n",
+      `an unreadable round time must stop the polling ${topLevel ? "at the top level" : "in a function"} instead of giving a deadline`);
+  }
+  // An App request can come long after the push, so its limit starts at the request (#357 review).
+  assert.match(skillText, /^# DEADLINE은 워크플로우 리뷰어에만 적용한다\. [^\n]*\n# App 리뷰어는 요청 시각부터 SHIP_TIMEOUT_MIN분을 기다린다\. Codex는 ship_codex_signal_status의 TIMEOUT만 따른다\.$/m,
+    "the polling exit rule must not end an App review at the workflow deadline");
+}
+
 async function main() {
   const skillText = await readFile(canonicalPr, "utf8");
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
   await assertInstalledContractLoading(skillText);
+  await assertAppSnapshotIgnoresGitSettings(roundContract);
+  await assertPollingDeadline(skillText);
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {
     const rendered = prText.replace(/\$([1-9])/g, (token, index) => args[Number(index) - 1] ?? token);
     assert.ok(rendered === prText,

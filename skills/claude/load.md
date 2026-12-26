@@ -65,9 +65,11 @@ GIT_N="${GIT_N:-20}"; SES_N="${SES_N:-30}"
 SINCE_EPOCH=0; [ -n "${SINCE:-}" ] && SINCE_EPOCH="$(date -d "$SINCE" +%s 2>/dev/null || echo 0)"
 
 emit_git() {
-  git rev-parse --git-dir >/dev/null 2>&1 || return 0
+  # 옛 git은 숫자가 아닌 개수를 오류 없이 0건으로 처리한다.
+  [[ "$GIT_N" =~ ^[0-9]+$ ]] || { echo "[git] 커밋 기록을 읽지 못함 (개수가 숫자가 아님: $GIT_N)" >&2; return 0; }
   git log -n "$GIT_N" ${SINCE:+--since="$SINCE"} ${AUTHOR:+--author="$AUTHOR"} \
-    --pretty=format:'%ct%x09[git]%x09%s' 2>/dev/null
+    --pretty=format:'%ct%x09[git]%x09%s' ||
+    echo "[git] 커밋 기록을 읽지 못함 (git log 종료 코드 $?)" >&2
   echo
 }
 
@@ -90,7 +92,7 @@ emit_session() {
 
 # 활성 소스만 emit (기본 둘 다). 정렬·로컬TZ 변환.
 { emit_git; emit_session; } \
-  | awk -F'\t' '($1+0)>0' \
+  | awk -F'\t' '($(1)+0)>0' \
   | sort -n -k1,1 -s \
   | while IFS=$'\t' read -r ep src txt; do
       printf '%s  %-9s %s\n' "$(date -d "@$ep" '+%m-%d %H:%M' 2>/dev/null || date -r "$ep" '+%m-%d %H:%M' 2>/dev/null || echo '??-?? ??:??')" "$src" "$txt"
@@ -119,6 +121,7 @@ jhw_history_by_id(project_id="<현재 저장소와의 연결을 확인한 프로
 - **타임존 일관성 / 이식성** — 세션 타임스탬프(UTC Z)와 깃 `%ct`(epoch)는 모두 절대시각이므로 epoch→로컬시각 변환으로 **로컬 TZ 통일** 표기 (GNU `date -d @epoch` 우선, BSD/macOS는 `date -r` 폴백). 노션은 날짜만 있어 `00:00`에 배치.
 - **세션 파싱 전제** — 세션 소스는 `jq` 필요. 타임스탬프는 UTC-Z 포맷을 가정하며, 파싱 실패 행은 조용히 제외된다. 하니스 주입 노이즈(`<command-*>` / `<local-command*>` / `<bash-*>` / `<system-reminder>` / `<task-notification>`)로 시작하는 행도 제외.
 - **노션 결손 허용** — 프로젝트별 조회 실패는 그 프로젝트에 표시하고 성공한 타임라인은 유지한다. 검색·이력 조회가 모두 실패해도 세션과 깃 결과는 출력한다.
+- **깃 결손 허용** — `[git] 커밋 기록을 읽지 못함` 줄이 나오면 git이 출력한 이유와 함께 결과에 표시하고, 커밋 0건으로 보고하지 않는다. 세션과 노션 결과는 계속 출력한다.
 - **빈 결과** — 모든 활성 소스가 0건이면 빈 타임라인 대신 「조회 결과 없음 (소스: …)」를 출력한다.
 - **에이전트 로그 제외** — `agent-*.jsonl`은 서브에이전트 로그이므로 기본 제외 (cclog와 동일).
 - **민감정보** — 토큰/키 노출 우려 시 사용자에게 경고 후 출력. 본문은 160자로 절단.
