@@ -19,7 +19,7 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
   - 단축 플래그 `--session` / `--notion` / `--git` 중 하나라도 있으면 **명시된 것만** 사용 (기본 전체를 덮어씀)
   - `--source`와 단축 플래그가 함께 오면 **`--source`가 우선**이며 단축 플래그는 무시된다
 - `--last N` — 소스별 최근 N개 (깃: 커밋 N개, 세션: 메시지 N턴, 노션: 이벤트 N개). **기본값: 깃 20 · 세션 30 · 노션 20.** (cclog의 기본 "전체"와 달리, 머지 타임라인을 한정하려 소스별 상한을 둔다.)
-- `--since <when>` — 기간 경계. 깃 `--since`로 전달, 세션·노션은 그 날짜 이후 이벤트만. 예: `--since today`, `--since "1 week ago"`, `--since 2026-06-01`. (`--since` 지정 시 `--last` 상한은 보조로 함께 적용)
+- `--since <when>` — 기간 경계. 세션과 깃은 같은 기준 시각 이후, 노션은 그 날짜 이후 이벤트만. `today`, `yesterday`, `YYYY-MM-DD`(뒤에 `HH:MM` 가능), `N hours|days|weeks|months|years ago`로 쓴 지난 시각만 받으므로 다른 표현은 이 표기로 바꿔 넘긴다. 시각이 없는 날짜는 그날 0시부터 센다. 예: `--since today`, `--since "1 week ago"`, `--since 2026-06-01`. (`--since` 지정 시 `--last` 상한은 보조로 함께 적용)
 - `--tools` — 세션 소스에 도구 호출(tool_use) 요약까지 포함 (cclog `--tools`와 동일)
 - `--author <name>` — 깃 author 필터 (기본: 전체)
 
@@ -62,12 +62,24 @@ argument-hint: "[--source session,notion,git] [--last N] [--since <when>] [--too
 ```bash
 SESSION_DIR="$HOME/.claude/projects/$(pwd -P | sed 's#/#-#g')"   # 세션: 실행 cwd 기준 (cclog와 동일)
 GIT_N="${GIT_N:-20}"; SES_N="${SES_N:-30}"
-SINCE_EPOCH=0; [ -n "${SINCE:-}" ] && SINCE_EPOCH="$(date -d "$SINCE" +%s 2>/dev/null || echo 0)"
+SINCE_EPOCH=0
+if [ -n "${SINCE:-}" ]; then
+  # date와 git은 같은 글자를 다른 시각으로 읽고, date는 `06-20`이나 `2 weeks`도 엉뚱한 시각으로 받는다.
+  # 그래서 뜻이 하나인 지난 시각만 받고, 한 번만 계산해 두 소스에 같이 쓴다.
+  SINCE_TIME='[ t][0-9]{1,2}:[0-9]{2}(:[0-9]{2})?( ?(z|[+-][0-9]{2}:?[0-9]{2}))?'
+  SINCE_FORMS="^(today|yesterday|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}($SINCE_TIME)?|[0-9]+ (hour|day|week|month|year)s? ago)\$"
+  SINCE_TEXT="$(printf '%s' "$SINCE" | tr '[:upper:]' '[:lower:]')"
+  [[ "$SINCE_TEXT" =~ $SINCE_FORMS ]] || SINCE_TEXT=invalid
+  case "$SINCE_TEXT" in today|yesterday) SINCE_TEXT="$SINCE_TEXT 00:00" ;; esac
+  SINCE_EPOCH="$(date -d "$SINCE_TEXT" +%s 2>/dev/null)" && [ "$SINCE_EPOCH" -ge 0 ] && [ "$SINCE_EPOCH" -le "$(date +%s)" ] ||
+    { echo "[기간] --since를 읽지 못함: $SINCE (today, yesterday, 2026-06-01, 1 week ago 같은 지난 시각만 받는다)" >&2; return 2 2>/dev/null || exit 2; }
+  echo "[기간] $(date -d "@$SINCE_EPOCH" '+%Y-%m-%d %H:%M') 이후" >&2
+fi
 
 emit_git() {
   # 옛 git은 숫자가 아닌 개수를 오류 없이 0건으로 처리한다.
   [[ "$GIT_N" =~ ^[0-9]+$ ]] || { echo "[git] 커밋 기록을 읽지 못함 (개수가 숫자가 아님: $GIT_N)" >&2; return 0; }
-  git log -n "$GIT_N" ${SINCE:+--since="$SINCE"} ${AUTHOR:+--author="$AUTHOR"} \
+  git log -n "$GIT_N" ${SINCE:+--max-age="$SINCE_EPOCH"} ${AUTHOR:+--author="$AUTHOR"} \
     --pretty=format:'%ct%x09[git]%x09%s' ||
     echo "[git] 커밋 기록을 읽지 못함 (git log 종료 코드 $?)" >&2
   echo
@@ -118,10 +130,11 @@ jhw_history_by_id(project_id="<현재 저장소와의 연결을 확인한 프로
 
 - **조회 전용** — 세션/노션/깃 어느 것도 수정하지 않는다.
 - **경로 규칙** — 세션 base는 `$HOME/.claude/projects/`, slug는 cwd 절대경로의 `/`→`-` 치환 (cclog/import와 동일). 세션 디렉터리는 Claude Code가 **실행 cwd 기준**으로 만들므로 cclog와 동일하게 `pwd -P`를 쓴다(하위 디렉터리에서 실행하면 cclog처럼 세션을 못 찾을 수 있음 — 같은 한계). 노션 프로젝트명만 git 루트를 우선해 하위 디렉터리 실행에 견디게 한다.
-- **타임존 일관성 / 이식성** — 세션 타임스탬프(UTC Z)와 깃 `%ct`(epoch)는 모두 절대시각이므로 epoch→로컬시각 변환으로 **로컬 TZ 통일** 표기 (GNU `date -d @epoch` 우선, BSD/macOS는 `date -r` 폴백). 노션은 날짜만 있어 `00:00`에 배치.
+- **타임존 일관성 / 이식성** — 세션 타임스탬프(UTC Z)와 깃 `%ct`(epoch)는 모두 절대시각이므로 epoch→로컬시각 변환으로 **로컬 TZ 통일** 표기 (GNU `date -d @epoch` 우선, BSD/macOS는 `date -r` 폴백). `--since`를 읽는 데는 GNU `date -d`가 필요하며, 없으면 어떤 값을 줘도 `[기간] --since를 읽지 못함`으로 멈춘다. 노션은 날짜만 있어 `00:00`에 배치.
 - **세션 파싱 전제** — 세션 소스는 `jq` 필요. 타임스탬프는 UTC-Z 포맷을 가정하며, 파싱 실패 행은 조용히 제외된다. 하니스 주입 노이즈(`<command-*>` / `<local-command*>` / `<bash-*>` / `<system-reminder>` / `<task-notification>`)로 시작하는 행도 제외.
 - **노션 결손 허용** — 프로젝트별 조회 실패는 그 프로젝트에 표시하고 성공한 타임라인은 유지한다. 검색·이력 조회가 모두 실패해도 세션과 깃 결과는 출력한다.
 - **깃 결손 허용** — `[git] 커밋 기록을 읽지 못함` 줄이 나오면 git이 출력한 이유와 함께 결과에 표시하고, 커밋 0건으로 보고하지 않는다. 세션과 노션 결과는 계속 출력한다.
+- **기간 표시** — `[기간] … 이후` 줄의 시각을 요약 라인의 기간으로 쓴다. `[기간] --since를 읽지 못함`이 나오면 어느 소스의 결과도 내지 말고 사용자에게 날짜를 다시 묻는다.
 - **빈 결과** — 모든 활성 소스가 0건이면 빈 타임라인 대신 「조회 결과 없음 (소스: …)」를 출력한다.
 - **에이전트 로그 제외** — `agent-*.jsonl`은 서브에이전트 로그이므로 기본 제외 (cclog와 동일).
 - **민감정보** — 토큰/키 노출 우려 시 사용자에게 경고 후 출력. 본문은 160자로 절단.
