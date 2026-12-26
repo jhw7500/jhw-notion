@@ -65,6 +65,8 @@ GIT_N="${GIT_N:-20}"; SES_N="${SES_N:-30}"
 SINCE_EPOCH=0; [ -n "${SINCE:-}" ] && SINCE_EPOCH="$(date -d "$SINCE" +%s 2>/dev/null || echo 0)"
 
 emit_git() {
+  # 옛 git은 숫자가 아닌 개수를 오류 없이 0건으로 처리한다.
+  [[ "$GIT_N" =~ ^[0-9]+$ ]] || { echo "[git] 커밋 기록을 읽지 못함 (개수가 숫자가 아님: $GIT_N)" >&2; return 0; }
   git log -n "$GIT_N" ${SINCE:+--since="$SINCE"} ${AUTHOR:+--author="$AUTHOR"} \
     --pretty=format:'%ct%x09[git]%x09%s' ||
     echo "[git] 커밋 기록을 읽지 못함 (git log 종료 코드 $?)" >&2

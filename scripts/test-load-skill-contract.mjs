@@ -69,9 +69,16 @@ try {
   assert.doesNotMatch(noMatch.stdout, /\[git\]/);
   assert.equal(noMatch.stderr, "", "no matching commit is not a failure");
 
+  // Older git (seen with 2.34.1) reads a count that is not a number as 0 and succeeds, so the block must refuse it itself.
+  for (const count of ["abc", "20x", "-1"]) {
+    const refused = load(repository, { GIT_N: count });
+    assert.doesNotMatch(refused.stdout, /\[git\]/);
+    assert.equal(refused.stderr, `[git] 커밋 기록을 읽지 못함 (개수가 숫자가 아님: ${count})\n`);
+  }
+  assert.match(load(repository, { GIT_N: "1" }).stdout, /\[git\] +git row$/m);
+
   for (const [name, cwd, values, reason] of [
     ["an invalid author pattern", repository, { AUTHOR: "[" }, /fatal: /],
-    ["an invalid commit count", repository, { GIT_N: "abc" }, /fatal: /],
     ["a repository without commits", empty, {}, /fatal: .*does not have any commits/],
     ["a folder outside any repository", plain, { GIT_CEILING_DIRECTORIES: root }, /fatal: not a git repository/],
     ["a git that cannot run", repository, { PATH: `${brokenBin}:${process.env.PATH}` }, /^git is broken$/m],
