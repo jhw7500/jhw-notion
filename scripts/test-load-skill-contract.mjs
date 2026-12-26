@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Runs the documented local timeline of /jhw:load (skills/claude/load.md) in throwaway repositories.
 // A failed git log must be visible, and the session rows must still appear (#357).
+// --since must give both sources the same boundary, and an unreadable one must stop the block (#366).
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -33,13 +34,15 @@ const env = {
 };
 for (const name of ["SINCE", "AUTHOR", "GIT_N", "SES_N"]) delete env[name];
 
-function folder(name) {
+const sessionRow = (epoch, text) =>
+  `${JSON.stringify({ type: "user", timestamp: new Date(epoch * 1000).toISOString(), message: { content: text } })}\n`;
+
+function folder(name, rows = sessionRow(Date.UTC(2026, 0, 1) / 1000, "session row")) {
   const path = join(root, name);
   const sessions = join(home, ".claude", "projects", path.replaceAll("/", "-"));
   mkdirSync(path);
   mkdirSync(sessions, { recursive: true });
-  writeFileSync(join(sessions, "a.jsonl"),
-    `${JSON.stringify({ type: "user", timestamp: "2026-01-01T00:00:00.000Z", message: { content: "session row" } })}\n`);
+  writeFileSync(join(sessions, "a.jsonl"), rows);
   return path;
 }
 
@@ -89,8 +92,61 @@ try {
     assert.match(failed.stderr, reason, `${name} must show the reason git gave`);
   }
 
+  // One commit and one session row at each moment. The zone puts the local time near noon, so a boundary taken from the
+  // current time of day never looks like midnight, and the date cannot change during the run.
+  const now = Math.floor(Date.now() / 1000);
+  const west = new Date(now * 1000).getUTCHours() - 12;
+  const today = Math.floor((now - west * 3600) / 86400) * 86400 + west * 3600;
+  const local = (epoch) => new Date((epoch - west * 3600) * 1000).toISOString();
+  const moments = [["older", today - 86401], ["yesterday", today - 86400], ["late yesterday", today - 1], ["today", today]];
+  const dated = folder("dated", moments.map(([text, epoch]) => sessionRow(epoch, text)).join(""));
+  git(dated, "init", "-q");
+  for (const [text, epoch] of moments) {
+    const date = `${epoch} +0000`;
+    execFileSync("git", ["commit", "-q", "--allow-empty", "-m", text],
+      { cwd: dated, env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+  }
+  const since = (value) => spawnSync("bash", ["-c", block[1]],
+    { cwd: dated, env: { ...env, TZ: `TST${west}`, SINCE: value }, encoding: "utf8" });
+  const day = local(today - 86400).slice(0, 10);
+  for (const [value, from, start] of [
+    ["today", 3, today],
+    ["Today", 3, today],
+    ["yesterday", 1, today - 86400],
+    [day, 1, today - 86400],
+    [`${day} 23:59:59`, 2, today - 1],
+    [`${day}T23:59:59`, 2, today - 1],
+    [new Date((today - 1) * 1000).toISOString().replace(".000", ""), 2, today - 1],
+  ]) {
+    const found = since(value);
+    assert.equal(found.status, 0, found.stderr);
+    for (const [source, label] of [["git", ""], ["session", "U: "]]) {
+      const rows = [...found.stdout.matchAll(new RegExp(`\\[${source}\\] +${label}(.*)$`, "gm"))].map((match) => match[1]);
+      assert.deepEqual(rows, moments.slice(from).map(([text]) => text), `--since ${value} must start the ${source} rows at ${local(start)}`);
+    }
+    assert.equal(found.stderr, `[기간] ${local(start).slice(0, 16).replace("T", " ")} 이후\n`, `--since ${value} must show the boundary in use`);
+  }
+  for (const [value, from] of [["1 hour ago", 4], ["30 hours ago", 2], ["1 day ago", 2], ["3 weeks ago", 0]]) {
+    const found = since(value);
+    assert.equal(found.status, 0, found.stderr);
+    for (const source of ["git", "session"]) {
+      assert.equal(found.stdout.split(`[${source}]`).length - 1, moments.length - from, `--since ${value} must bound the ${source} rows`);
+    }
+  }
+  // GNU date does not fail on the second line: it reads each value as some other moment. The third line is in the future.
+  for (const value of ["last wek", "2026-13-45", "1.week.ago", "1960-01-01", "noon", `x ${day}`, `${day}x`,
+    "06-20", "03-05", "2 weeks", "a week ago", "2026", "7", "monday", `${day} yesterday`,
+    "tomorrow", local(today + 2 * 86400).slice(0, 10)]) {
+    const refused = since(value);
+    assert.equal(refused.stderr, `[기간] --since를 읽지 못함: ${value} (today, yesterday, 2026-06-01, 1 week ago 같은 지난 시각만 받는다)\n`);
+    assert.equal(refused.stdout, "", `--since ${value} must not show rows of another period`);
+    assert.equal(refused.status, 2);
+  }
+
   assert.match(skill, /^- \*\*깃 결손 허용\*\* — [^\n]*`\[git\] 커밋 기록을 읽지 못함`[^\n]*0건/m,
     "load.md must tell the assistant to report unread git history instead of zero commits");
+  assert.match(skill, /^- \*\*기간 표시\*\* — [^\n]*`\[기간\] --since를 읽지 못함`[^\n]*다시 묻는다/m,
+    "load.md must tell the assistant to ask again instead of showing another period");
   console.log("load skill contract: ok");
 } finally {
   rmSync(root, { recursive: true, force: true });
