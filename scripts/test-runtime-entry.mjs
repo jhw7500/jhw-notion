@@ -311,13 +311,14 @@ test('hook runner and core retain admission after the fixture supervisor exits',
 // Break caught: non-SessionEnd hook cores that consume SIGTERM forever must
 // still release their inherited admission lease within a fixed grace period.
 test('every hook event escalates an ignored SIGTERM to SIGKILL', async t => {
-  const hookBody="process.on('SIGTERM',()=>{}); setTimeout(()=>process.exit(0),1200); setInterval(()=>{},1000);";
+  // The core must outlive the limit below: if it ended first, a runner that never sends SIGKILL would pass too.
+  const hookBody="process.on('SIGTERM',()=>{}); setTimeout(()=>process.exit(0),30000); setInterval(()=>{},1000);";
   const f=await fixture(t,undefined,hookBody,{
     'runtime-entry.mjs':bytes=>bytes.replace("event==='SessionEnd' ? 2000 : 8000","event==='SessionEnd' ? 100 : 100"),
   });
   for (const event of ['PreToolUse','UserPromptSubmit','PostToolUse','SessionEnd']) {
     const result=spawnSync(path.join(f.bootstrap,'jhw-runtime-hook'),['--adapter','claude','--event',event],{
-      input:'{}',encoding:'utf8',timeout:900,
+      input:'{}',encoding:'utf8',timeout:5000,
     });
     assert.equal(result.error,undefined,String(result.error));
     assert.equal(result.status,0,result.stderr);

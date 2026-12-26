@@ -101,6 +101,13 @@ function resolve(f, token, options = {}) {
 function inspect(f) { return store.inspectSessionBindings({ repositoryRoot: f.root }); }
 function sessionPath(f, id, name) { return path.join(f.root, '.jhw-runtime/sessions', id, name); }
 function failure(fn) { assert.throws(fn, { code: 'DEPLOY_SESSION_INVALID' }); }
+// Every session check reports the same code. The deepest cause tells which one failed first.
+function firstFailure(error, ms) {
+  let first = error;
+  while (first.cause instanceof Error) first = first.cause;
+  const where = String(first.stack).split('\n').slice(0, 5).map(line => line.trim()).join(' < ');
+  return `${error.code ?? error.message} after ${Math.round(ms)} ms: ${where}`;
+}
 function canonical(value) {
   return Array.isArray(value) ? '[' + value.map(canonical).join(',') + ']' :
     value !== null && typeof value === 'object' ? '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}' : JSON.stringify(value);
@@ -1122,6 +1129,26 @@ test('an unbound lineage may end at a process whose parent is outside the PID na
   assert.doesNotThrow(() => store.assertNoSessionAncestor({ repositoryRoot: f.root, pid: top }));
 });
 
+// Break caught: every session failure looks alike, so a CI log cannot tell a lock wait from a damaged record.
+test('a session failure keeps its first error as a cause that JSON leaves out', async t => {
+  const f = await fixture(t);
+  const caught = () => { try { inspect(f); } catch (error) { return error; } assert.fail('inventory must fail'); };
+  const binding = create(f, { kind: 'invocation' });
+  const holder = acquireLease(path.join(f.root, '.jhw-runtime/session-index.lock'));
+  let waited;
+  try { waited = caught(); } finally { holder.close(); }
+  fs.writeFileSync(sessionPath(f, binding.id, 'manifest.json'), 'damaged\n');
+  const damaged = caught();
+  binding.close();
+  for (const error of [waited, damaged]) {
+    assert.equal(error.code, 'DEPLOY_SESSION_INVALID');
+    assert.equal(error.message, 'DEPLOY_SESSION_INVALID');
+    assert.doesNotMatch(JSON.stringify(error), /cause|stack/);
+  }
+  assert.match(firstFailure(waited, 0), /at sessionIndexLease /);
+  assert.doesNotMatch(firstFailure(damaged, 0), /at sessionIndexLease /);
+});
+
 test('inventory treats a record retired after its snapshot as not live', async t => {
   const f = await fixture(t);
   // Deterministic seam: retire a held record right before its post-snapshot lease probe.
@@ -1141,8 +1168,10 @@ test('inventory treats a record retired after its snapshot as not live', async t
   } finally { fs.openSync = original; binding.close(); }
   assert.equal(retiredBeforeProbe, true, 'the record must vanish between snapshot and probe');
   // Concurrent churn: a child creates and closes invocations while inventory repeats.
+  // The child holds the index lease through every fsync, so a slow disk alone could outlast the inventory's 500 ms wait;
+  // it skips them. It keeps each record for 5 ms so that inventory meets records that retire after its snapshot.
   const stop = path.join(f.root, 'stop');
-  const script = "const fs=await import('node:fs');const s=await import(process.argv[1]);const [root,releaseId,stop]=process.argv.slice(2);let count=0;process.stdout.write('ready\\n');while(!fs.existsSync(stop)){s.createSessionBinding({repositoryRoot:root,releaseId,kind:'invocation'}).close();count++;}process.stdout.write(count+'\\n');";
+  const script = "const {default:fs}=await import('node:fs');fs.fsyncSync=()=>{};const s=await import(process.argv[1]);const [root,releaseId,stop]=process.argv.slice(2);const nap=new Int32Array(new SharedArrayBuffer(4));let count=0;process.stdout.write('ready\\n');while(!fs.existsSync(stop)){const binding=s.createSessionBinding({repositoryRoot:root,releaseId,kind:'invocation'});Atomics.wait(nap,0,0,5);binding.close();count++;}process.stdout.write(count+'\\n');";
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, moduleUrl, f.root, f.release.releaseId, stop], { stdio: ['ignore', 'pipe', 'pipe'] });
   const done = once(child, 'exit');
   let output = ''; let stderr = '';
@@ -1153,7 +1182,8 @@ test('inventory treats a record retired after its snapshot as not live', async t
     await until(() => output === 'ready\n' || child.exitCode !== null, 'creator ready ' + stderr);
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && child.exitCode === null && inspections < 300) {
-      try { inspect(f); } catch (error) { errors.push(error.code ?? error.message); }
+      const began = performance.now();
+      try { inspect(f); } catch (error) { errors.push(firstFailure(error, performance.now() - began)); }
       inspections++;
       await new Promise(resolve => setImmediate(resolve));
     }

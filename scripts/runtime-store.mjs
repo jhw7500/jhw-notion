@@ -2173,9 +2173,10 @@ function sessionIndexLease(repositoryRoot, shared) {
     }
   }
 }
+// Callers and command output see only the code. The first error stays reachable for a test or a debugger.
 function sessionBoundary(callback) {
   try { return callback(); }
-  catch { sessionFail(); }
+  catch (error) { throw Object.defineProperty(new DeploymentError('DEPLOY_SESSION_INVALID'), 'cause', { value: error }); }
 }
 function sessionRootName(repositoryRoot) {
   if (typeof repositoryRoot !== 'string' || !path.isAbsolute(repositoryRoot) ||
