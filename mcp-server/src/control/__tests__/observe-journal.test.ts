@@ -282,7 +282,8 @@ describe("ObserveJournal", () => {
       expect(await readFile(path, "utf8")).toBe('{"sequence":3}\n');
       const found = await archives(stateDir);
       expect(found).toHaveLength(1);
-      expect(await readFile(join(stateDir, found[0]!))).toEqual(all);
+      // toEqual walks these 4 MiB one byte at a time and takes seconds.
+      expect((await readFile(join(stateDir, found[0]!))).equals(all)).toBe(true);
     });
 
     it("migrates a journal that already holds the old 8192-row hard bound", async () => {
