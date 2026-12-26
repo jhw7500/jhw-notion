@@ -250,8 +250,63 @@ try {
 }
 JS
 
+# 설치기는 판별하지 못한 프로세스의 수만 출력하고 PID는 출력하지 않는다. 운영자가 원인을 찾을 수 있게 여기서 같은
+# 점검을 다섯 번 더 해, 계속 남아 있는 것과 잠깐 나타난 것을 나눠 보여 준다. 명령줄에는 비밀 값이 있을 수 있어 넣지 않는다.
+read -r -d '' UNCLASSIFIED_JS <<'JS'
+const {spawnSync} = await import('node:child_process');
+const [repo, mode] = process.argv.slice(1);
+const {inspectUnclassified} = await import(repo + '/scripts/runtime-safety.mjs');
+if (typeof inspectUnclassified !== 'function') process.exit(3);
+const SAMPLES = 5;
+const LIMIT = 20;
+const REASONS = {
+  classification_unknown: '실행 형태를 판별할 수 없음',
+  record_unreadable: '정보를 읽을 수 없음',
+  identity_changed: '점검하는 동안 바뀜',
+  process_vanished: '점검하는 동안 끝남',
+};
+const seen = new Map();
+let listChanged = 0;
+let unreadable = 0;
+for (let sample = 0; sample < SAMPLES; sample++) {
+  if (sample) await new Promise(resolve => setTimeout(resolve, 200));
+  for (const {pid, cause, stopsCompatible} of inspectUnclassified({repositoryRoot: repo})) {
+    if (mode === 'compatible' && !stopsCompatible) continue;
+    if (pid !== null) seen.set(pid, {cause, count: (seen.get(pid)?.count ?? 0) + 1});
+    else if (cause === 'pid_set_changed') listChanged++;
+    else unreadable++;
+  }
+}
+const resident = [...seen].filter(([, row]) => row.count === SAMPLES);
+const brief = seen.size - resident.length;
+if (resident.length) {
+  console.log(`  판별하지 못한 프로세스(0.2초 간격으로 ${SAMPLES}번 점검해 모두 남아 있음):`);
+  const shown = resident.slice(0, LIMIT);
+  for (const [pid, {cause}] of shown) {
+    const ps = spawnSync('ps', ['-o', 'ppid=,etime=,comm=', '-p', String(pid)], {encoding: 'utf8'});
+    const [, parent, elapsed, name] = /^\s*(\d+)\s+(\S+)\s+(.*?)\s*$/.exec(ps.stdout ?? '') ?? [];
+    const program = name === undefined ? '이미 끝남' : `${name.replace(/\p{C}/gu, '?')}  부모 ${parent}  실행 시간 ${elapsed}`;
+    console.log(`    ${pid}  ${program}  ${REASONS[cause] ?? '알 수 없음'}(${cause})`);
+  }
+  if (resident.length > LIMIT) console.log(`    그 밖에 ${resident.length - LIMIT}개`);
+  console.log(`  명령줄은 로그에 남기지 않습니다. 직접 보려면: ps -ww -o pid,args -p ${shown.map(([pid]) => pid).join(',')}`);
+  console.log('  끝내도 되는 프로세스인지 확인해 끝낸 뒤 다시 실행하세요.');
+}
+if (unreadable) console.log(`  프로세스 목록을 읽지 못한 점검 ${SAMPLES}번 중 ${unreadable}번`);
+if (brief || listChanged) {
+  console.log(`  잠깐 나타난 프로세스 ${brief}개, 목록이 바뀐 점검 ${SAMPLES}번 중 ${listChanged}번: 프로세스를 짧은 주기로 만드는 작업이 있으면 멈추고 다시 실행하세요.`);
+}
+if (!resident.length && !unreadable && !brief && !listChanged) {
+  console.log('  지금은 판별하지 못한 프로세스가 없습니다. 다시 실행하세요.');
+}
+JS
+
 helper() { python3 -c "$HELPER" "$@"; }
 installer_consumers() { node --input-type=module -e "$INSTALLER_JS" "$A"; }
+show_unclassified() {
+  node --input-type=module -e "$UNCLASSIFIED_JS" "$A" "$MODE" 2>/dev/null ||
+    echo "  어느 프로세스인지 확인할 수 없습니다(이 release의 설치기에 목록 기능이 없거나 점검에 실패했습니다)."
+}
 show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %s\n", $1, $3}'; }
 header() { printf '  %-8s %s\n' PID 종류; }
 ask() { local a; read -r -p "$1 [y/N] " a </dev/tty || return 1; [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]; }
@@ -732,15 +787,18 @@ gate() {
 import json,sys
 d=json.load(sys.stdin); inv=d.get("inventory",{})
 print("  status: release=%s recoveryPending=%s clear=%s uncertain=%s counts=%s"%((d.get("releaseId") or "")[:16],d.get("recoveryPending"),inv.get("clear"),inv.get("uncertain"),inv.get("counts")))
-sys.exit(0 if d.get("recoveryPending")==0 and inv.get("clear") is True and inv.get("uncertain")==0 else 3)'
+if d.get("recoveryPending")==0 and inv.get("clear") is True and inv.get("uncertain")==0: sys.exit(0)
+sys.exit(4 if inv.get("uncertain") else 3)'
 }
-ok=0
+ok=0 uncertain=0
 for _ in 1 2 3; do
-  gate && { ok=1; break; }
+  gate
+  case $? in 0) ok=1; break ;; 4) uncertain=1 ;; esac
   sleep 3
 done
 if (( ! ok )); then
   echo "  uncertain은 읽을 수 없거나 스캔 중에 바뀐 프로세스 수입니다(컨테이너 healthcheck 등). counts는 1단계 목록에 있어야 합니다."
+  if (( uncertain )); then show_unclassified; fi
   p=$(status_field recoveryPending)
   if [ "$p" != 0 ]; then
     VERDICT="=== 상태 확인 필요(recoveryPending=${p:-?}): 다른 세션 재개를 보류하고 이 출력을 작업 세션에 붙여 주세요."
@@ -813,6 +871,7 @@ else
   ./install.sh --activate-compatible "$REL" 2>&1 | tee "$TMP/activate.out"; rc=${PIPESTATUS[0]}
 fi
 code=$(grep -o '"code":"[A-Z_]*"' "$TMP/activate.out" | head -1 | cut -d'"' -f4)
+if [ "$code" = DEPLOY_INVENTORY_UNCERTAIN ]; then show_unclassified; fi
 after=$(status_json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("releaseId") or "",d.get("recoveryPending"))')
 cur=${after% *}; pend=${after#* }
 echo "after: release=$cur recoveryPending=$pend (activate rc=$rc${code:+ $code}, refresh rc=$rc2)"
