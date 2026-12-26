@@ -3,7 +3,8 @@
 set -euo pipefail
 driver=$(realpath "$(dirname "$0")/jhw-deploy.sh")
 fixture=$(mktemp -d)
-trap 'rm -rf -- "$fixture"' EXIT
+resident=
+trap '[[ -z $resident ]] || kill "$resident"; rm -rf -- "$fixture"' EXIT
 export HOME="$fixture/home" CHECK_ONLY=1
 mkdir -p "$HOME" "$fixture/repo" "$fixture/bin"
 cd "$fixture/repo"
@@ -15,6 +16,9 @@ import json, os, sys
 from pathlib import Path
 home, live = Path(os.environ["HOME"]), Path(os.environ["HOME"], "fixture-live")
 change = os.environ.get("FIXTURE_CHANGE", "")
+if sys.argv[1].startswith(os.environ.get("FIXTURE_REFUSED_BY", "--activate")) and "FIXTURE_REFUSED" in os.environ:
+    print(json.dumps(dict(error=dict(code=os.environ["FIXTURE_REFUSED"])), separators=(",", ":")))
+    sys.exit(1)
 if sys.argv[1] == "--activate":
     live.write_text(sys.argv[2])
     if change == "config-during-activation":
@@ -50,7 +54,9 @@ elif asked.exists() and not live.exists():
     elif change == "hook-lost-before-activation":
         hook.unlink(missing_ok=True)
 d = dict(code="DEPLOY_STATUS", releaseId=live.read_text() if live.exists() else os.environ["FIXTURE_LIVE"], recoveryPending=0,
-         inventory=dict(clear=True, uncertain=0, counts={}))
+         inventory=dict(clear="FIXTURE_COUNTS" not in os.environ, uncertain=0, counts={}))
+if "FIXTURE_COUNTS" in os.environ:
+    d["inventory"]["uncertain"], d["inventory"]["counts"]["tui"] = map(int, os.environ["FIXTURE_COUNTS"].split())
 if len(sys.argv) == 3:
     d["candidate"] = dict(releaseId=sys.argv[2], activationMode=os.environ["FIXTURE_MODE"])
     if os.environ.get("FIXTURE_OLD_INSTALLER") != "1":
@@ -62,6 +68,15 @@ STUB
 chmod +x install.sh
 mkdir scripts
 cp "$(dirname "$driver")/deploy-quarantine.py" scripts/
+# 판별하지 못한 프로세스 목록만 정해 준다. 한 줄이 점검 한 번의 결과이고, 마지막 줄은 계속 되풀이한다.
+# FIXTURE_UNREAD는 환경 변수까지 읽는 점검(판정 함수를 넘긴 호출)에서만 나오는 것이다.
+cat > scripts/runtime-safety.mjs <<'STUB'
+const samples = (process.env.FIXTURE_UNCLASSIFIED ?? '[]').split('\n').map(line => JSON.parse(line));
+const unread = JSON.parse(process.env.FIXTURE_UNREAD ?? '[]');
+let next = 0;
+export const inspectUnclassified = process.env.FIXTURE_NO_LIST ? undefined
+  : (options, verify) => [...samples[Math.min(next++, samples.length - 1)], ...(verify ? unread : [])];
+STUB
 git add .
 git -c user.name=test -c user.email=test@localhost commit -qm fixture
 revision=$(git rev-parse HEAD)
@@ -71,9 +86,10 @@ echo '{"dirty":false}' > ".jhw-runtime/releases/$rel/manifest.json"
 export FIXTURE_LIVE="r-$(printf '%040d' 0)-$(printf '%064d' 0)"
 old_rel=$FIXTURE_LIVE
 # 빈 inventory를 사용한다. 실제 호스트의 프로세스/컨테이너에 접근하지 않는다.
+export REAL_NODE=$(command -v node)
 cat > "$fixture/bin/node" <<'STUB'
 #!/bin/sh
-case "$*" in *runtime-store.mjs*) ;; *) exit 0;; esac
+case "$*" in *inspectUnclassified*) exec "$REAL_NODE" "$@";; *runtime-store.mjs*) ;; *) exit 0;; esac
 if [ -n "${FIXTURE_SCAN:-}" ]; then echo "$FIXTURE_SCAN"; exit 0; fi
 for d in .jhw-runtime/v2/invocations/*/.creating.*; do
   if [ -d "$d" ] && [ ! -e "$d/manifest.json" ]; then echo "ERR DEPLOY_SESSION_INVALID"; exit 0; fi
@@ -276,6 +292,83 @@ grep -q '확인할 수 없는 항목: ~/.local/bin/jhw-control-hook' "$fixture/o
 grep -q '^=== 배포 안 함' "$fixture/output"
 if grep -q '=== 1\.' "$fixture/output"; then exit 1; fi
 echo '8개 host wiring 전환 보존 판정 통과'
+
+# 프로세스 점검이 거부하면 판별하지 못한 프로세스를 보여 준다. 설치기 출력에는 PID가 없으므로 스크립트가 따로 찾는다.
+# 점검 사이의 대기는 이 분기에서만 없앤다.
+printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/sleep"
+chmod +x "$fixture/bin/sleep"
+python3 -I -S -c 'import signal; signal.pause()' fixture-secret-argument > /dev/null 2>&1 &
+resident=$!
+row() { printf '{"pid":%s,"cause":"%s","stopsCompatible":%s}' "$1" "$2" "${3:-false}"; }
+list_changed=$(row null pid_set_changed)
+always=$(row "$resident" classification_unknown)
+run_refused() { # 기대 종료 코드, 배포 방식, 환경 변수...
+  local expected=$1 mode=$2 result=0
+  shift 2
+  rm -rf -- "$HOME"
+  mkdir -p "$HOME/.claude/commands"
+  ln -s "$PWD/.jhw-runtime/releases/$old_rel/skills/claude" "$HOME/.claude/commands/jhw"
+  printf 'y\ny\ny\n' | env --default-signal=PIPE -u CLAUDECODE -u CODEX_THREAD_ID CHECK_ONLY=0 \
+    FIXTURE_MODE="$mode" FIXTURE_LIVE="$old_rel" "$@" \
+    timeout 60 script -qec "'$driver' --checkout '$PWD'" /dev/null > "$fixture/output" 2>&1 || result=$?
+  if [[ $result != "$expected" ]] || grep -q 'fixture-secret' "$fixture/output" ||
+     grep -Rq 'fixture-secret' "$HOME/jhw-deploy-logs"; then
+    echo "프로세스 점검 거부($mode $*): 종료 코드 $result, 기대 $expected"
+    cat "$fixture/output"
+    return 1
+  fi
+}
+# PID는 앞뒤 경계까지 맞춘다. 짧은 PID는 commit이나 로그 이름의 숫자와 겹칠 수 있다.
+shows_pid() { grep -Eq "(^|[ ,])$1([^0-9a-f]|\$)" "$fixture/output"; }
+# 계속 남아 있는 것은 PID와 이유를, 잠깐 나타난 것은 수만 보여 준다.
+run_refused 3 stopped FIXTURE_COUNTS='2 0' FIXTURE_UNCLASSIFIED="[$always,$(row 4100001 process_vanished),$list_changed]
+[$always,$(row 4100002 identity_changed)]
+[$always]"
+# grep 3.7의 `.`은 UTF-8에서 일부 한글과 맞지 않으므로 한글을 `.*`로 건너뛰지 않는다.
+grep -Eq "^ +$resident +python3 +부모 $$ " "$fixture/output"
+grep -q '판별할 수 없음(classification_unknown)' "$fixture/output"
+grep -q "ps -ww -o pid,args -p $resident" "$fixture/output"
+grep -q '잠깐 나타난 프로세스 2개, 목록이 바뀐 점검 5번 중 1번' "$fixture/output"
+if shows_pid 4100001 || shows_pid 4100002; then exit 1; fi
+grep -q '^=== 배포 안 함' "$fixture/output"
+[[ ! -e $HOME/fixture-live ]]
+# 다시 보니 없으면 없다고 한다. 소비자 때문에만 거부됐거나 목록을 낼 수 없는 설치기이면 지금까지처럼 수만 보여 준다.
+run_refused 3 stopped FIXTURE_COUNTS='1 0' FIXTURE_UNREAD="[$(row 4400001 record_unreadable true)]"
+grep -q '지금은 판별하지 못한 프로세스가 없습니다' "$fixture/output"
+grep -q '계속 거부되면 이 출력을 작업 세션에' "$fixture/output"
+run_refused 3 stopped FIXTURE_COUNTS='0 1' FIXTURE_UNCLASSIFIED="[$always]"
+if shows_pid "$resident" || grep -q '판별하지 못한 프로세스' "$fixture/output"; then exit 1; fi
+run_refused 3 stopped FIXTURE_COUNTS='1 0' FIXTURE_NO_LIST=1
+grep -q '확인할 수 없습니다' "$fixture/output"
+grep -q '^=== 배포 안 함' "$fixture/output"
+# 많으면 20개까지만 보여 주고 나머지는 수로 알린다. 이미 끝난 프로세스는 그렇다고 적는다.
+many=$(for n in {4200001..4200023}; do row "$n" record_unreadable; printf ,; done)
+run_refused 3 stopped FIXTURE_COUNTS='23 0' FIXTURE_UNCLASSIFIED="[${many%,}]"
+[[ $(grep -Ec '^ +42000[0-9]{2} +이미 끝남' "$fixture/output") == 20 ]]
+grep -q '그 밖에 3개' "$fixture/output"
+# 활성화가 거부해도 같은 안내를 하고 판정과 종료 코드는 그대로 둔다. 다른 거부에서는 찾지 않는다.
+run_refused 1 stopped FIXTURE_REFUSED=DEPLOY_INVENTORY_UNCERTAIN FIXTURE_UNCLASSIFIED="[$always]"
+shows_pid "$resident"
+grep -q '^=== 배포 거부(rc 1, DEPLOY_INVENTORY_UNCERTAIN), live는 이전 release 그대로' "$fixture/output"
+run_refused 1 stopped FIXTURE_REFUSED=DEPLOY_CONSUMERS_ACTIVE FIXTURE_UNCLASSIFIED="[$always]"
+if shows_pid "$resident" || grep -q '판별하지 못한 프로세스' "$fixture/output"; then exit 1; fi
+# 활성화 다음의 bootstrap 갱신이 거부해도 보여 준다.
+run_refused 4 stopped FIXTURE_REFUSED=DEPLOY_INVENTORY_UNCERTAIN FIXTURE_REFUSED_BY=--refresh-bootstrap \
+  FIXTURE_UNCLASSIFIED="[$always]"
+shows_pid "$resident"
+grep -q '^=== 상태 확인 필요(activate rc 0, refresh rc 1,' "$fixture/output"
+# 세션을 연 채 하는 배포는 이 저장소의 런타임 파일을 가리키는 것만 거부하므로 그것만 보여 준다. 그 배포는 실행 중인
+# 서버의 환경 변수도 읽으므로, 환경 변수를 읽지 못한 것도 보여 준다.
+run_refused 1 compatible FIXTURE_REFUSED=DEPLOY_INVENTORY_UNCERTAIN \
+  FIXTURE_UNCLASSIFIED="[$always,$(row 4300001 record_unreadable true),$list_changed]" \
+  FIXTURE_UNREAD="[$(row 4400001 record_unreadable true)]"
+shows_pid 4300001
+shows_pid 4400001
+if shows_pid "$resident" || grep -q '목록이 바뀐' "$fixture/output"; then exit 1; fi
+kill "$resident"
+resident=
+rm "$fixture/bin/sleep"
+echo '9개 프로세스 점검 거부 안내 분기 통과'
 
 # 출력은 뒤에서 도는 tee가 화면과 로그에 쓴다. script가 만든 터미널은 배포 스크립트가 끝나면 바로 닫히므로,
 # 스크립트는 tee가 다 쓸 때까지 기다려야 한다. 가짜 tee로 쓰기가 늦는 경우, 끝나지 않는 경우, 먼저 죽은 경우를

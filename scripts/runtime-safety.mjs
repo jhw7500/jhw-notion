@@ -726,7 +726,7 @@ function processNames(procFd, maxEntries) {
   return names.filter(name => /^[1-9]\d*$/.test(name)).sort();
 }
 
-function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getuid(), excludePids = [], maxEntries = MAX_ENTRIES, maxArgvBytes = MAX_ARGV_BYTES } = {}, verifySessionConsumer, causes = null, unresolved = null) {
+function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getuid(), excludePids = [], maxEntries = MAX_ENTRIES, maxArgvBytes = MAX_ARGV_BYTES } = {}, verifySessionConsumer, causes = null, unclassified = null) {
   const result = { clear: false, counts: { tui: 0, app_server: 0, legacy: 0, managed: 0 }, uncertain: 0 };
   if (verifySessionConsumer) result.bound = {tui:0,app_server:0,legacy:0,managed:0};
   let fd;
@@ -748,14 +748,15 @@ function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getui
         else if (consumer) result.counts[consumer]++;
       } catch (error) {
         result.uncertain++;
-        if (unresolved && namesRuntimeEntry(fd, pid, repository, maxArgvBytes)) unresolved.push(Number(pid));
-        if (causes) {
+        const stopsCompatible = unclassified !== null && namesRuntimeEntry(fd, pid, repository, maxArgvBytes);
+        if (causes || unclassified) {
           let cause = error?.inventoryCause;
           if (!INVENTORY_CAUSES.includes(cause)) {
             try { fs.lstatSync(`/proc/self/fd/${fd}/${pid}`); cause = 'record_unreadable'; }
             catch (current) { cause = current?.code === 'ENOENT' ? 'process_vanished' : 'record_unreadable'; }
           }
-          causes[cause]++;
+          if (causes) causes[cause]++;
+          unclassified?.push({ pid: Number(pid), cause, stopsCompatible });
         }
       }
     }
@@ -763,12 +764,14 @@ function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getui
     if (names.length !== afterNames.length || names.some((name, index) => name !== afterNames[index]) || !sameObject(before, fs.lstatSync(proc))) {
       result.uncertain++;
       if (causes) causes.pid_set_changed++;
+      unclassified?.push({ pid: null, cause: 'pid_set_changed', stopsCompatible: false });
     }
     result.clear = result.uncertain === 0 && Object.values(result.counts).every(count => count === 0);
   } catch (error) {
     result.uncertain++;
-    unresolved?.push(null);
-    if (causes) causes[INVENTORY_CAUSES.includes(error?.inventoryCause) ? error.inventoryCause : 'record_unreadable']++;
+    const cause = INVENTORY_CAUSES.includes(error?.inventoryCause) ? error.inventoryCause : 'record_unreadable';
+    if (causes) causes[cause]++;
+    unclassified?.push({ pid: null, cause, stopsCompatible: true });
   }
   finally { if (fd !== undefined) fs.closeSync(fd); }
   return result;
@@ -776,6 +779,16 @@ function scanConsumers({ repositoryRoot, procRoot = '/proc', uid = process.getui
 
 export function inspectConsumers(options = {}) {
   return scanConsumers(options);
+}
+
+// For the deployment script alone: which processes one inventory could not classify, and why. Inventories, refusals and
+// journals keep counts only, so process numbers never reach the installer's output. stopsCompatible marks what an
+// update that keeps sessions open refuses over. That update also reads each server's environment, which happens only
+// with a verifier, so the script passes one to list the same processes.
+export function inspectUnclassified(options = {}, verifySessionConsumer) {
+  const unclassified = [];
+  scanConsumers(options, verifySessionConsumer, null, unclassified);
+  return unclassified;
 }
 
 // Module-only proof callback. The public deployment command always supplies its
@@ -789,9 +802,9 @@ export function inspectSessionConsumers(options, verifySessionConsumer) {
 // unclassified process counts only when its command line names a runtime file (or the scan itself failed).
 export function inspectRuntimeServers(options, verifySessionConsumer) {
   if (typeof verifySessionConsumer !== 'function') uncertain();
-  const unresolved = [];
-  const inventory = scanConsumers(options, verifySessionConsumer, null, unresolved);
-  return { inventory, unresolved };
+  const unclassified = [];
+  const inventory = scanConsumers(options, verifySessionConsumer, null, unclassified);
+  return { inventory, unresolved: unclassified.filter(row => row.stopsCompatible).map(row => row.pid) };
 }
 
 export function observeSessionConsumers(options, verifySessionConsumer, stage) {

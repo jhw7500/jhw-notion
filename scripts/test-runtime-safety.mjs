@@ -8,7 +8,8 @@ import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import {
   DeploymentError, trustedDirectory, trustedFile, acquireLease,
-  inspectConsumers, observeSessionConsumers, requireQuiescence,
+  inspectConsumers,
+  inspectRuntimeServers, inspectUnclassified, observeSessionConsumers, requireQuiescence,
 } from './runtime-safety.mjs';
 
 const uid = process.getuid();
@@ -43,6 +44,72 @@ function addProcess(options, pid, argv, { owner = uid, cwd = options.repositoryR
   return directory;
 }
 const clearInventory = { clear: true, counts: { tui: 0, app_server: 0, legacy: 0, managed: 0 }, uncertain: 0 };
+
+test('unclassified processes are named for the deployment script while inventories and refusals keep counts only', t => {
+  const options = procFixture(t);
+  assert.deepEqual(inspectUnclassified(options), []);
+  addProcess(options, 10987, ['python3', '-I', '-S', '-c', 'private-argument']);
+  addProcess(options, 20987, ['node', '--unknown-option', path.join(options.repositoryRoot, 'mcp-server/dist/index.js')]);
+  addProcess(options, 30987, ['node', '/other/script.js']);
+  addProcess(options, 40987, ['codex']);
+  assert.deepEqual(inspectUnclassified(options), [
+    { pid: 10987, cause: 'classification_unknown', stopsCompatible: false },
+    { pid: 20987, cause: 'classification_unknown', stopsCompatible: true },
+  ]);
+  const inventory = inspectConsumers(options);
+  assert.deepEqual(inventory, { clear: false, counts: { tui: 1, app_server: 0, legacy: 0, managed: 0 }, uncertain: 2 });
+  assert.throws(() => requireQuiescence(options), error => {
+    assert.equal(error.code, 'DEPLOY_INVENTORY_UNCERTAIN');
+    assert.deepEqual(error.inventory, inventory);
+    for (const text of [JSON.stringify(error), error.message]) {
+      for (const hidden of ['10987', '20987', 'private-argument']) assert.equal(text.includes(hidden), false);
+    }
+    return true;
+  });
+});
+
+test('the unclassified list reads the same records as an update that keeps sessions open', t => {
+  const options = procFixture(t);
+  const server = path.join(options.repositoryRoot, 'mcp-server/dist/index.js');
+  const binding = 'JHW_RUNTIME_SESSION_BINDING=opaque\0';
+  for (const [pid, environment] of [[100, Buffer.from([0x41, 0x3d, 0xb0, 0xa1, 0])], [101, binding + binding], [102, 'A=b\0']]) {
+    fs.writeFileSync(path.join(addProcess(options, pid, ['node', server]), 'environ'), environment);
+  }
+  const unbound = () => false;
+  assert.deepEqual(inspectRuntimeServers(options, unbound).unresolved, [100, 101]);
+  assert.deepEqual(inspectUnclassified(options, unbound), [
+    { pid: 100, cause: 'record_unreadable', stopsCompatible: true },
+    { pid: 101, cause: 'classification_unknown', stopsCompatible: true },
+  ]);
+  // A stopped update reads no environment and counts all three as consumers.
+  assert.deepEqual(inspectUnclassified(options), []);
+  assert.equal(inspectConsumers(options).counts.legacy, 3);
+});
+
+test('unclassified processes separate a changed process list and an unreadable one from a single process', t => {
+  const options = procFixture(t);
+  const directory = addProcess(options, 100, ['node', '/other/script.js']);
+  const original = fs.openSync;
+  let removed = false;
+  fs.openSync = function(name, ...args) {
+    if (!removed && String(name).endsWith('/100')) {
+      removed = true;
+      fs.rmSync(directory, { recursive: true });
+    }
+    return original.call(this, name, ...args);
+  };
+  let rows;
+  try { rows = inspectUnclassified(options); }
+  finally { fs.openSync = original; }
+  assert.equal(removed, true);
+  assert.deepEqual(rows, [
+    { pid: 100, cause: 'process_vanished', stopsCompatible: false },
+    { pid: null, cause: 'pid_set_changed', stopsCompatible: false },
+  ]);
+  assert.deepEqual(inspectUnclassified({ ...options, procRoot: path.join(options.procRoot, 'missing') }), [
+    { pid: null, cause: 'record_unreadable', stopsCompatible: true },
+  ]);
+});
 
 test('trusted objects accept private files below the sticky temporary ancestor', t => {
   const root = fixture(t);
