@@ -30,6 +30,9 @@ export interface RegistryDirectoryEntry {
   kind: "file" | "directory";
 }
 
+/** Directories shared by the reads of one `withHeldDirectories` call, by relative path; "" is the Registry root. */
+export type HeldRegistryDirectories = Map<string, FileHandle>;
+
 function isNotFound(cause: unknown): cause is NodeJS.ErrnoException {
   return typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ENOENT";
 }
@@ -65,6 +68,7 @@ async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
  * Descriptor-relative Registry record I/O. Each operation resolves the absolute
  * configured root once, walks every component with O_NOFOLLOW, and retains the
  * resulting directory descriptors until the operation is complete.
+ * `withHeldDirectories` retains them across the reads of one audit instead.
  */
 export class RegistryRecordStore {
   constructor(
@@ -79,15 +83,80 @@ export class RegistryRecordStore {
     return value;
   }
 
-  async readOptionalJson<T>(relativePath: string, schema: ZodType<T>, identity?: RecordIdentity): Promise<T | undefined> {
+  /**
+   * Runs `read` with directories its reads open once and share, instead of
+   * walking from the filesystem root for every record. Each record is still
+   * opened, checked and compared with HEAD on its own; only the walk is shared,
+   * so the reads must run one after another. A shared descriptor stays on the
+   * directory it was opened on, so every path is walked again at the end and the
+   * result is refused when one of them now leads to another directory.
+   */
+  async withHeldDirectories<T>(read: (held: HeldRegistryDirectories) => Promise<T>): Promise<T> {
+    const held: HeldRegistryDirectories = new Map();
+    try {
+      const result = await read(held);
+      await this.assertHeldDirectoriesCurrent(held);
+      return result;
+    } finally {
+      for (const directory of held.values()) await closeQuietly(directory);
+    }
+  }
+
+  private async heldDirectory(
+    held: HeldRegistryDirectories,
+    components: readonly string[],
+  ): Promise<FileHandle | undefined> {
+    const path = components.join("/");
+    const known = held.get(path);
+    if (known) return known;
+    let root = held.get("");
+    if (!root) {
+      root = await this.openRoot();
+      held.set("", root);
+    }
+    const directory = await this.openParent(root, components, false);
+    if (directory) held.set(path, directory);
+    return directory;
+  }
+
+  private async assertHeldDirectoriesCurrent(held: HeldRegistryDirectories): Promise<void> {
+    const root = await this.openRoot();
+    try {
+      for (const [path, directory] of held) {
+        const current = await this.openParent(root, path ? path.split("/") : [], false);
+        try {
+          const before = await directory.stat({ bigint: true });
+          const after = await current?.stat({ bigint: true });
+          if (after?.dev !== before.dev || after.ino !== before.ino) {
+            throw corrupt("Registry directory was replaced while it was read", path || undefined);
+          }
+        } finally {
+          if (current !== root) await closeQuietly(current);
+        }
+      }
+    } finally {
+      await closeQuietly(root);
+    }
+  }
+
+  async readOptionalJson<T>(
+    relativePath: string,
+    schema: ZodType<T>,
+    identity?: RecordIdentity,
+    held?: HeldRegistryDirectories,
+  ): Promise<T | undefined> {
     const components = safeRelativePath(relativePath);
     const committed = await this.committedBytesOptional(relativePath);
     let root: FileHandle | undefined;
     let parent: FileHandle | undefined;
     let file: FileHandle | undefined;
     try {
-      root = await this.openRoot();
-      parent = await this.openParent(root, components.slice(0, -1), false);
+      if (held) {
+        parent = await this.heldDirectory(held, components.slice(0, -1));
+      } else {
+        root = await this.openRoot();
+        parent = await this.openParent(root, components.slice(0, -1), false);
+      }
       if (!parent) {
         if (committed) throw corrupt("Committed Registry record is missing from the checkout", relativePath);
         return undefined;
@@ -146,8 +215,10 @@ export class RegistryRecordStore {
       throw corrupt("Registry record could not be read safely", relativePath);
     } finally {
       await closeQuietly(file);
-      if (parent !== root) await closeQuietly(parent);
-      await closeQuietly(root);
+      if (!held) {
+        if (parent !== root) await closeQuietly(parent);
+        await closeQuietly(root);
+      }
     }
   }
 
@@ -163,7 +234,11 @@ export class RegistryRecordStore {
       .map((entry) => entry.name);
   }
 
-  async listDirectoryEntries(relativeDirectory: string, maximumEntries: number): Promise<RegistryDirectoryEntry[]> {
+  async listDirectoryEntries(
+    relativeDirectory: string,
+    maximumEntries: number,
+    held?: HeldRegistryDirectories,
+  ): Promise<RegistryDirectoryEntry[]> {
     const components = safeRelativePath(relativeDirectory);
     if (!Number.isSafeInteger(maximumEntries) || maximumEntries < 1) {
       throw new ControlError("INVALID_REGISTRY_BOUND", "Registry listing requires a positive deterministic bound");
@@ -173,8 +248,12 @@ export class RegistryRecordStore {
     let root: FileHandle | undefined;
     let directory: FileHandle | undefined;
     try {
-      root = await this.openRoot();
-      directory = await this.openParent(root, components, false);
+      if (held) {
+        directory = await this.heldDirectory(held, components);
+      } else {
+        root = await this.openRoot();
+        directory = await this.openParent(root, components, false);
+      }
       if (!directory) {
         if (committed.length > 0) throw corrupt("Committed Registry directory is missing from the checkout", relativeDirectory);
         return [];
@@ -205,8 +284,10 @@ export class RegistryRecordStore {
       if (cause instanceof ControlError) throw cause;
       throw corrupt("Registry directory could not be listed safely", relativeDirectory);
     } finally {
-      if (directory !== root) await closeQuietly(directory);
-      await closeQuietly(root);
+      if (!held) {
+        if (directory !== root) await closeQuietly(directory);
+        await closeQuietly(root);
+      }
     }
   }
 

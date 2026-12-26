@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { z, type ZodType } from "zod";
 
-import { RegistryRecordStore } from "./codec.js";
+import { RegistryRecordStore, type HeldRegistryDirectories } from "./codec.js";
 import type { ControlConfig } from "./config.js";
 import { ControlContractAuthority, type ContractAuthorityPort } from "./contract-authority.js";
 import { ControlError } from "./errors.js";
@@ -253,6 +253,17 @@ function assertTemporarySourceReuseContract(current: TemporaryTask, input: Regis
   ) {
     throw new ControlError("TASK_CONTRACT_MISMATCH", "Explicit Task role or Work Contract disagrees with the stored Task");
   }
+}
+
+/**
+ * What one Task audit has already opened and checked, so that it opens each
+ * directory and reads each record once. It never outlives that audit: a read
+ * after it, the requested Task's own included, checks the record again.
+ */
+interface TaskAuditReads {
+  readonly held: HeldRegistryDirectories;
+  readonly tasks: Map<string, TaskRecord>;
+  readonly repositories: Map<string, RepositoryRecord>;
 }
 
 /** Canonical Registry catalog with source-index collision protection. */
@@ -924,9 +935,9 @@ export class Catalog {
     return { taskId: source.task_id, task };
   }
 
-  private async sourceIndex<T>(path: string, schema: ZodType<T>): Promise<T | undefined> {
+  private async sourceIndex<T>(path: string, schema: ZodType<T>, audit?: TaskAuditReads): Promise<T | undefined> {
     try {
-      return await this.records.readOptionalJson(path, schema);
+      return await this.records.readOptionalJson(path, schema, undefined, audit?.held);
     } catch (cause) {
       rethrowSensitive(cause);
       throw corruption("Registry source index is invalid", {
@@ -936,12 +947,23 @@ export class Catalog {
     }
   }
 
-  private async repositoryAt(repoId: string, sourceIndexPath?: string): Promise<RepositoryRecord | undefined> {
+  private async repositoryAt(
+    repoId: string,
+    sourceIndexPath?: string,
+    audit?: TaskAuditReads,
+  ): Promise<RepositoryRecord | undefined> {
+    const checked = audit?.repositories.get(repoId);
+    if (checked) return checked;
     const relativePath = repositoryRelativePath(repoId);
     const recordPath = join(this.config.registryDir, relativePath);
     let repository: RepositoryRecord | undefined;
     try {
-      repository = await this.records.readOptionalJson(relativePath, RepositoryRecordSchema, { field: "id", value: repoId });
+      repository = await this.records.readOptionalJson(
+        relativePath,
+        RepositoryRecordSchema,
+        { field: "id", value: repoId },
+        audit?.held,
+      );
     } catch (cause) {
       rethrowSensitive(cause);
       throw corruption("Repository record referenced by Registry is invalid", {
@@ -959,6 +981,7 @@ export class Catalog {
         actualRecordId: repository.id,
       });
     }
+    if (repository) audit?.repositories.set(repoId, repository);
     return repository;
   }
 
@@ -1052,8 +1075,13 @@ export class Catalog {
   }
 
   private async auditTaskSourceIndexesWithin(): Promise<void> {
+    return this.records.withHeldDirectories((held) =>
+      this.auditTaskRecords({ held, tasks: new Map(), repositories: new Map() }));
+  }
+
+  private async auditTaskRecords(audit: TaskAuditReads): Promise<void> {
     const directory = "tasks/by-source/github";
-    const indexEntries = await this.records.listDirectoryEntries(directory, maximumCatalogEntries);
+    const indexEntries = await this.records.listDirectoryEntries(directory, maximumCatalogEntries, audit.held);
     const seenSources = new Set<string>();
     const seenTasks = new Set<string>();
     for (const entry of indexEntries) {
@@ -1063,9 +1091,9 @@ export class Catalog {
         throw corruption("Task source index has a malformed filename", { entry: name });
       }
       const path = `${directory}/${name}`;
-      const source = await this.sourceIndex(path, TaskSourceIndexSchema);
+      const source = await this.sourceIndex(path, TaskSourceIndexSchema, audit);
       if (!source) throw corruption("Task source index disappeared during audit", { sourceIndexPath: path });
-      const task = await this.taskAt(source.task_id, path);
+      const task = await this.taskAt(source.task_id, path, audit);
       if (task.kind !== "formal" || `${sourceIndexKey(task.issue_node_id)}.yaml` !== name) {
         throw corruption("Task source index filename and canonical source disagree", { sourceIndexPath: path });
       }
@@ -1075,7 +1103,7 @@ export class Catalog {
       seenSources.add(task.issue_node_id);
       seenTasks.add(task.id);
     }
-    const taskEntries = await this.records.listDirectoryEntries("tasks", maximumCatalogEntries);
+    const taskEntries = await this.records.listDirectoryEntries("tasks", maximumCatalogEntries, audit.held);
     const seenAliases = new Set<string>();
     for (const entry of taskEntries) {
       if (entry.kind === "directory") {
@@ -1087,7 +1115,7 @@ export class Catalog {
       }
       const id = entry.name.slice(0, -".yaml".length);
       if (!taskIdPattern.test(id)) throw corruption("Task directory contains a malformed Task ID", { entry: entry.name });
-      const task = await this.taskAt(id);
+      const task = await this.taskAt(id, undefined, audit);
       for (const alias of task.aliases) {
         if (seenAliases.has(alias)) throw corruption("Task alias is mapped more than once", { alias });
         seenAliases.add(alias);
@@ -1095,8 +1123,8 @@ export class Catalog {
       if (task.kind === "formal" && !seenTasks.has(task.id)) {
         throw corruption("Formal Task record has no exact source index", { task_id: task.id });
       }
-      if (task.kind === "formal") await this.assertTaskRepository(task);
-      if (task.kind === "child") await this.assertChildParent(task);
+      if (task.kind === "formal") await this.assertTaskRepository(task, audit);
+      if (task.kind === "child") await this.assertChildParent(task, audit);
       if (task.kind !== "formal" && seenTasks.has(task.id)) {
         throw corruption("Non-formal Task is referenced by a formal source index", { task_id: task.id });
       }
@@ -1153,12 +1181,19 @@ export class Catalog {
     }
   }
 
-  private async taskAt(taskId: string, sourceIndexPath?: string): Promise<TaskRecord> {
+  private async taskAt(taskId: string, sourceIndexPath?: string, audit?: TaskAuditReads): Promise<TaskRecord> {
+    const checked = audit?.tasks.get(taskId);
+    if (checked) return checked;
     const relativePath = taskRelativePath(taskId);
     const recordPath = join(this.config.registryDir, relativePath);
     let task: TaskRecord;
     try {
-      const parsed = await this.records.readOptionalJson(relativePath, TaskRecordSchema, { field: "id", value: taskId });
+      const parsed = await this.records.readOptionalJson(
+        relativePath,
+        TaskRecordSchema,
+        { field: "id", value: taskId },
+        audit?.held,
+      );
       if (!parsed) {
         if (!sourceIndexPath) throw new ControlError("TASK_NOT_FOUND", "Canonical Task record does not exist", { task_id: taskId });
         throw corruption("Task source index points to a missing record", { sourceIndexPath, recordPath, expectedRecordId: taskId });
@@ -1183,6 +1218,7 @@ export class Catalog {
       });
     }
     this.sensitiveData.assertSafe(task);
+    audit?.tasks.set(taskId, task);
     return task;
   }
 
@@ -1193,16 +1229,16 @@ export class Catalog {
     }
   }
 
-  private async assertTaskRepository(task: FormalTask): Promise<void> {
-    const repository = await this.repositoryAt(task.repo_id);
+  private async assertTaskRepository(task: FormalTask, audit: TaskAuditReads): Promise<void> {
+    const repository = await this.repositoryAt(task.repo_id, undefined, audit);
     const slug = issueRepositorySlug(task.issue_url);
     if (!repository || !slug || !sameGithubSlug(slug, repository.slug)) {
       throw corruption("Formal Task source does not belong to its referenced Repository", { task_id: task.id });
     }
   }
 
-  private async assertChildParent(task: ChildTask): Promise<void> {
-    const parent = await this.taskAt(task.parent_task_id);
+  private async assertChildParent(task: ChildTask, audit: TaskAuditReads): Promise<void> {
+    const parent = await this.taskAt(task.parent_task_id, undefined, audit);
     if (
       parent.kind !== "formal" ||
       parent.task_role !== "parent" ||

@@ -1,4 +1,4 @@
-import { link, mkdir, readFile, readdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { cp, link, mkdir, readFile, readdir, rename, symlink, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1788,4 +1788,124 @@ describe("Catalog at Registry scale", () => {
     expect(insideView).toBeGreaterThanOrEqual(generated.size);
     expect(insideView).toBeLessThanOrEqual(outsideView / claimed.length + manyClaimed.length);
   }, 120_000);
+});
+
+describe("one Task audit", () => {
+  const taskPath = (id: string) => `tasks/${id}.yaml`;
+
+  /** Two formal Tasks, a child and a temporary one, read through a fresh Catalog. */
+  async function auditedRegistry() {
+    const { catalog, fixture } = await catalogFixture();
+    await catalog.registerRepository(repositoryInput);
+    const parent = (await catalog.registerFormalTask({ ...issueInput, task_role: "parent" })).task;
+    const formal = (await catalog.registerFormalTask({
+      ...issueInput,
+      issue_node_id: "I_kwDOAuditSecond",
+      issue_url: "https://github.com/jhw7500/wlan/issues/4242",
+      alias: "jhw7500/wlan#4242",
+    })).task;
+    const temporary = await catalog.registerTemporaryTask({
+      project_id: issueInput.project_id,
+      repo_id: issueInput.repo_id,
+      alias: "wlan:audit-reads",
+      goal: "stay readable while another record is damaged",
+      done_conditions: ["read"],
+      expected_scope: ["src/control"],
+    });
+    const config = configFor(fixture.registryDir);
+    const fresh = new Catalog(config, isolatedRegistryGit(config, new ProcessRunner()));
+    const roots: FileHandle[] = [];
+    const store = fresh.records as unknown as { openRoot(): Promise<FileHandle> };
+    const openRoot = store.openRoot.bind(store);
+    vi.spyOn(store, "openRoot").mockImplementation(async () => {
+      const root = await openRoot();
+      roots.push(root);
+      return root;
+    });
+    return { fixture, fresh, parent, formal, temporary, roots, reads: vi.spyOn(fresh.records, "readOptionalJson") };
+  }
+
+  it("reads each record once and walks to the Registry root a fixed number of times", async () => {
+    const { fresh, temporary, roots, reads } = await auditedRegistry();
+
+    await expect(fresh.getTask(temporary.id)).resolves.toEqual(temporary);
+
+    // The Task that was asked for is read again after the audit; every other record is read once.
+    const paths = reads.mock.calls.map(([path]) => path);
+    expect(paths.filter((path) => path === taskPath(temporary.id))).toHaveLength(2);
+    const others = paths.filter((path) => path !== taskPath(temporary.id));
+    expect(others).toHaveLength(new Set(others).size);
+    expect(others).toEqual(expect.arrayContaining(["repositories/repo-wlan.yaml"]));
+    // One walk for the audit, one to check its directories at the end, one for the Task that was asked for.
+    expect(roots).toHaveLength(3);
+    expect(roots.map((root) => root.fd)).toEqual([-1, -1, -1]);
+  });
+
+  it("reads the requested Task again after the audit of the open view", async () => {
+    const { fixture, fresh, temporary } = await auditedRegistry();
+    const path = join(fixture.registryDir, taskPath(temporary.id));
+
+    await fresh.withTaskAuditView(async () => {
+      await expect(fresh.getTask(temporary.id)).resolves.toEqual(temporary);
+      await writeFile(path, `${await readFile(path, "utf8")} `, "utf8");
+      await expect(fresh.getTask(temporary.id)).rejects.toMatchObject({ code: "REGISTRY_CORRUPT" });
+    });
+  });
+
+  it.each<[string, (registryDir: string, victim: string) => Promise<void>]>([
+    ["edited", async (dir, victim) => writeFile(join(dir, victim), `${await readFile(join(dir, victim), "utf8")} `, "utf8")],
+    ["deleted", async (dir, victim) => unlink(join(dir, victim))],
+    ["a symbolic link", async (dir, victim) => {
+      await rename(join(dir, victim), join(dir, "..", "moved-record"));
+      await symlink(join(dir, "..", "moved-record"), join(dir, victim));
+    }],
+    ["linked twice", async (dir, victim) => link(join(dir, victim), join(dir, "..", "second-link"))],
+  ])("refuses an unrelated read when another record is %s", async (_label, damage) => {
+    const { fixture, fresh, formal, temporary, roots } = await auditedRegistry();
+    const index = `tasks/by-source/github/${sourceIndexKey(formal.issue_node_id)}.yaml`;
+
+    for (const victim of [taskPath(formal.id), index, "repositories/repo-wlan.yaml"]) {
+      const kept = join(fixture.registryDir, "..", "kept-registry");
+      await cp(fixture.registryDir, kept, { recursive: true });
+      await damage(fixture.registryDir, victim);
+      await expect(fresh.getTask(temporary.id), victim).rejects.toMatchObject({ code: "REGISTRY_CORRUPT" });
+      await rename(fixture.registryDir, join(fixture.registryDir, "..", `damaged-${victim.replaceAll("/", "-")}`));
+      await rename(kept, fixture.registryDir);
+      for (const leftover of ["moved-record", "second-link"]) {
+        await unlink(join(fixture.registryDir, "..", leftover)).catch(() => undefined);
+      }
+    }
+    // A refused audit leaves no directory open.
+    expect(roots.every((root) => root.fd === -1)).toBe(true);
+    await expect(fresh.getTask(temporary.id)).resolves.toEqual(temporary);
+  });
+
+  it.each(["tasks", "tasks/by-source/github", "repositories", "."])(
+    "refuses the audit when %s is replaced by a changed copy after its first read",
+    async (directory) => {
+      const { fixture, fresh, parent, formal, temporary, roots, reads } = await auditedRegistry();
+      const target = join(fixture.registryDir, directory);
+      const indexes = [parent, formal].map((task) => `tasks/by-source/github/${sourceIndexKey(task.issue_node_id)}.yaml`);
+      const readRecord = (Object.getPrototypeOf(fresh.records) as typeof fresh.records).readOptionalJson;
+      let changed: string | undefined;
+      reads.mockImplementation(async (...args) => {
+        const value = await readRecord.apply(fresh.records, args);
+        const [path] = args;
+        if (changed || !(directory === "." || path.slice(0, path.lastIndexOf("/")) === directory)) return value;
+        // A record of that directory that is still to be read: the audit must not go on with the directory it opened first.
+        changed = directory === "repositories" ? path
+          : directory === "tasks/by-source/github" ? indexes.find((index) => index !== path) as string
+          : [parent, formal].map((task) => taskPath(task.id)).find((record) => record !== path) as string;
+        await cp(target, `${target}.copy`, { recursive: true });
+        await rename(target, join(fixture.registryDir, "..", "replaced-directory"));
+        await rename(`${target}.copy`, target);
+        await writeFile(join(fixture.registryDir, changed), "{}\n", "utf8");
+        return value;
+      });
+
+      await expect(fresh.getTask(temporary.id)).rejects.toMatchObject({ code: "REGISTRY_CORRUPT" });
+      expect(changed).toBeDefined();
+      expect(roots.every((root) => root.fd === -1)).toBe(true);
+    },
+  );
 });
