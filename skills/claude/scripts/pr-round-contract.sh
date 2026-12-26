@@ -45,6 +45,10 @@ ship_timestamp_epoch() {
     date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$value" +%s 2>/dev/null
 }
 
+# The polling deadline is computed from these, so an unreadable value must stop here.
+ship_timestamp_epoch "$ROUND_STARTED_AT" >/dev/null || { echo "invalid ROUND_STARTED_AT" >&2; return 2 2>/dev/null || exit 2; }
+ship_timestamp_epoch "$ROUND_PUSHED_AT" >/dev/null || { echo "invalid ROUND_PUSHED_AT" >&2; return 2 2>/dev/null || exit 2; }
+
 ship_at_or_after() {
   local value_epoch boundary_epoch
   value_epoch="$(ship_timestamp_epoch "${1}")" || return 1

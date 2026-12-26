@@ -13,6 +13,8 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const skill = readFileSync(join(repoRoot, "skills", "claude", "load.md"), "utf8");
 const block = skill.match(/^## 구현 예시[^\n]*\n+```bash\n([\s\S]*?)\n```$/m);
 assert.ok(block, "load.md must keep the local timeline block");
+// A host may replace $1 and the like with the command's arguments; in awk that silently dropped every row.
+assert.equal(skill.replace(/\$[0-9]/g, "--session"), skill, "slash-command argument substitution must preserve load.md");
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "jhw-load-contract-")));
 const home = join(root, "home");

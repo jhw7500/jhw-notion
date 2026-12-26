@@ -90,7 +90,7 @@ emit_session() {
 
 # 활성 소스만 emit (기본 둘 다). 정렬·로컬TZ 변환.
 { emit_git; emit_session; } \
-  | awk -F'\t' '($1+0)>0' \
+  | awk -F'\t' '($(1)+0)>0' \
   | sort -n -k1,1 -s \
   | while IFS=$'\t' read -r ep src txt; do
       printf '%s  %-9s %s\n' "$(date -d "@$ep" '+%m-%d %H:%M' 2>/dev/null || date -r "$ep" '+%m-%d %H:%M' 2>/dev/null || echo '??-?? ??:??')" "$src" "$txt"

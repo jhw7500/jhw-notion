@@ -1549,12 +1549,13 @@ async function assertAppSnapshotIgnoresGitSettings(roundContract) {
 async function assertPollingDeadline(skillText) {
   const block = skillText.match(/```bash\n(INTERVAL=[\s\S]*?)\nSHIP_SIGNAL_FILE=/);
   assert.ok(block, "pr.md must set the polling deadline at the start of the polling block");
-  const poll = async (now, values) => {
+  // The block is run as written, at the top level, and inside a function; `changed` replaces a value after the contract is loaded.
+  const poll = async (now, values, { changed = "", topLevel = false } = {}) => {
     const script = [
       `source '${join(repoRoot, "skills", "claude", "scripts", "pr-round-contract.sh")}' || exit`,
       "date() { if [[ \"$*\" == +%s ]]; then printf '%s\\n' \"$TEST_NOW\"; else command date \"$@\"; fi; }",
-      `poll() {\n${block[1]}\n}`,
-      "poll || exit",
+      changed,
+      topLevel ? block[1] : `poll() {\n${block[1]}\n}\npoll || exit`,
       "printf '%s' \"$DEADLINE\"",
     ].join("\n");
     try {
@@ -1566,7 +1567,7 @@ async function assertPollingDeadline(skillText) {
         },
       })).stdout;
     } catch (error) {
-      return `stopped ${error.stdout}`;
+      return `stopped rc=${error.code} ${error.stdout}${error.stderr}`;
     }
   };
   for (const [values, minutes] of [[{}, 20], [{ SHIP_TIMEOUT_MIN: "7" }, 7]]) {
@@ -1575,8 +1576,18 @@ async function assertPollingDeadline(skillText) {
         `a new shell ${now - requestEpoch} seconds into the round must keep the ${minutes} minute deadline of the round`);
     }
   }
-  assert.equal(await poll(requestEpoch + 5, { ROUND_PUSHED_AT: "yesterday" }), "stopped ",
-    "an unreadable round time must stop the polling instead of giving a deadline");
+  assert.equal(await poll(requestEpoch + 5, {}, { topLevel: true }), String(requestEpoch + 20 * 60));
+  for (const name of ["ROUND_STARTED_AT", "ROUND_PUSHED_AT"]) {
+    assert.equal(await poll(requestEpoch + 5, { [name]: "yesterday" }, { changed: "printf 'loaded '" }), `stopped rc=2 invalid ${name}\n`,
+      `an unreadable ${name} must stop the contract from loading`);
+  }
+  for (const topLevel of [false, true]) {
+    assert.equal(await poll(requestEpoch + 5, {}, { changed: "ROUND_PUSHED_AT=yesterday", topLevel }), "stopped rc=2 invalid ROUND_PUSHED_AT\n",
+      `an unreadable round time must stop the polling ${topLevel ? "at the top level" : "in a function"} instead of giving a deadline`);
+  }
+  // An App request can come long after the push, so its limit starts at the request (#357 review).
+  assert.match(skillText, /^# DEADLINE은 워크플로우 리뷰어에만 적용한다\. [^\n]*\n# App 리뷰어는 요청 시각부터 SHIP_TIMEOUT_MIN분을 기다린다\. Codex는 ship_codex_signal_status의 TIMEOUT만 따른다\.$/m,
+    "the polling exit rule must not end an App review at the workflow deadline");
 }
 
 async function main() {
