@@ -1181,8 +1181,11 @@ async function assertFinishConsumerContract(label, markdown) {
   assert.equal(accepted.exitCode, 0, `${label}: dashes that the CLI accepts must pass`);
   assert.deepEqual(accepted.calls, [expectedFinishArgs(dashes)]);
   assert.match(markdown, /`task-finish: <칸 이름> must not start with --`/, `${label}: the finish section must state the rule`);
-  assert.match(markdown, /^- `CHECKOUT_REMOTE_MISMATCH`: .*fetch 주소와 push 주소.*`git remote get-url --push --all origin`/m,
-    `${label}: CHECKOUT_REMOTE_MISMATCH must name its causes and what to check`);
+  const mismatch = markdown.match(/^- `CHECKOUT_REMOTE_MISMATCH`: .*$/m)?.[0] ?? "";
+  for (const part of ["Repository Record", "`repository register`에 준 `--slug`", "fetch 주소와 push 주소",
+    "`git remote get-url --push --all origin`", "Issue URL의 저장소가 다르면 `ISSUE_REPOSITORY_MISMATCH`가 난다."]) {
+    assert.ok(mismatch.includes(part), `${label}: the CHECKOUT_REMOTE_MISMATCH entry must say: ${part}`);
+  }
 
   const switchCases = [
     { status: "completed", target: "formal", start: /--resolve-from-checkout true.*--issue-url/ },
