@@ -1,6 +1,6 @@
 import type { ControlConfig } from "./config.js";
 import { ControlError } from "./errors.js";
-import type { ProcessResult, ProcessRunOptions } from "./process.js";
+import type { MutationLockPort, ProcessResult, ProcessRunOptions } from "./process.js";
 import type { PreflightResult } from "./schemas.js";
 import { z } from "zod";
 import { githubSlugFromRemote } from "./github-source.js";
@@ -45,6 +45,8 @@ export interface PreflightServiceOptions {
   notion: PreflightNotionPort;
   repository: PreflightRepositoryPort;
   registry: PreflightRegistryPort;
+  /** The host-global registry.lock. Guard hooks wait on it, so it is held only in short sections. */
+  registryLock: MutationLockPort;
   sensitiveData?: SensitiveDataPolicy;
   remoteUrl?: () => Promise<string>;
   pushRemoteUrl?: () => Promise<string>;
@@ -120,12 +122,19 @@ export class PreflightService {
     if (!options.registry || typeof options.registry.assertReady !== "function") {
       throw new ControlError("INVALID_CONFIG", "Preflight requires the exact Registry readiness authority port");
     }
+    if (typeof options.registryLock?.run !== "function") {
+      throw new ControlError("INVALID_CONFIG", "Preflight requires the Registry lock port");
+    }
     this.today = options.today ?? (() => new Date().toISOString().slice(0, 10));
     this.sensitiveData = options.sensitiveData ?? createSensitiveDataPolicy(options.environment, [
       options.config.registryDir,
       options.config.stateDir,
       options.config.worktreeRoot,
     ]);
+  }
+
+  private locked<T>(section: () => Promise<T>): Promise<T> {
+    return this.options.registryLock.run(section, { command: "preflight" });
   }
 
   async run(): Promise<PreflightResult> {
@@ -142,6 +151,27 @@ export class PreflightService {
     if (scopes.size !== 1) throw new ControlError("PROJECT_SCOPE_NOT_EXACT", "Project token must expose exactly project scope");
 
     await this.options.repository.verifyPrivateRepository(this.options.config.registryRepository);
+    await this.locked(() => this.proveRegistry());
+    await this.options.notion.verifyReadOnlyRoutes();
+    await this.probeFixtures();
+    await this.proveDryRunPush();
+
+    return {
+      status: "ready",
+      checks: {
+        credentials: "ok",
+        authority: "ok",
+        notion_guard: "ok",
+        project: "ok",
+        registry_repository: "ok",
+        registry_issue: "ok",
+        registry_git: "ok",
+      },
+    };
+  }
+
+  /** Runs inside the lock: it reads the Registry checkout and advances the authority cache. */
+  private async proveRegistry(): Promise<void> {
     await this.options.registry.assertReady();
 
     const observedRoot = this.options.registryRoot
@@ -199,11 +229,8 @@ export class PreflightService {
     if (registryStatus.stdout.length > 0) {
       throw new ControlError("REGISTRY_DIRTY", "Registry checkout must be clean before live preflight");
     }
-    await this.options.runner.run(
-      "git",
-      ["fetch", this.options.config.registryRemote, this.options.config.registryBranch],
-      { cwd: this.options.config.registryDir },
-    );
+    // assertReady() fetched the remote branch under this same lock, so its
+    // remote-tracking ref is current without another network round trip.
     const localHead = (await this.options.runner.run("git", ["rev-parse", "HEAD"], {
       cwd: this.options.config.registryDir,
     })).stdout.trim();
@@ -222,8 +249,9 @@ export class PreflightService {
     // already been proven.  Otherwise a wrong/ahead checkout could poison the
     // cache and make the legitimate remote epoch look like a rollback.
     await this.options.authority.observeCommittedLegacy();
-    await this.options.notion.verifyReadOnlyRoutes();
+  }
 
+  private async probeFixtures(): Promise<void> {
     const issuePath = `repos/${this.options.config.registryRepository}/issues/${this.options.config.preflightRegistryIssueNumber}`;
     const issue = parseJson(
       (await this.options.runner.runGh(["api", issuePath, ...restHeaders()], "repo")).stdout,
@@ -247,7 +275,31 @@ export class PreflightService {
     } catch (cause) {
       rethrowProjectProbeFailure(cause);
     }
+    await this.locked(() => this.probeProjectDate());
 
+    const updated = parseJson(
+      (await this.options.runner.runGh([
+        "api", "--method", "PATCH", issuePath, ...restHeaders(), "--raw-field", `body=${issue.body}`,
+      ], "repo")).stdout,
+      IssueResponseSchema,
+      "INVALID_PREFLIGHT_ISSUE",
+    );
+    this.sensitiveData.assertSafe(updated);
+    const updatedLabels = new Set(updated.labels.map((label) => label.name));
+    if (
+      updated.node_id !== issue.node_id ||
+      updated.number !== issue.number ||
+      updated.html_url.toLowerCase() !== issue.html_url.toLowerCase() ||
+      updated.body !== issue.body ||
+      !updatedLabels.has("trial") ||
+      updatedLabels.has("project-record")
+    ) {
+      throw new ControlError("INVALID_PREFLIGHT_ISSUE", "Registry Issue unchanged-write verification failed");
+    }
+  }
+
+  /** Runs inside the lock, so another preflight on this host cannot read or restore the probe date. */
+  private async probeProjectDate(): Promise<void> {
     let original: string | undefined;
     try {
       original = await this.options.project.readLastReviewed(this.options.config.preflightProjectItemId);
@@ -280,42 +332,22 @@ export class PreflightService {
     if (probeFailure) {
       rethrowProjectProbeFailure(probeFailure);
     }
+  }
 
-    const updated = parseJson(
-      (await this.options.runner.runGh([
-        "api", "--method", "PATCH", issuePath, ...restHeaders(), "--raw-field", `body=${issue.body}`,
-      ], "repo")).stdout,
-      IssueResponseSchema,
-      "INVALID_PREFLIGHT_ISSUE",
-    );
-    this.sensitiveData.assertSafe(updated);
-    const updatedLabels = new Set(updated.labels.map((label) => label.name));
-    if (
-      updated.node_id !== issue.node_id ||
-      updated.number !== issue.number ||
-      updated.html_url.toLowerCase() !== issue.html_url.toLowerCase() ||
-      updated.body !== issue.body ||
-      !updatedLabels.has("trial") ||
-      updatedLabels.has("project-record")
-    ) {
-      throw new ControlError("INVALID_PREFLIGHT_ISSUE", "Registry Issue unchanged-write verification failed");
-    }
-
-    await this.options.runner.run("git", ["push", "--dry-run", this.options.config.registryRemote, `HEAD:${this.options.config.registryBranch}`], {
+  /**
+   * Runs without the lock. Another command can push between reading HEAD and
+   * asking the remote, which rejects this dry run although nothing is wrong,
+   * so a failure counts only when it repeats inside the lock.
+   */
+  private async proveDryRunPush(): Promise<void> {
+    const push = () => this.options.runner.run("git", ["push", "--dry-run", this.options.config.registryRemote, `HEAD:${this.options.config.registryBranch}`], {
       cwd: this.options.config.registryDir,
     });
-
-    return {
-      status: "ready",
-      checks: {
-        credentials: "ok",
-        authority: "ok",
-        notion_guard: "ok",
-        project: "ok",
-        registry_repository: "ok",
-        registry_issue: "ok",
-        registry_git: "ok",
-      },
-    };
+    try {
+      await push();
+    } catch (cause) {
+      if (!(cause instanceof ControlError && cause.code === "COMMAND_FAILED")) throw cause;
+      await this.locked(push);
+    }
   }
 }

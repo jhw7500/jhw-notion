@@ -39,7 +39,7 @@ export JHW_PREFLIGHT_PROJECT_ITEM_ID=<PVTI_trial-item>
 export JHW_PREFLIGHT_REGISTRY_ISSUE_NUMBER=<positive-number>
 ```
 
-`JHW_REGISTRY_DIR`의 realpath/inode, `JHW_REGISTRY_REPOSITORY`, remote의 단 하나뿐인 SSH URL은 같은 Registry를 가리켜야 한다. `JHW_CONTROL_STATE_DIR`는 이 host의 모든 invocation에서 같아야 프로젝트와 세션에 관계없이 `registry.lock`이 전역 mutation lock 역할을 한다. 일반 Registry writer는 최대 30초 기다리고, 그 뒤에도 점유 중이면 `LOCK_CONTENDED` + `registry_state_lock`을 반환한다. private state/snapshot directory는 `0700`, file은 `0600`이다.
+`JHW_REGISTRY_DIR`의 realpath/inode, `JHW_REGISTRY_REPOSITORY`, remote의 단 하나뿐인 SSH URL은 같은 Registry를 가리켜야 한다. `JHW_CONTROL_STATE_DIR`는 이 host의 모든 invocation에서 같아야 프로젝트와 세션에 관계없이 `registry.lock`이 전역 mutation lock 역할을 한다. 일반 Registry writer는 최대 30초 기다리고, 그 뒤에도 점유 중이면 `LOCK_CONTENDED` + `registry_state_lock`을 반환한다. `preflight`는 Registry checkout과 권한 캐시를 확인하는 구간, 시험용 Project 날짜를 쓰고 되돌리는 구간에서만 이 lock을 쥐고 나머지 원격 확인에서는 놓는다. 마지막 `git push --dry-run`이 실패하면 lock 안에서 한 번 더 확인한다. private state/snapshot directory는 `0700`, file은 `0600`이다.
 
 비밀은 host credential store가 **명령 process에만** 주입한다. `.env`, shell history, argument, Git/Handoff, journal, snapshot, report, AI context에 넣지 않는다.
 

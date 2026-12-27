@@ -1647,6 +1647,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
       notion: { verifyReadOnlyRoutes: async () => undefined },
       repository: { verifyPrivateRepository: async () => undefined },
       registry: { assertReady: async () => undefined },
+      registryLock: { run: async (callback) => callback() },
     });
     const caughtMetadata: RawErrorAudit[] = [];
     const auditedPreflight = {
@@ -2765,6 +2766,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
       notion: { verifyReadOnlyRoutes: async () => undefined },
       repository: { verifyPrivateRepository: async () => undefined },
       registry: { assertReady: async () => undefined },
+      registryLock: { run: async (callback) => callback() },
     });
 
     await expect(preflight.run()).rejects.toMatchObject({ code: "REGISTRY_REMOTE_NOT_SSH" });
