@@ -1,9 +1,15 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import type { ControlConfig } from "../config.js";
 import { ControlError } from "../errors.js";
 import { PreflightService, type PreflightProjectPort, type PreflightRunner } from "../preflight.js";
+import { createProductionMutationLock, type MutationLockPort } from "../process.js";
 import { createSensitiveDataPolicy, type SensitiveDataPolicy } from "../sensitive-data.js";
+import { isolatedRegistryGit } from "./helpers.js";
 
 const PREFLIGHT_ISSUE = {
   node_id: "I_fixture",
@@ -65,6 +71,8 @@ function projectPort(overrides: Partial<PreflightProjectPort> = {}): PreflightPr
   };
 }
 
+const openLock: MutationLockPort = { run: async (callback) => callback() };
+
 function service(input: {
   environment?: NodeJS.ProcessEnv;
   runner?: QueuedRunner;
@@ -75,7 +83,8 @@ function service(input: {
   authority?: { observeCommittedLegacy(): Promise<void> };
   notion?: { verifyReadOnlyRoutes(): Promise<void> };
   repository?: { verifyPrivateRepository(slug: string): Promise<void> };
-  registry?: { assertReady(): Promise<void> };
+  registry?: { assertReady(): Promise<unknown> };
+  registryLock?: MutationLockPort;
   sensitiveData?: SensitiveDataPolicy;
 }) {
   const runner = input.runner ?? new QueuedRunner();
@@ -95,6 +104,7 @@ function service(input: {
       notion: input.notion ?? { verifyReadOnlyRoutes: async () => undefined },
       repository: input.repository ?? { verifyPrivateRepository: async () => undefined },
       registry: input.registry ?? { assertReady: async () => undefined },
+      registryLock: input.registryLock ?? openLock,
       sensitiveData: input.sensitiveData,
       remoteUrl: async () => input.remoteUrl ?? "git@github.com:owner/registry.git",
       pushRemoteUrl: async () => input.pushRemoteUrl ?? input.remoteUrl ?? "git@github.com:owner/registry.git",
@@ -115,6 +125,162 @@ describe("PreflightService", () => {
       notion: { verifyReadOnlyRoutes: async () => undefined },
       repository: { verifyPrivateRepository: async () => undefined },
     } as any)).toThrow(expect.objectContaining({ code: "INVALID_CONFIG" }));
+  });
+
+  it("requires the Registry lock port", () => {
+    expect(() => new PreflightService({
+      config: config(),
+      environment: { GH_PROJECT_TOKEN: "project-secret", GH_REPO_TOKEN: "repo-secret" },
+      runner: new QueuedRunner(),
+      project: projectPort(),
+      authority: { observeCommittedLegacy: async () => undefined },
+      notion: { verifyReadOnlyRoutes: async () => undefined },
+      repository: { verifyPrivateRepository: async () => undefined },
+      registry: { assertReady: async () => undefined },
+    } as any)).toThrow(expect.objectContaining({ code: "INVALID_CONFIG" }));
+  });
+
+  it("holds the Registry lock only for the Registry section and the Project date probe", async () => {
+    let section = 0;
+    let held = false;
+    const steps: string[] = [];
+    const step = (name: string) => { steps.push(held ? `${name} [lock ${section}]` : name); };
+    const contexts: unknown[] = [];
+    const registryLock: MutationLockPort = {
+      run: async (callback, context) => {
+        contexts.push(context);
+        section += 1;
+        held = true;
+        try { return await callback(); } finally { held = false; }
+      },
+    };
+    const runner = new QueuedRunner();
+    const runGh = runner.runGh.bind(runner);
+    runner.runGh = async (args, credential) => {
+      step(args.includes("PATCH") ? "issue write" : args.includes("/user") ? "token scope" : "issue read");
+      return runGh(args, credential);
+    };
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, options) => {
+      step(args.slice(0, 2).join(" "));
+      return run(command, args, options);
+    };
+    const store = projectPort();
+    const project = projectPort({
+      verifyFields: async () => step("project fields"),
+      verifyPreflightItem: async () => step("project item"),
+      readLastReviewed: async (id) => { step("date read"); return store.readLastReviewed(id); },
+      writeLastReviewed: async (id, date) => { step("date write"); return store.writeLastReviewed(id, date); },
+    });
+
+    await service({
+      runner,
+      project,
+      repository: { verifyPrivateRepository: async () => step("private repository") },
+      registry: { assertReady: async () => step("registry ready") },
+      authority: { observeCommittedLegacy: async () => step("authority cache") },
+      notion: { verifyReadOnlyRoutes: async () => step("notion routes") },
+      registryLock,
+    }).preflight.run();
+
+    expect(steps).toEqual([
+      "token scope",
+      "private repository",
+      "registry ready [lock 1]",
+      "status --porcelain=v1 [lock 1]",
+      "rev-parse HEAD [lock 1]",
+      "rev-parse origin/main [lock 1]",
+      "authority cache [lock 1]",
+      "notion routes",
+      "issue read",
+      "project fields",
+      "project item",
+      "date read [lock 2]",
+      "date write [lock 2]",
+      "date read [lock 2]",
+      "date write [lock 2]",
+      "date read [lock 2]",
+      "issue write",
+      "push --dry-run",
+    ]);
+    expect(contexts).toEqual([{ command: "preflight" }, { command: "preflight" }]);
+  });
+
+  it("fetches the Registry once with the real readiness check", async () => {
+    const calls: string[] = [];
+    const runner = new QueuedRunner();
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, options) => {
+      calls.push(args[0] ?? "");
+      return run(command, args, options);
+    };
+    const registry = isolatedRegistryGit(config(), Object.assign(runner, { runRaw: async () => Buffer.alloc(0) }));
+
+    await service({ runner, registry }).preflight.run();
+
+    expect(calls.filter((call) => call === "fetch")).toHaveLength(1);
+    expect(calls.lastIndexOf("fetch")).toBeLessThan(calls.lastIndexOf("rev-parse"));
+  });
+
+  it("keeps two preflights on one host from overlapping their date probes", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "jhw-preflight-lock-"));
+    try {
+      let stored = "2026-08-12";
+      const one = () => service({
+        project: projectPort({
+          // Yielding here lets an unlocked second preflight read the first one's probe date.
+          readLastReviewed: async () => { await new Promise((resolve) => setTimeout(resolve, 5)); return stored; },
+          writeLastReviewed: async (_id, date) => { stored = date; },
+        }),
+        registryLock: createProductionMutationLock({ ...config(), stateDir }),
+      }).preflight.run();
+
+      const results = await Promise.all([one(), one()]);
+
+      expect(results.map((result) => result.status)).toEqual(["ready", "ready"]);
+      expect(stored).toBe("2026-08-12");
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  function dryRunFailures(failures: ControlError[]) {
+    let locked = false;
+    const attempts: boolean[] = [];
+    const runner = new QueuedRunner();
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, options) => {
+      if (args[0] === "push") {
+        attempts.push(locked);
+        const failure = failures.shift();
+        if (failure) throw failure;
+      }
+      return run(command, args, options);
+    };
+    const registryLock: MutationLockPort = {
+      run: async (callback) => { locked = true; try { return await callback(); } finally { locked = false; } },
+    };
+    return { attempts, run: () => service({ runner, registryLock }).preflight.run() };
+  }
+
+  it("repeats a failed dry-run push once inside the Registry lock", async () => {
+    const raced = dryRunFailures([new ControlError("COMMAND_FAILED", "non-fast-forward")]);
+    await expect(raced.run()).resolves.toMatchObject({ status: "ready" });
+    expect(raced.attempts).toEqual([false, true]);
+
+    const rejected = dryRunFailures([
+      new ControlError("COMMAND_FAILED", "first"),
+      new ControlError("COMMAND_FAILED", "second"),
+    ]);
+    await expect(rejected.run()).rejects.toMatchObject({ code: "COMMAND_FAILED", message: "second" });
+    expect(rejected.attempts).toEqual([false, true]);
+  });
+
+  it("does not repeat a dry-run push that timed out", async () => {
+    const timedOut = dryRunFailures([new ControlError("COMMAND_TIMEOUT", "slow")]);
+
+    await expect(timedOut.run()).rejects.toMatchObject({ code: "COMMAND_TIMEOUT" });
+    expect(timedOut.attempts).toEqual([false]);
   });
 
   it("rejects protected Registry Issue content before an unchanged write or Project mutation", async () => {
@@ -346,7 +512,7 @@ describe("PreflightService", () => {
     await expect(service({ project }).preflight.run()).rejects.toMatchObject({ code: "PREFLIGHT_RESTORE_FAILED" });
   });
 
-  it("proves issue read/unchanged write and SSH fetch/non-mutating dry-run push", async () => {
+  it("proves issue read/unchanged write and non-mutating dry-run push", async () => {
     const { preflight, runner } = service({});
 
     const result = await preflight.run();
@@ -372,7 +538,6 @@ describe("PreflightService", () => {
     ]);
     expect(runner.calls).toEqual([
       { command: "git", args: ["status", "--porcelain=v1", "--untracked-files=all"], cwd: "/srv/registry" },
-      { command: "git", args: ["fetch", "origin", "main"], cwd: "/srv/registry" },
       { command: "git", args: ["rev-parse", "HEAD"], cwd: "/srv/registry" },
       { command: "git", args: ["rev-parse", "origin/main"], cwd: "/srv/registry" },
       { command: "git", args: ["push", "--dry-run", "origin", "HEAD:main"], cwd: "/srv/registry" },

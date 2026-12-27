@@ -2553,7 +2553,7 @@ describe("runCli", () => {
     expect(requiresMutationLock(["task", "recover", "--action", "repair-mapping"])).toBe(true);
     expect(requiresMutationLock(["project", "register"])).toBe(true);
     expect(requiresMutationLock(["project", "update"])).toBe(true);
-    expect(requiresMutationLock(["preflight"])).toBe(true);
+    expect(requiresMutationLock(["preflight"])).toBe(false);
     expect(requiresMutationLock(["task", "status"])).toBe(false);
     expect(requiresMutationLock(currentStatusArgs())).toBe(false);
     expect(requiresMutationLock(["task", "recover", "--action", "status"])).toBe(false);
@@ -2561,7 +2561,7 @@ describe("runCli", () => {
     expect(requiresMutationLock(["portfolio", "export"])).toBe(true);
   });
 
-  it("locks preflight and portfolio export while portfolio status remains read-only", async () => {
+  it("locks portfolio export, but neither portfolio status nor the whole preflight", async () => {
     const mutationLock = { run: vi.fn(async <T>(callback: () => Promise<T>) => callback()) };
     const dependencies = makeCliDependencies({ mutationLock });
 
@@ -2572,17 +2572,31 @@ describe("runCli", () => {
     expect(preflight.exitCode).toBe(0);
     expect(status.exitCode).toBe(0);
     expect(exported.exitCode).toBe(0);
-    expect(mutationLock.run).toHaveBeenCalledTimes(2);
-    expect(mutationLock.run).toHaveBeenNthCalledWith(
-      1,
-      expect.any(Function),
-      { command: "preflight" },
-    );
-    expect(mutationLock.run).toHaveBeenNthCalledWith(
-      2,
-      expect.any(Function),
-      { command: "portfolio export" },
-    );
+    expect(mutationLock.run).toHaveBeenCalledTimes(1);
+    expect(mutationLock.run).toHaveBeenCalledWith(expect.any(Function), { command: "portfolio export" });
+  });
+
+  it("reports Registry lock contention inside preflight with the lock exit code and its holder", async () => {
+    const journal = { append: vi.fn() };
+    const holder = {
+      command: "task start", acquired_at: "2026-08-13T00:00:00.000Z", elapsed_ms: 30_012, pid_state: "alive",
+    };
+    const result = await runCli(["preflight"], makeCliDependencies({
+      journal,
+      preflight: {
+        run: async () => {
+          throw new ControlError("LOCK_CONTENDED", "private diagnostic", { reason: "registry_state_lock", lock_holder: holder });
+        },
+      },
+    }));
+
+    expect(result.exitCode).toBe(75);
+    expect(JSON.parse(result.stderr)).toEqual({
+      error: { code: "LOCK_CONTENDED", reason: "registry_state_lock", lock_holder: holder },
+    });
+    expect(journal.append).toHaveBeenCalledWith(expect.objectContaining({
+      command: "preflight", ok: false, error_code: "LOCK_CONTENDED", error_reason: "registry_state_lock",
+    }));
   });
 
   it.each([
@@ -3334,11 +3348,10 @@ describe("runCli", () => {
     }
   });
 
-  it("keeps Guard diagnostics lock-free while preserving the top-level preflight lock", () => {
+  it("keeps Guard diagnostics lock-free", () => {
     expect(requiresMutationLock(["guard", "status"])).toBe(false);
     expect(requiresMutationLock(["guard", "status", "--session", "exact-session"])).toBe(false);
     expect(requiresMutationLock(["guard", "preflight"])).toBe(false);
-    expect(requiresMutationLock(["preflight"])).toBe(true);
   });
 
   it("reports exact adapter axes and requires trusted enabled Codex runtime evidence for enforcement", async () => {

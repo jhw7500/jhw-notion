@@ -551,6 +551,7 @@ export function createCliDependencies(env: NodeJS.ProcessEnv = process.env): Cli
     },
   };
   const worktrees = new WorktreeManager(config, runner);
+  const mutationLock = createProductionMutationLock(config, env);
   const claims = new ClaimService(config, registry, catalog, {
     async inspect(claim) {
       try {
@@ -596,6 +597,7 @@ export function createCliDependencies(env: NodeJS.ProcessEnv = process.env): Cli
       notion: notionProbe,
       repository: source,
       registry,
+      registryLock: mutationLock,
       sensitiveData,
     }),
     guardMode: config.guardMode,
@@ -605,7 +607,7 @@ export function createCliDependencies(env: NodeJS.ProcessEnv = process.env): Cli
     codexRepositoryRoot: codexRepositoryRoot(),
     codexHookRuntime: createCodexHookRuntime(env),
     claudeHookRuntime: createClaudeHookRuntime(env),
-    mutationLock: createProductionMutationLock(config, env),
+    mutationLock,
     // The board lock is a second host-global lock with its own identity: board
     // commands must never contend with registry.lock, and boards.lock waits
     // briefly instead of failing fast because its critical sections are ms-long.
@@ -3826,7 +3828,8 @@ export async function runCli(argv: string[], dependencies: CliDependencies): Pro
   try {
     // Lifecycle work cannot reach a production service path without first
     // acquiring the injected host-global callback lock. Read-only commands
-    // intentionally remain lock-free.
+    // intentionally remain lock-free. preflight takes the same lock itself for
+    // the short sections that need it, so its remote checks do not hold it.
     const execution = lockCommand
       ? await dependencies.mutationLock.run(
         executeCommand,
@@ -3941,7 +3944,6 @@ export async function runCli(argv: string[], dependencies: CliDependencies): Pro
 }
 
 function mutationLockCommand(argv: readonly string[]): RegistryMutationCommand | undefined {
-  if (argv.length === 1 && argv[0] === "preflight") return "preflight";
   if (argv[0] === "repository" && argv[1] === "register") return "repository register";
   if (argv[0] === "task") {
     switch (argv[1]) {
@@ -3966,7 +3968,7 @@ function mutationLockCommand(argv: readonly string[]): RegistryMutationCommand |
   return undefined;
 }
 
-/** True only for lifecycle mutations that require the host-global callback lock. */
+/** True only for lifecycle mutations that hold the host-global callback lock from start to end. */
 export function requiresMutationLock(argv: readonly string[]): boolean {
   return mutationLockCommand(argv) !== undefined;
 }
