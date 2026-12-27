@@ -407,8 +407,8 @@ function launcherEnv({
     JHW_TASK_CONTRACT_VALID_RECOVERY: JSON.stringify(expectedRecoveryDiscoveryArgs(checkoutRoot)),
     JHW_TASK_CONTRACT_RECOVERY_PAYLOAD: JSON.stringify(recoveryPayload),
     JHW_FINISH_STATUS: finishInput.status,
-    JHW_CURRENT_TASK_ID: currentTaskId,
-    JHW_CURRENT_CLAIM_ID: currentClaimId,
+    JHW_CURRENT_TASK_ID: finishInput.taskId ?? currentTaskId,
+    JHW_CURRENT_CLAIM_ID: finishInput.claimId ?? currentClaimId,
     JHW_FINISH_OUTCOME: finishInput.outcome,
     JHW_SOURCE_TASK_REVISION: finishInput.sourceRevision,
     JHW_ACTIVE_WORK_MINUTES: finishInput.activeWorkMinutes,
@@ -1153,6 +1153,38 @@ async function assertFinishConsumerContract(label, markdown) {
     assert.equal(result.exitCode, 0, `${label} standalone ${status}: finish argv must pass`);
     assert.deepEqual(result.calls, [expectedFinishArgs(finishInput)]);
     assert.deepEqual(result.rawCalls, [], `${label} standalone ${status}: raw control must not run`);
+  }
+
+  // The CLI rejects a value that starts with -- without naming its field, so the runner names it first.
+  const optionLike = "--option-like value";
+  await Promise.all([
+    ["completed", { status: optionLike }, "JHW_FINISH_STATUS"],
+    ["completed", { taskId: optionLike }, "JHW_CURRENT_TASK_ID"],
+    ["completed", { claimId: optionLike }, "JHW_CURRENT_CLAIM_ID"],
+    ["completed", { outcome: optionLike }, "JHW_FINISH_OUTCOME"],
+    ["completed", { activeWorkMinutes: optionLike }, "JHW_ACTIVE_WORK_MINUTES"],
+    ["handoff", { sourceRevision: optionLike }, "JHW_SOURCE_TASK_REVISION"],
+    ["handoff", { progress: optionLike }, "JHW_HANDOFF_PROGRESS"],
+    ["handoff", { failures: optionLike }, "JHW_HANDOFF_FAILURES"],
+    ["handoff", { nextStep: optionLike }, "JHW_HANDOFF_NEXT_STEP"],
+    ["handoff", { relatedEvidence: optionLike }, "JHW_HANDOFF_RELATED_EVIDENCE"],
+    ["abandoned", { validations: [validationValues[0], optionLike] }, "validation 2"],
+  ].map(async ([status, overrides, field]) => {
+    const result = await runFinishWorkflow(markdown, { finishInput: makeFinishInput(status, overrides) });
+    assert.equal(result.exitCode, 1, `${label}: ${field} starting with -- must stop the finish`);
+    assert.equal(result.stderr, `task-finish: ${field} must not start with --\n`, `${label}: only the field is named`);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(result.calls, [], `${label}: ${field} must be rejected before the launcher runs`);
+  }));
+  const dashes = makeFinishInput("completed", { outcome: "-x and -- later", validations: ["- list item -- detail"] });
+  const accepted = await runFinishWorkflow(markdown, { finishInput: dashes });
+  assert.equal(accepted.exitCode, 0, `${label}: dashes that the CLI accepts must pass`);
+  assert.deepEqual(accepted.calls, [expectedFinishArgs(dashes)]);
+  assert.match(markdown, /`task-finish: <칸 이름> must not start with --`/, `${label}: the finish section must state the rule`);
+  const mismatch = markdown.match(/^- `CHECKOUT_REMOTE_MISMATCH`: .*$/m)?.[0] ?? "";
+  for (const part of ["Repository Record", "`repository register`에 준 `--slug`", "fetch 주소와 push 주소",
+    "`git remote get-url --push --all origin`", "Issue URL의 저장소가 다르면 `ISSUE_REPOSITORY_MISMATCH`가 난다."]) {
+    assert.ok(mismatch.includes(part), `${label}: the CHECKOUT_REMOTE_MISMATCH entry must say: ${part}`);
   }
 
   const switchCases = [

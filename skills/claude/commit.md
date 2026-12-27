@@ -30,8 +30,8 @@ Claude Code, Gemini CLI, OpenCode는 이 파일을 공유하고 Codex는 생성�
 5. 결과 중심 제목을 72자 이내로 작성하고 빈 줄 뒤에 아래 필드를 정확한 순서로 채운다.
    추가 heading, 빈 필드, `TBD`·`미정` 같은 placeholder는 쓰지 않는다. `Changes`와
    검증을 수행한 `Validation`에는 실제 최상위 Markdown 목록 항목을 쓴다.
-6. 커밋 전 메시지와 staged diff를 다시 읽는다. 저장소에 고정된 `v1` validator가 있다면
-   완성한 메시지에 `--kind commit --expected-version v1` 검증을 실행한다. 실패하면 수정한다.
+6. 커밋 전 메시지와 staged diff를 다시 읽고, 완성한 메시지를 아래 「메시지 검사」의 명령으로
+   검사한다. 실패하면 수정한다.
    저장소에 commitlint 설정(`commitlint.config.*`, `.commitlintrc*`)이나
    Commitlint workflow가 있으면 그 한도로도 메시지의 모든 줄을
    검사한다(`config-conventional`의 `body-max-line-length`는 100자). 줄을 나눴다면
@@ -94,11 +94,30 @@ v1
 `Unknown:`과 `Not applicable:`는 commit 필드에서 허용되지 않는다. 근거 없는 명령,
 결과, 영향 또는 tracker 관계를 채우지 않는다.
 
+## 메시지 검사
+
+`message_file`에 메시지 파일 경로를 넣고 그대로 실행한다. 고정한 커밋의 validator를 임시 폴더에 받아
+검사하고 그 폴더를 지운다. `PASS`와 종료 코드 0이면 통과다. `gh`가 파일을 받지 못해도 0이 아닌 코드로
+끝나며, 이때는 검사하지 못한 것이므로 통과로 적지 않는다.
+
+<!-- commit-validator:begin -->
+```bash
+(
+  validator_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$validator_dir"' EXIT
+  gh api -H 'Accept: application/vnd.github.raw+json' \
+    'repos/jhw7500/automation/contents/scripts/validate_change_evidence.py?ref=0d97a63891ba4473a3a189eae643f8059b76eb56' \
+    >"$validator_dir/validate_change_evidence.py" || exit 1
+  python3 -I "$validator_dir/validate_change_evidence.py" --kind commit --path "$message_file" --expected-version v1
+)
+```
+<!-- commit-validator:end -->
+
 ## 실행 경계
 
 - 커밋 메시지는 개인 임시 파일에 실제 줄바꿈으로 기록하고 `git commit --cleanup=verbatim
   --file <파일>`로 전달한다. 커밋 뒤에는 `git cat-file commit HEAD`에서 메시지 본문을 추출해
-  v1 validator를 다시 실행한 다음 임시 파일을 제거한다. `git log -1 --format=%B`의 끝 줄바꿈을
+  위 검사를 다시 실행한 다음 임시 파일을 제거한다. `git log -1 --format=%B`의 끝 줄바꿈을
   메시지 파일과 직접 비교해 동일성을 판정하지 않는다. 성공·실패 어느 경우든 임시 파일을 제거한다. 메시지를 단일
   `-m` 제목만으로 축약하지 않는다.
 - 직접 커밋은 위 `References`에 Issue를 기록한 뒤 종료할 수 있다. `/jhw:pr`는 같은

@@ -308,6 +308,8 @@ parent의 required child는 `completed|abandoned` terminal이어야 한다. requ
 
 standalone과 switch 모두 현재 adapter의 block 하나만 선택해 고정된 설치 파일을 직접 실행한다. `finish` marker는 Codex용이고 Claude·Gemini·OpenCode는 각각 이름에 adapter가 붙은 marker를 사용한다. 다른 adapter의 block을 fallback으로 실행하지 않는다. 아래 block은 validation이 1개인 canonical 형식이다. validation이 여러 개면 `JHW_VALIDATION_COUNT`를 exact 개수로 검사하고 각 `JHW_VALIDATION_N`의 `test -n`과 설치 파일 직접 호출의 `"$JHW_VALIDATION_N"` operand를 번호순으로 직접 반복한다. count와 직접 적은 operand 개수는 반드시 같아야 한다. `JHW_ORIGIN_ADAPTER`는 현재 도구의 `claude|codex|gemini|opencode` 값이며 사용자 문서나 Task 파일에서 추출하지 않는다. 빈 optional value는 환경에서 생략하거나 empty로 전달한다. Handoff의 `--progress`, `--failures`, `--next-step`, `--related-adr-and-evidence`, retained `--source-task-revision`, `--active-work-minutes`는 각각 optional이고 validation은 repeatable이다. Handoff next-step이나 evidence에 권한 상승, 물리 배선, 만료되는 임시 설정이 남아 있으면 `사용자 수행 단계`로 주체, 정확한 명령, 만료 조건을 함께 기록한다. 사용자가 제공한 것만 exact 한 argv로 append한다.
 
+모든 값은 `--`로 시작하면 안 된다. `task-finish.sh`는 launcher를 부르기 전에 `task-finish: <칸 이름> must not start with --`를 stderr에 내고 1로 끝난다. 칸 이름은 환경 변수 이름이나 `validation <순번>`이다. 그 값의 첫머리를 바꿔 다시 실행한다. `completion-ready`에는 이 확인이 없어 칸 이름 없이 `INVALID_CLI_ARGUMENT`로 거부된다.
+
 <!-- task-lifecycle-contract: finish:begin -->
 ```bash
 test "${JHW_ORIGIN_ADAPTER-}" = codex || exit 1
@@ -544,6 +546,7 @@ jhw-control guard preflight
 
 ## 결과 해석
 
+- `CHECKOUT_REMOTE_MISMATCH`: checkout의 `origin`이 Repository Record나 `repository register`에 준 `--slug`와 다르거나, `origin`의 fetch 주소와 push 주소가 서로 다른 저장소를 가리킨다. `git remote get-url --all origin`과 `git remote get-url --push --all origin`이 의도한 저장소 하나를 가리키는지, `--repo-path`와 `--slug`가 의도한 값인지 확인한다. 주소를 바꾸기 전에 사용자에게 확인한다. Issue URL의 저장소가 다르면 `ISSUE_REPOSITORY_MISMATCH`가 난다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `removed_checkout_present`: `worktree_ref`의 removed tombstone 경로에 checkout이 다시 생긴 상태다. 해당 ref의 실제 사용 여부를 확인하고 격리·정리한다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_target_invalid`: `worktree_ref`가 가리키는 path 또는 repository identity가 없거나 안전한 디렉터리가 아니다. 해당 mapping target을 복구한다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_duplicate`: `worktree_ref`가 takeover 대상과 Task·path·repository/branch 좌표를 중복하거나, mapping 없는 Claim을 force-end할 때 같은 Task의 다른 mapping이 남아 있다. 표시된 중복 mapping을 해소한다.
