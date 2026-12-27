@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile, lstat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,6 +80,46 @@ try {
   await exec("git", ["-C", directory, "-c", "user.name=Contract Test", "-c", "user.email=contract@example.invalid", "commit", "--quiet", "--allow-empty", "--cleanup=verbatim", "--file", file]);
   const { stdout } = await exec("git", ["-C", directory, "log", "-1", "--format=%B"]);
   assert.equal(stdout, `${message}\n`, "Git must preserve the evidence headings and body exactly");
+
+  // Run the documented check as written. The fake gh serves a stand-in validator, so no network is needed.
+  const check = skill.match(/<!-- commit-validator:begin -->\n```bash\n([\s\S]*?)```\n<!-- commit-validator:end -->/);
+  assert.ok(check, "the source skill must contain one runnable message check");
+  const bin = join(directory, "bin");
+  const scratch = join(directory, "scratch");
+  await mkdir(bin);
+  await mkdir(scratch);
+  const validator = [
+    "import argparse, sys",
+    "p = argparse.ArgumentParser()",
+    "for name in ('--kind', '--path', '--expected-version'): p.add_argument(name, required=True)",
+    "a = p.parse_args()",
+    "assert (a.kind, a.expected_version) == ('commit', 'v1')",
+    "sys.exit(0 if '\\n ### Why\\n' in open(a.path, encoding='utf-8').read() else 1)",
+    "",
+  ].join("\n");
+  await writeFile(join(directory, "validator.py"), validator);
+  await writeFile(join(bin, "gh"), `#!/bin/sh
+printf '%s\\n' "$@" >"$FAKE_ROOT/gh.args"
+[ -z "$FAKE_GH_FAILS" ] || { cat "$FAKE_ROOT/validator.py"; exit 1; }
+cat "$FAKE_ROOT/validator.py"
+`, { mode: 0o755 });
+  const runCheck = async (text, extra = {}) => {
+    const path = join(directory, "message to check.txt");
+    await writeFile(path, text);
+    const code = await exec("bash", ["-c", check[1]], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: scratch, FAKE_ROOT: directory, message_file: path, ...extra },
+    }).then(() => 0, (error) => error.code);
+    assert.deepEqual(await readdir(scratch), [], "the check must remove its temporary directory");
+    return code;
+  };
+  assert.equal(await runCheck(message), 0, "a valid message must pass");
+  assert.equal(await runCheck(message.replace(" ### Why\n", " ### Reason\n")), 1, "an invalid message must fail");
+  assert.notEqual(await runCheck(message, { FAKE_GH_FAILS: "1" }), 0, "a failed download must not count as a pass");
+  const requested = await readFile(join(directory, "gh.args"), "utf8");
+  const runner = await readFile(join(root, "skills/claude/scripts/issue-contract.sh"), "utf8");
+  const source = "repos/jhw7500/automation/contents/scripts/validate_change_evidence.py?ref=0d97a63891ba4473a3a189eae643f8059b76eb56";
+  assert.ok(requested.split("\n").includes(source), "the check must fetch the pinned validator");
+  assert.ok(runner.includes(`'${source}'`), "commit and issue checks must use the same validator");
 } finally {
   await rm(directory, { recursive: true, force: true });
 }

@@ -11,6 +11,27 @@ handoff_failures="${JHW_HANDOFF_FAILURES-}"
 handoff_next_step="${JHW_HANDOFF_NEXT_STEP-}"
 handoff_related_evidence="${JHW_HANDOFF_RELATED_EVIDENCE-}"
 
+# The CLI reads a value that starts with -- as an option and does not say which one it was,
+# so name the field here. The value itself is never printed.
+reject_option_like() {
+  case "$2" in
+    --*)
+      printf 'task-finish: %s must not start with --\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+}
+for field in JHW_FINISH_STATUS JHW_CURRENT_TASK_ID JHW_CURRENT_CLAIM_ID JHW_FINISH_OUTCOME \
+  JHW_SOURCE_TASK_REVISION JHW_ACTIVE_WORK_MINUTES JHW_HANDOFF_PROGRESS JHW_HANDOFF_FAILURES \
+  JHW_HANDOFF_NEXT_STEP JHW_HANDOFF_RELATED_EVIDENCE; do
+  reject_option_like "$field" "${!field-}"
+done
+position=0
+for validation in "$@"; do
+  position=$((position + 1))
+  reject_option_like "validation $position" "$validation"
+done
+
 test -n "$current_task_id" || exit 1
 test -n "$current_claim_id" || exit 1
 test "$#" -ge 1 || exit 1
