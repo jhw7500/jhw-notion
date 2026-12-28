@@ -1,4 +1,4 @@
-import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,21 @@ import { createSensitiveDataPolicy } from "../sensitive-data.js";
 
 const roots: string[] = [];
 const SECRET = "unmistakably-fake-guard-journal-token";
+const FULL_JOURNAL_BYTES = 8 * 1024 * 1024;
+const sessionEnded = {
+  protocol_version: 1 as const,
+  origin_adapter: "codex" as const,
+  event: "session-ended" as const,
+  task_id: "tsk-018f21e0-7b2c-7a00-8000-000000000001",
+  claim_id: "clm-018f21e0-7b2c-7a00-8000-000000000002",
+  worktree_ref: "wt-000000000001-session-end",
+  branch: "task/000000000001-session-end",
+  head_sha: "a".repeat(40),
+  dirty: false,
+  ahead: 0,
+  behind: 0,
+  occurred_at: "2026-08-25T01:00:00.000Z",
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -266,7 +281,7 @@ describe("GuardJournal", () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
     roots.push(root);
     const stateDir = join(root, "state");
-    const journalPath = join(stateDir, "guard-journal.jsonl");
+    const journalPath = join(stateDir, "guard-session-end.v1.jsonl");
     await mkdir(stateDir, { mode: 0o700 });
     await writeFile(journalPath, `${JSON.stringify({ event: "attacker-controlled" })}\n`, { mode: 0o600 });
     await chmod(journalPath, 0o644);
@@ -298,7 +313,7 @@ describe("GuardJournal", () => {
     roots.push(root);
     const stateDir = join(root, "state");
     await mkdir(stateDir, { mode: 0o700 });
-    await writeFile(join(stateDir, "guard-journal.jsonl"), bytes, { mode: 0o600 });
+    await writeFile(join(stateDir, "guard-session-end.v1.jsonl"), bytes, { mode: 0o600 });
 
     await expect(new GuardJournal(stateDir).inspectSessionEndEvidence({
       origin_adapter: "codex",
@@ -317,7 +332,7 @@ describe("GuardJournal", () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
     roots.push(root);
     const stateDir = join(root, "state");
-    const journalPath = join(stateDir, "guard-journal.jsonl");
+    const journalPath = join(stateDir, "guard-session-end.v1.jsonl");
     const external = join(root, "external-journal.jsonl");
     const original = `${JSON.stringify({ event: "attacker-controlled" })}\n`;
     await mkdir(stateDir, { mode: 0o700 });
@@ -343,7 +358,7 @@ describe("GuardJournal", () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
     roots.push(root);
     const stateDir = join(root, "state");
-    const journalPath = join(stateDir, "guard-journal.jsonl");
+    const journalPath = join(stateDir, "guard-session-end.v1.jsonl");
     const ended = {
       protocol_version: 1 as const,
       origin_adapter: "claude" as const,
@@ -402,7 +417,7 @@ describe("GuardJournal", () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
     roots.push(root);
     const stateDir = join(root, "state");
-    const journalPath = join(stateDir, "guard-journal.jsonl");
+    const journalPath = join(stateDir, "guard-session-end.v1.jsonl");
     const ended = {
       protocol_version: 1 as const,
       origin_adapter: "claude" as const,
@@ -453,6 +468,26 @@ describe("GuardJournal", () => {
     })).resolves.toEqual({ status: "unverified" });
   });
 
+  it("keeps reading SessionEnd evidence after the decision journal outgrows the read limit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const decisions = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(decisions, "", { mode: 0o600 });
+    await truncate(decisions, FULL_JOURNAL_BYTES * 2);
+    const { protocol_version, event: name, occurred_at, ...coordinates } = sessionEnded;
+    const journal = new GuardJournal(stateDir);
+
+    await journal.append(sessionEnded);
+
+    await expect(journal.inspectSessionEndEvidence(coordinates))
+      .resolves.toEqual({ status: "recorded", origin_adapter: "codex", occurred_at });
+    expect(JSON.parse(await readFile(join(stateDir, "guard-session-end.v1.jsonl"), "utf8")))
+      .toEqual({ protocol_version, event: name, occurred_at, ...coordinates });
+    expect((await lstat(decisions)).size).toBe(FULL_JOURNAL_BYTES * 2);
+  });
+
   it("rejects noncanonical or duplicate requirement lists", () => {
     const commitRequirement = {
       capability: "git.commit" as const,
@@ -482,6 +517,114 @@ describe("GuardJournal", () => {
     const path = join(stateDir, "guard-journal.jsonl");
     expect((await lstat(path)).mode & 0o777).toBe(0o600);
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual(event());
+  });
+
+  it("moves a full decision journal aside and keeps every row", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const path = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(path, `${JSON.stringify(event())}\n`, { mode: 0o600 });
+    await truncate(path, FULL_JOURNAL_BYTES);
+    const journal = new GuardJournal(stateDir);
+    const sessions = Array.from({ length: 24 }, (_value, index) => `session-${index}`);
+
+    await Promise.all(sessions.map((session_id) => journal.append(event({ session_id }))));
+
+    const names = await readdir(stateDir);
+    const files = await Promise.all(names.map(async (name) => ({
+      name, info: await lstat(join(stateDir, name)), text: await readFile(join(stateDir, name), "utf8"),
+    })));
+    // Appends racing the move may land in the full file or in a second small one, but never vanish.
+    const kept = files.flatMap(({ text }) => [...text.matchAll(/"session_id":"(session-\d+)"/g)].map((match) => match[1]));
+    expect(kept.sort()).toEqual([...sessions].sort());
+    expect(files.filter(({ info }) => info.size >= FULL_JOURNAL_BYTES)).toHaveLength(1);
+    expect((await lstat(path)).size).toBeLessThan(FULL_JOURNAL_BYTES);
+    for (const { name, info } of files) {
+      expect(name).toMatch(/^guard-journal(\.\d{8}T\d{6}Z-[0-9a-f-]{36})?\.jsonl$/);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("leaves a decision journal below the limit in place", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const path = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(path, "", { mode: 0o600 });
+    await truncate(path, FULL_JOURNAL_BYTES - 1);
+
+    await new GuardJournal(stateDir).append(event());
+
+    expect(await readdir(stateDir)).toEqual(["guard-journal.jsonl"]);
+  });
+
+  it("writes to a new file when another process moves the journal before it is opened", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const path = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(path, "", { mode: 0o600 });
+    let opens = 0;
+    const journal = new GuardJournal(stateDir, {
+      afterDirectoryOpen(directory) {
+        const openFile = directory.openFile.bind(directory);
+        Object.defineProperty(directory, "openFile", {
+          value: async (name: string, flags: number, mode?: number) => {
+            opens += 1;
+            if (opens === 2) await rename(path, join(stateDir, "guard-journal.moved.jsonl"));
+            return openFile(name, flags, mode);
+          },
+        });
+      },
+    });
+
+    await journal.append(event());
+
+    expect(opens).toBe(3);
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual(event());
+  });
+
+  it("keeps the row in the full journal when it cannot be moved", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const path = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(path, "", { mode: 0o600 });
+    await truncate(path, FULL_JOURNAL_BYTES);
+    const journal = new GuardJournal(stateDir, {
+      afterDirectoryOpen(directory) {
+        Object.defineProperty(directory, "renameWithin", {
+          value: async () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+        });
+      },
+    });
+
+    await journal.append(event());
+
+    expect(await readdir(stateDir)).toEqual(["guard-journal.jsonl"]);
+    expect((await readFile(path, "utf8")).endsWith(`${JSON.stringify(event())}\n`)).toBe(true);
+  });
+
+  it("does not move a full journal that fails the file checks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+    roots.push(root);
+    const stateDir = join(root, "state");
+    const path = join(stateDir, "guard-journal.jsonl");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(path, "", { mode: 0o600 });
+    await truncate(path, FULL_JOURNAL_BYTES);
+    await chmod(path, 0o644);
+
+    await expect(new GuardJournal(stateDir).append(event()))
+      .rejects.toMatchObject({ code: "GUARD_JOURNAL_UNAVAILABLE" });
+
+    expect(await readdir(stateDir)).toEqual(["guard-journal.jsonl"]);
+    expect((await lstat(path)).size).toBe(FULL_JOURNAL_BYTES);
   });
 
   it("requires the durable observation stream before the optional legacy decision row", async () => {

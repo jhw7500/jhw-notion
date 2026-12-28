@@ -35,6 +35,10 @@ import {
 } from "./guard-coordinate.js";
 
 const GUARD_JOURNAL_FILE = "guard-journal.jsonl";
+// Decisions arrive with every tool call, so SessionEnd evidence lives apart from them:
+// in one file it became unreadable as soon as the decisions passed the read bounds.
+const GUARD_SESSION_END_FILE = "guard-session-end.v1.jsonl";
+const ARCHIVE_GUARD_JOURNAL_BYTES = 8 * 1024 * 1024;
 // The schema-maximum event is pinned at 7,843 bytes in guard-journal.test.ts.
 const MAX_GUARD_JOURNAL_LINE_BYTES = 8 * 1024;
 const MAX_GUARD_JOURNAL_READ_BYTES = 8 * 1024 * 1024;
@@ -207,7 +211,8 @@ export class GuardJournal implements GuardJournalPort {
       return;
     }
     try {
-      await this.#appendRow(GUARD_JOURNAL_FILE, this.#parseEvent(event));
+      const parsed = this.#parseEvent(event);
+      await this.#appendRow(parsed.event === "session-ended" ? GUARD_SESSION_END_FILE : GUARD_JOURNAL_FILE, parsed);
     } catch {
       throw new ControlError("GUARD_JOURNAL_UNAVAILABLE", "Guard journal append is unavailable");
     }
@@ -265,6 +270,8 @@ export class GuardJournal implements GuardJournalPort {
         maximumLineBytes: MAX_GUARD_JOURNAL_LINE_BYTES,
         strictExistingStateDirectory: true,
         strictExistingFileMode: true,
+        // Never the evidence file: its reader opens only the current one.
+        archiveAtBytes: file === GUARD_JOURNAL_FILE ? ARCHIVE_GUARD_JOURNAL_BYTES : undefined,
       },
     );
   }
@@ -287,7 +294,7 @@ export class GuardJournal implements GuardJournalPort {
       try {
         let file;
         try {
-          file = await directory.openFile(GUARD_JOURNAL_FILE, guardJournalReadFlags);
+          file = await directory.openFile(GUARD_SESSION_END_FILE, guardJournalReadFlags);
         } catch (cause) {
           if (isNotFound(cause)) return { status: "absent" };
           throw cause;

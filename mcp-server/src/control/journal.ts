@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -9,6 +10,7 @@ import { createSensitiveDataPolicy, type SensitiveDataPolicy } from "./sensitive
 const MAX_JOURNAL_LINE_BYTES = 4096;
 const MAX_CONFIGURABLE_JOURNAL_LINE_BYTES = 64 * 1024;
 const JOURNAL_FILE = "pilot-journal.jsonl";
+const MAX_JOURNAL_OPEN_ATTEMPTS = 5;
 const directoryOpenFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const journalBaseOpenFlags = constants.O_APPEND | constants.O_WRONLY |
   constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -261,6 +263,67 @@ export interface BoundedJournalAppendOptions {
   maximumLineBytes?: number;
   strictExistingStateDirectory?: boolean;
   strictExistingFileMode?: boolean;
+  /**
+   * Once the file has reached this size, it is renamed to a unique archive name
+   * and the row starts a new file. Applies only with strictExistingFileMode.
+   */
+  archiveAtBytes?: number;
+}
+
+function archiveNameOf(fileName: string): string {
+  const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
+  return `${fileName.replace(/\.jsonl$/, "")}.${stamp}-${randomUUID()}.jsonl`;
+}
+
+/** Returns false when the file could not be moved and is still in place. */
+async function moveAside(directory: SecureStateDirectory, fileName: string): Promise<boolean> {
+  try {
+    await directory.renameWithin(fileName, archiveNameOf(fileName));
+    return true;
+  } catch (cause) {
+    return isNotFound(cause);
+  }
+}
+
+/**
+ * Opens an existing file or creates it, for a caller that then checks an
+ * existing one before it writes. No lock is taken: a writer that
+ * still holds the moved file appends to the archive, and one that moves a file
+ * another writer has just started leaves a second, small archive. Archive names
+ * are unique, so neither loses a row.
+ */
+async function openStrictJournal(
+  directory: SecureStateDirectory,
+  fileName: string,
+  archiveAtBytes: number,
+): Promise<{ file: FileHandle; created: boolean }> {
+  for (let attempt = 1; ; attempt += 1) {
+    const last = attempt === MAX_JOURNAL_OPEN_ATTEMPTS;
+    try {
+      return { file: await directory.openFile(fileName, strictJournalCreateFlags, 0o600), created: true };
+    } catch (cause) {
+      if (!isAlreadyExists(cause)) throw cause;
+    }
+    let file: FileHandle;
+    try {
+      file = await directory.openFile(fileName, journalBaseOpenFlags);
+    } catch (cause) {
+      // Another writer moved it after the create above found it.
+      if (isNotFound(cause) && !last) continue;
+      throw cause;
+    }
+    let keep = false;
+    try {
+      const info = await file.stat();
+      // An unsafe file stays in place for the caller to refuse. A full one that cannot
+      // move still takes the row, which is worth more than the size limit.
+      const movable = info.size >= archiveAtBytes && info.isFile() && info.nlink === 1 && (info.mode & 0o777) === 0o600;
+      keep = last || !movable || !await moveAside(directory, fileName);
+      if (keep) return { file, created: false };
+    } finally {
+      if (!keep) await file.close();
+    }
+  }
 }
 
 /**
@@ -301,13 +364,7 @@ export async function appendBoundedJournalLine(
     let created = false;
     let file: FileHandle;
     if (options.strictExistingFileMode) {
-      try {
-        file = await directory.openFile(fileName, strictJournalCreateFlags, 0o600);
-        created = true;
-      } catch (cause) {
-        if (!isAlreadyExists(cause)) throw cause;
-        file = await directory.openFile(fileName, journalBaseOpenFlags);
-      }
+      ({ file, created } = await openStrictJournal(directory, fileName, options.archiveAtBytes ?? Infinity));
     } else {
       file = await directory.openFile(fileName, journalOpenFlags, 0o600);
     }
