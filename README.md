@@ -558,7 +558,7 @@ command를 포함하면 `GUARD_UNAVAILABLE` 대신 `GUARD_PROTOCOL_MISMATCH`로 
 관찰 모드에서 허용으로 바뀐 Guard 자신의 실패는 control state 디렉터리의 `guard-hook-diagnostics.v1.jsonl`에
 한 줄씩 남는다. 이 파일은 어떤 release도 읽지 않으므로 이전 release로 되돌려도 열리지 않고 판정에 쓰이지 않는다.
 state 디렉터리가 아직 없으면 만들지 않고, 잠금 없이 한 줄(1 KiB 이하, mode 0600)을 append하며 실패는 무시한다.
-행은 `v`, `at`, `adapter`, `event`, `mode`, `kind`와 선택적 `code`·`elapsed_ms`만 담고 session id와 경로는 없다.
+행은 `v`, `at`, `adapter`, `event`, `mode`, `kind`와 선택적 `code`·`elapsed_ms`·`fields`만 담고 session id와 경로는 없다.
 진단 파일이 1 MiB에 닿으면 다음 행을 쓸 때 `guard-hook-diagnostics.v1.previous.jsonl`로 옮기고 새 파일에 이어 쓴다.
 보관하는 것은 현재 파일과 직전 파일 두 개이며, 다시 차면 직전 파일을 바꾼다. 가득 찬 파일이 현재 사용자 소유의
 mode 0600 단일 링크 일반 파일이 아니면 옮기지 않고 그 행을 남기지 않는다. 옮길 때도 잠금을 쓰지 않으므로 여러 hook이 동시에
@@ -570,11 +570,13 @@ mode 0600 단일 링크 일반 파일이 아니면 옮기지 않고 그 행을 �
 | `deadline` | PreToolUse 결정이 6,500 ms deadline을 넘겼다. 관찰 모드는 허용했고 enforce는 `GUARD_DEADLINE_EXCEEDED`로 거부했다(`mode`로 구분). `elapsed_ms`를 함께 남긴다. |
 | `latency` | PreToolUse 결정이 3,250 ms를 넘겨 끝났다(`elapsed_ms`). 결정 출력 뒤 7,000 ms가 지났으면 어떤 행도 쓰지 않는다. |
 | `decode_failure` | hook 입력이 decode되지 않았지만 self-approval 사전 검사가 clear라 허용했다. 관찰 모드에서 hook 입력 형식이 바뀌어도 차단 없이 지나가므로 이 건수로 확인한다. |
+| `unknown_fields` | Claude hook 입력에 Guard가 모르는 항목이 있어 무시했다. `fields`에 이름만 남기고 값은 남기지 않는다. 관찰·강제 두 모드에서 네 이벤트 모두 답을 출력한 뒤 기록하며, 같은 이름의 행은 파일마다 한 번만 쓴다. `SessionEnd`는 Guard mode를 쓰지 않으므로 그 행에는 `mode`가 없다. 필수 항목과 아는 항목의 검사는 그대로이고 Codex 입력은 모르는 항목을 계속 거부한다. 보안에 영향을 주는 항목이면 Guard에 반영해야 하므로 이 이름을 확인한다. |
 
 건수 확인(`JHW_CONTROL_STATE_DIR`를 쓰면 그 디렉터리):
 
 ```sh
 grep -oh '"kind":"[a-z_]*"' "$HOME/.local/state/jhw-control"/guard-hook-diagnostics.v1*.jsonl | sort | uniq -c
+grep -h '"kind":"unknown_fields"' "$HOME/.local/state/jhw-control"/guard-hook-diagnostics.v1*.jsonl  # 새 항목의 이름
 ```
 
 `unprotected: false`, `runtime_mode: observe`, `enforced: false`는 배선·관찰 상태이며 강제 보호 완료가 아니다.

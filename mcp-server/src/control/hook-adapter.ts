@@ -35,6 +35,7 @@ import {
 import { MutationLock } from "./process.js";
 import { GuardDecisionSchema, type GuardDecision } from "./schemas.js";
 import { TaskService } from "./task-service.js";
+import { loadSessionEndConfig } from "./session-end-config.js";
 import {
   createProductionSessionEndRecorder,
   type SessionEndEvidenceResult,
@@ -186,7 +187,8 @@ const diagnosticsAttempted = new WeakSet<HookDeadlineIo>();
 /** Known host mode and control state directory; absent when the policy could not be resolved. */
 export interface HookRunContext {
   stateDir: string;
-  mode: "enforce" | "observe";
+  /** Absent for a production SessionEnd, which does not use the Guard mode. */
+  mode?: "enforce" | "observe";
 }
 
 export interface HookDeadlineTimer {
@@ -275,7 +277,7 @@ export async function recordBoundedDiagnostic(
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
-      appendGuardHookDiagnostic(context.stateDir, { ...row, mode: context.mode }),
+      appendGuardHookDiagnostic(context.stateDir, { ...row, ...(context.mode ? { mode: context.mode } : {}) }),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, HOOK_DIAGNOSTICS_RACE_MS); }),
     ]);
   } finally {
@@ -311,11 +313,25 @@ async function executeHookAdapter(
   const neutralAllow = (): string => serializeNative(selection.event, { hookSpecificOutput: { hookEventName: "PreToolUse" } });
   const timed = deadline !== undefined && selection.event === "PreToolUse";
   let gate: DecisionGate | undefined;
+  let unknownFields: readonly string[] = [];
+  const recordUnknownFields = async (): Promise<void> => {
+    if (unknownFields.length === 0) return;
+    await recordBoundedDiagnostic(context, {
+      adapter: selection.adapter, event: selection.event, kind: "unknown_fields", fields: unknownFields,
+    }, deadline?.io);
+  };
   // A PreToolUse decision settles through here: it disarms the deadline, emits
   // once and, when it was slow, records the latency after stdout is written.
   let emitted = false;
   const finish = async (result: HookRunResult, exitAfter = true): Promise<HookRunResult> => {
-    if (!timed) return result;
+    if (!timed) {
+      if (unknownFields.length === 0 || !context) return result;
+      // As below: the answer first, and no wait for an append that outlives its race.
+      await deadline?.emission.emit(result.stdout);
+      await recordUnknownFields();
+      if (deadline && diagnosticsAttempted.has(deadline.io)) deadline.io.exit();
+      return result;
+    }
     gate?.dispose();
     if (await deadline.emission.emit(result.stdout)) {
       emitted = true;
@@ -326,6 +342,7 @@ async function executeHookAdapter(
           adapter: selection.adapter, event: selection.event, kind: "latency", elapsed_ms: Math.round(elapsed),
         }, deadline.io);
       }
+      await recordUnknownFields();
       // An append may outlive its race; exit 0 now that the decision is written.
       if (exitAfter && (slow || diagnosticsAttempted.has(deadline.io))) deadline.io.exit();
     }
@@ -342,7 +359,7 @@ async function executeHookAdapter(
   let event: GuardCommonEvent;
   try {
     if (stdin === undefined) throw new TypeError("Invalid hook stdin");
-    event = codec.decode(selection.event, stdin);
+    event = codec.decode(selection.event, stdin, (names) => { unknownFields = names; });
   } catch {
     return failed("GUARD_PROTOCOL_MISMATCH", "decode_failure");
   }
@@ -509,6 +526,12 @@ export async function runProductionHookAdapter(
     } catch (cause) {
       // Mode unknown: every failure stays denied.
       resolutionError = cause;
+    }
+  } else {
+    try {
+      context = { stateDir: loadSessionEndConfig(environment).stateDir };
+    } catch {
+      // Nowhere to record ignored fields. The recorder reads the same source and reports the failure.
     }
   }
   const deadline = io ? { io, emission: new SingleEmission((stdout) => io.write(stdout)) } : undefined;
