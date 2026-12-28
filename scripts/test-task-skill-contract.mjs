@@ -67,21 +67,6 @@ const startedTaskEnvelope = {
     repo_id: "repo-resolved-extra",
   },
 };
-const readyPreflightEnvelope = {
-  command: "preflight",
-  result: {
-    status: "ready",
-    checks: {
-      credentials: "ok",
-      authority: "ok",
-      notion_guard: "ok",
-      project: "ok",
-      registry_repository: "ok",
-      registry_issue: "ok",
-      registry_git: "ok",
-    },
-  },
-};
 const finishedTaskEnvelope = {
   command: "task finish",
   result: {
@@ -284,13 +269,10 @@ const fakeLauncherSource = String.raw`#!/usr/bin/node
 const { appendFileSync } = require("fs");
 const argv = process.argv.slice(2);
 appendFileSync(process.env.JHW_TASK_CONTRACT_LOG, JSON.stringify(argv) + "\n");
-if (JSON.stringify(argv) === JSON.stringify(["preflight"])) {
-  const exit = Number(process.env.JHW_TASK_CONTRACT_PREFLIGHT_EXIT);
-  if (exit !== 0) process.exit(exit);
-  process.stdout.write(process.env.JHW_TASK_CONTRACT_PREFLIGHT_PAYLOAD + "\n");
-  process.exit(0);
-}
 if (argv[0] === "task" && argv[1] === "start") {
+  // The real launcher runs its own preflight before it forwards a start.
+  const preflightExit = Number(process.env.JHW_TASK_CONTRACT_PREFLIGHT_EXIT);
+  if (preflightExit !== 0) process.exit(preflightExit);
   const validStarts = JSON.parse(process.env.JHW_TASK_CONTRACT_VALID_STARTS);
   if (!validStarts.some((expected) => JSON.stringify(argv) === JSON.stringify(expected))) {
     process.stderr.write(JSON.stringify({ error: { code: "INVALID_TEST_ARGV" } }) + "\n");
@@ -396,7 +378,6 @@ function launcherEnv({
     JHW_TASK_CONTRACT_LOG: log,
     JHW_TASK_CONTRACT_RAW_LOG: rawLog,
     JHW_TASK_CONTRACT_PREFLIGHT_EXIT: String(preflightExit),
-    JHW_TASK_CONTRACT_PREFLIGHT_PAYLOAD: JSON.stringify(readyPreflightEnvelope),
     JHW_TASK_CONTRACT_TASK_START_EXIT: String(taskStartExit),
     JHW_TASK_CONTRACT_TASK_START_ERROR: taskStartError,
     JHW_TASK_CONTRACT_TASK_START_PAYLOAD: JSON.stringify(startedTaskEnvelope),
@@ -728,7 +709,6 @@ async function assertStrictLauncherOracle() {
 }
 
 function assertLauncherV3Fixtures() {
-  assert.equal(readyPreflightEnvelope.command, "preflight");
   assert.equal(startedTaskEnvelope.command, "task start");
   assert.deepEqual(Object.keys(startedTaskEnvelope.result), [
     "task_id", "claim_id", "branch", "worktree_ref", "project_id", "repo_id",
@@ -756,6 +736,10 @@ function assertStaticStartContract(label, markdown) {
   assert.doesNotMatch(markdown, /jhw-control-host" portfolio status/);
   assert.doesNotMatch(markdown, /(^|[^-])jhw-control task start/m);
   assert.doesNotMatch(markdown, /rtk git/);
+  assert.doesNotMatch(contractBlock(markdown, "gate"), /preflight/,
+    `${label}: the start gate must leave the check to the launcher, which runs it before every start`);
+  assert.match(markdown, /launcher는 `task start`를 넘기기 전에 스스로 `preflight`를 실행하고, 실패하면 Task·Claim·worktree를 바꾸지 않은 채 그 exit로 끝낸다/,
+    `${label}: the document must say who runs the check and what a failure leaves behind`);
   assert.ok(markdown.includes(exactReportingRule), `${label}: exact four-field reporting rule is required`);
   assert.ok(markdown.includes(exactSwitchRule), `${label}: exact separately-authorized switch-start rule is required`);
   assert.doesNotMatch(markdown, /start 재시도는 finish를 반복하지 않고 start만 다시 실행한다/);
@@ -878,10 +862,7 @@ function assertStaticRecoveryDiscoveryContract(label, markdown) {
 async function assertRecoveryDiscoveryConsumerContract(label, markdown) {
   const inactive = await runRecoveryDiscovery(markdown, inactiveDiscoveryEnvelope);
   assert.equal(inactive.exitCode, 0);
-  assert.deepEqual(inactive.calls, [
-    ["preflight"],
-    expectedRecoveryDiscoveryArgs(inactive.checkoutRoot),
-  ]);
+  assert.deepEqual(inactive.calls, [expectedRecoveryDiscoveryArgs(inactive.checkoutRoot)]);
   assert.deepEqual(inactive.rawCalls, []);
   const inactiveResult = JSON.parse(inactive.stdout).result;
   assert.equal(inactiveResult.state, "inactive");
@@ -891,7 +872,7 @@ async function assertRecoveryDiscoveryConsumerContract(label, markdown) {
   assert.deepEqual(inactiveResult.released, { available: false });
   const released = await runRecoveryDiscovery(markdown, releasedDiscoveryEnvelope);
   assert.equal(released.exitCode, 0);
-  assert.deepEqual(released.calls, [["preflight"], expectedRecoveryDiscoveryArgs(released.checkoutRoot)]);
+  assert.deepEqual(released.calls, [expectedRecoveryDiscoveryArgs(released.checkoutRoot)]);
   assert.deepEqual(released.rawCalls, []);
   assert.deepEqual(JSON.parse(released.stdout).result.released, releasedDiscoveryEnvelope.result.released,
     `${label}: released discovery preserves the frozen cleanup coordinates`);
@@ -908,26 +889,20 @@ async function assertRecoveryDiscoveryConsumerContract(label, markdown) {
   const closedHandoff = await runRecoveryDiscovery(markdown, closedHandoffEnvelope);
   assert.equal(closedHandoff.exitCode, 0);
   assert.deepEqual(JSON.parse(closedHandoff.stdout), closedHandoffEnvelope);
-  assert.deepEqual(closedHandoff.calls, [["preflight"], expectedRecoveryDiscoveryArgs(closedHandoff.checkoutRoot)]);
+  assert.deepEqual(closedHandoff.calls, [expectedRecoveryDiscoveryArgs(closedHandoff.checkoutRoot)]);
 
   const resumed = await runWorkflow(markdown, { name: "resume" });
   assert.equal(resumed.exitCode, 0);
-  assert.deepEqual(resumed.calls, [
-    ["preflight"],
-    expectedStartArgs("resume", resumed.checkoutRoot),
-  ]);
-  assert.equal(resumed.calls[1][3], inactiveResult.task_id,
+  assert.deepEqual(resumed.calls, [expectedStartArgs("resume", resumed.checkoutRoot)]);
+  assert.equal(resumed.calls[0][3], inactiveResult.task_id,
     `${label}: inactive discovery must feed its returned Task ID to resume`);
-  assert.doesNotMatch(resumed.calls[1].join(" "),
+  assert.doesNotMatch(resumed.calls[0].join(" "),
     /--resolve-from-checkout|--issue-url|--project|--repo-id|--grant|--depends/,
     `${label}: inactive resume must not repeat registration fields`);
 
   const active = await runRecoveryDiscovery(markdown, activeDiscoveryEnvelope);
   assert.equal(active.exitCode, 0);
-  assert.deepEqual(active.calls, [
-    ["preflight"],
-    expectedRecoveryDiscoveryArgs(active.checkoutRoot),
-  ]);
+  assert.deepEqual(active.calls, [expectedRecoveryDiscoveryArgs(active.checkoutRoot)]);
   assert.deepEqual(active.rawCalls, []);
   assert.equal(active.calls.some((call) => call.includes("takeover")), false,
     `${label}: active discovery must never auto-takeover`);
@@ -942,9 +917,9 @@ async function assertRecoveryDiscoveryConsumerContract(label, markdown) {
   for (const code of ["TASK_CONTRACT_MISMATCH", "TASK_ALREADY_CLAIMED"]) {
     const failedStart = await runWorkflow(markdown, { name: "formal" }, { taskStartError: code });
     assert.equal(failedStart.exitCode, 1);
-    assert.deepEqual(failedStart.calls.map(commandName), ["preflight", "task start"]);
+    assert.deepEqual(failedStart.calls.map(commandName), ["task start"]);
     const discovered = await runRecoveryDiscovery(markdown, activeDiscoveryEnvelope);
-    assert.deepEqual(discovered.calls.map(commandName), ["preflight", "task recover"]);
+    assert.deepEqual(discovered.calls.map(commandName), ["task recover"]);
     assert.equal(discovered.calls.some((call) => call.includes("takeover")), false);
   }
 }
@@ -1260,7 +1235,7 @@ async function assertRepeatableTemporaryInputs(taskPath) {
       run: async () => {
         const result = await runWorkflow(markdown, { name: "temporary" });
         assert.equal(result.exitCode, 0);
-        assert.deepEqual(result.calls[1], expectedStartArgs("temporary", result.checkoutRoot));
+        assert.deepEqual(result.calls[0], expectedStartArgs("temporary", result.checkoutRoot));
       },
     },
     {
@@ -1295,7 +1270,7 @@ async function assertInvalidRepeatableTemporaryInputs(taskPath) {
   for (const testCase of cases) {
     const result = await runWorkflow(markdown, { name: "temporary" }, testCase);
     assert.notEqual(result.exitCode, 0, `${testCase.name}: invalid repeatable input must fail`);
-    assert.deepEqual(result.calls, [["preflight"]],
+    assert.deepEqual(result.calls, [],
       `${testCase.name}: invalid repeatable input must fail before task start`);
     assert.deepEqual(result.rawCalls, []);
   }
@@ -1410,7 +1385,7 @@ async function assertConsumerContract(label, taskPath) {
   for (const route of routes) {
     const success = await runWorkflow(markdown, route);
     assert.equal(success.exitCode, 0, `${label} ${route.name}: complete route argv must pass`);
-    assert.deepEqual(success.calls, [["preflight"], expectedStartArgs(route.name, success.checkoutRoot)],
+    assert.deepEqual(success.calls, [expectedStartArgs(route.name, success.checkoutRoot)],
       `${label} ${route.name}: argv boundaries and complete route flags must be exact`);
     assert.equal(success.calls.filter((call) => commandName(call) === "task start").length, 1);
     assert.deepEqual(success.rawCalls, []);
@@ -1423,19 +1398,21 @@ async function assertConsumerContract(label, taskPath) {
 
   const preflightFailure = await runWorkflow(markdown, routes[0], { preflightExit: 78 });
   assert.equal(preflightFailure.exitCode, 78);
-  assert.deepEqual(preflightFailure.calls, [["preflight"]]);
+  assert.deepEqual(preflightFailure.calls, [expectedStartArgs(routes[0].name, preflightFailure.checkoutRoot)],
+    `${label}: the launcher's own preflight is the only one, and its failure ends the start`);
+  assert.equal(preflightFailure.stdout, "");
 
   for (const code of ["PROJECT_REPOSITORY_NOT_FOUND", "PROJECT_REPOSITORY_AMBIGUOUS"]) {
     const failed = await runWorkflow(markdown, routes[0], { taskStartError: code });
     assert.equal(failed.exitCode, 1);
-    assert.deepEqual(failed.calls, [["preflight"], expectedStartArgs("formal", failed.checkoutRoot)]);
+    assert.deepEqual(failed.calls, [expectedStartArgs("formal", failed.checkoutRoot)]);
     assert.deepEqual(JSON.parse(failed.stderr), { error: { code } });
     assert.doesNotMatch(failed.calls.flat().join("\n"), /portfolio status|--project|--repo-id/);
   }
 
   const moved = await runWorkflow(markdown, routes[0], { taskStartError: "REGISTRY_MOVED_DURING_READ" });
   assert.equal(moved.exitCode, 1);
-  assert.deepEqual(moved.calls, [["preflight"], expectedStartArgs("formal", moved.checkoutRoot)]);
+  assert.deepEqual(moved.calls, [expectedStartArgs("formal", moved.checkoutRoot)]);
   assert.deepEqual(JSON.parse(moved.stderr), { error: { code: "REGISTRY_MOVED_DURING_READ" } });
   assert.doesNotMatch(moved.calls.flat().join("\n"), /portfolio status|--project|--repo-id/);
   await assertRecoveryDiscoveryConsumerContract(label, markdown);
