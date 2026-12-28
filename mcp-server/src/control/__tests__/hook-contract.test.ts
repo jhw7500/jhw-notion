@@ -16,7 +16,7 @@ type HookEventName = "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Sessio
 type Adapter = "claude" | "codex";
 
 interface HookCodecContract {
-  decode(event: HookEventName, raw: unknown): GuardCommonEvent;
+  decode(event: HookEventName, raw: unknown, onUnknownFields?: (names: readonly string[]) => void): GuardCommonEvent;
   renderPreTool(result: GuardDecision): unknown;
 }
 
@@ -147,7 +147,7 @@ describe("recorded native hook contracts", () => {
       expect(decoded).not.toHaveProperty("effort");
       for (const effort of [
         { level: "turbo" },
-        { level: "high", unreviewed: true },
+        { level: "turbo", unreviewed: true },
         { level: 3 },
         {},
       ]) expect(() => codecs.claudeHookCodec.decode(event, { ...native, effort })).toThrow();
@@ -169,7 +169,7 @@ describe("recorded native hook contracts", () => {
         { model: 1 }, { model: "" }, { context_window: {} },
         { context_window: { context_window_size: -1 } },
         { context_window: { context_window_size: 1.5 } },
-        { context_window: { ...context_window, unknown: true } },
+        { context_window: { context_window_size: -1, unknown: true } },
       ]) {
         expect(() => claudeHookCodec.decode(event, { ...native, ...metadata })).toThrow();
       }
@@ -198,7 +198,7 @@ describe("recorded native hook contracts", () => {
       for (const mcpServer of [
         { name: "repowire" },
         { name: "", source: "user" },
-        { name: "repowire", source: "user", unreviewed: true },
+        { name: "repowire", unreviewed: true },
         "repowire",
       ]) expect(() => codecs.claudeHookCodec.decode(event, { ...native, mcp_server: mcpServer })).toThrow();
       const codexFixture = event === "PreToolUse" ? "pre-tool-edit" : "post-tool-edit";
@@ -297,7 +297,7 @@ describe("recorded native hook contracts", () => {
     }
   });
 
-  it("rejects malformed Claude prompt attachments and attachments outside a Claude prompt", async () => {
+  it("rejects malformed Claude prompt attachments and attachments in a Codex prompt", async () => {
     const { claudeHookCodec, codexHookCodec } = await loadCodecs();
     const image = { type: "image", media_type: "image/png", file_path: "/workspace/adapter-contract/tool-results/image-1.png" };
     const native = fixtureJson("claude", "user-prompt-submit");
@@ -306,23 +306,78 @@ describe("recorded native hook contracts", () => {
       [{ ...image, type: "video" }], [{ ...image, media_type: "" }], [{ ...image, media_type: 1 }],
       [{ ...image, file_path: "" }], [{ ...image, file_path: "/workspace/a\nb.png" }],
       [{ ...image, file_path: `/${"a".repeat(4_096)}` }],
-      [{ ...image, unknown: true }], [image, { ...image, unknown: true }],
+      [{ ...image, type: "video", unknown: true }], [image, { media_type: "image/png", unknown: true }],
     ]) {
       expect(
         () => claudeHookCodec.decode("UserPromptSubmit", { ...native, attachments }),
         JSON.stringify(attachments).slice(0, 120),
       ).toThrow();
     }
-    const attachments = [image];
-    for (const [event, fixture] of [
-      ["PreToolUse", "pre-tool-edit"], ["PostToolUse", "post-tool-edit"], ["SessionEnd", "session-end"],
-    ] as const) {
-      expect(() => claudeHookCodec.decode(event, { ...fixtureJson("claude", fixture), attachments }), event).toThrow();
-    }
     expect(() => codexHookCodec.decode("UserPromptSubmit", {
       ...fixtureJson("codex", "user-prompt-submit"),
-      attachments,
+      attachments: [image],
     })).toThrow();
+  });
+
+  it("ignores unknown Claude fields wherever they appear and reports only their names", async () => {
+    const { claudeHookCodec } = await loadCodecs();
+    const known = {
+      effort: { level: "high" }, context_window: { context_window_size: 1_000_000 },
+      mcp_server: { name: "repowire", source: "user" }, attachments: [{ type: "image" }],
+    };
+    const cases: ReadonlyArray<readonly [HookEventName, HookFixture, ReadonlyArray<keyof typeof known>]> = [
+      ["UserPromptSubmit", "user-prompt-submit", ["effort", "attachments"]],
+      ["PreToolUse", "pre-tool-edit", ["effort", "context_window", "mcp_server"]],
+      ["PostToolUse", "post-tool-edit", ["effort", "context_window", "mcp_server"]],
+      ["SessionEnd", "session-end", ["effort"]],
+    ];
+    for (const [event, fixture, objects] of cases) {
+      const native = {
+        ...fixtureJson("claude", fixture), ...Object.fromEntries(objects.map((field) => [field, known[field]])),
+      };
+      const quiet: string[][] = [];
+      const expected = claudeHookCodec.decode(event, native, (names) => quiet.push([...names]));
+      expect(quiet, event).toEqual([]);
+
+      const later = {
+        ...native, z_new: { secret: "value" }, a_new: "value",
+        ...Object.fromEntries(objects.map((field) => [field, Array.isArray(known[field])
+          ? [{ ...known.attachments[0], inner_new: 1 }, { ...known.attachments[0], inner_new: 2 }]
+          : { ...known[field], inner_new: 1 }])),
+      };
+      const seen: string[][] = [];
+      expect(claudeHookCodec.decode(event, later, (names) => seen.push([...names])), event).toEqual(expected);
+      expect(seen, event).toEqual([["a_new", ...objects.map((field) => `${field}.inner_new`), "z_new"].sort()]);
+      expect(claudeHookCodec.decode(event, later), `${event} without a sink`).toEqual(expected);
+    }
+  });
+
+  it("still rejects a missing or wrong known Claude field beside an unknown one, without reporting names", async () => {
+    const { claudeHookCodec } = await loadCodecs();
+    const cases: ReadonlyArray<readonly [HookEventName, HookFixture, string]> = [
+      ["UserPromptSubmit", "user-prompt-submit", "prompt"], ["PreToolUse", "pre-tool-edit", "tool_use_id"],
+      ["PostToolUse", "post-tool-edit", "tool_use_id"], ["SessionEnd", "session-end", "reason"],
+    ];
+    for (const [event, fixture, required] of cases) {
+      const native: Record<string, unknown> = { ...fixtureJson("claude", fixture), brand_new: true };
+      const { [required]: _dropped, ...missing } = native;
+      const seen: unknown[] = [];
+      for (const input of [
+        missing, { ...native, [required]: 7 }, { ...native, session_id: "" }, { ...native, permission_mode: "turbo" },
+        { ...native, hook_event_name: "Unknown" },
+      ]) expect(() => claudeHookCodec.decode(event, input, (names) => seen.push(names)), event).toThrow();
+      expect(seen).toEqual([]);
+    }
+  });
+
+  it("keeps rejecting unknown Codex fields", async () => {
+    const { codexHookCodec } = await loadCodecs();
+    for (const [event, fixture] of [
+      ["UserPromptSubmit", "user-prompt-submit"], ["PreToolUse", "pre-tool-edit"],
+      ["PostToolUse", "post-tool-edit"], ["SessionEnd", "session-end"],
+    ] as const) {
+      expect(() => codexHookCodec.decode(event, { ...fixtureJson("codex", fixture), brand_new: true }), event).toThrow();
+    }
   });
 
   it("delivers the unchanged prompt of a Claude message with attachments to submitUserPrompt", async () => {
@@ -468,17 +523,19 @@ describe("recorded native hook contracts", () => {
     expect(fixturePrompt).toBe(`/jhw:unlock ${REQUEST_ID}`);
   });
 
-  it("catches non-prompt authority fallback by rejecting user_prompt, input, transcript, and assistant text", async () => {
+  it("never takes the prompt from user_prompt, input, transcript, or assistant text", async () => {
     const codecs = await loadCodecs();
+    const unlock = `/jhw:unlock ${REQUEST_ID}`;
     for (const adapter of ["claude", "codex"] as const) {
-      const prompt = fixtureJson(adapter, "user-prompt-submit");
-      for (const mutation of [
-        { ...prompt, user_prompt: `/jhw:unlock ${REQUEST_ID}` },
-        { ...prompt, input: `/jhw:unlock ${REQUEST_ID}` },
-        { ...prompt, transcript: `/jhw:unlock ${REQUEST_ID}` },
-        { ...prompt, assistant_text: `/jhw:unlock ${REQUEST_ID}` },
-        Object.fromEntries(Object.entries(prompt).filter(([key]) => key !== "prompt")),
-      ]) expect(() => codec(codecs, adapter).decode("UserPromptSubmit", mutation)).toThrow();
+      const prompt = { ...fixtureJson(adapter, "user-prompt-submit"), prompt: "summarize the adapter contract" };
+      const { prompt: _dropped, ...noPrompt } = prompt;
+      const decode = (raw: unknown) => codec(codecs, adapter).decode("UserPromptSubmit", raw);
+      expect(() => decode(noPrompt)).toThrow();
+      for (const field of ["user_prompt", "input", "transcript", "assistant_text"]) {
+        expect(() => decode({ ...noPrompt, [field]: unlock }), `${adapter} ${field} alone`).toThrow();
+        if (adapter === "codex") expect(() => decode({ ...prompt, [field]: unlock }), field).toThrow();
+        else expect(decode({ ...prompt, [field]: unlock }), field).toEqual(decode(prompt));
+      }
     }
   });
 
@@ -531,7 +588,14 @@ describe("recorded native hook contracts", () => {
       const extraUnlock = { ...prompt, prompt: `/jhw:unlock ${REQUEST_ID}\nextra` };
       const malformedTool = { ...pre, tool_input: undefined };
       const protocolVersion = { ...pre, protocol_version: 2 };
-      for (const hostile of [eventUnknown, eventMismatch, noPrompt, malformedTool, protocolVersion]) {
+      // A native host never sends this field, so to the Claude codec it is one more unknown field.
+      if (adapter === "claude") {
+        expect(codecs.claudeHookCodec.decode("PreToolUse", protocolVersion))
+          .toEqual(codecs.claudeHookCodec.decode("PreToolUse", pre));
+      }
+      for (const hostile of [
+        eventUnknown, eventMismatch, noPrompt, malformedTool, ...(adapter === "codex" ? [protocolVersion] : []),
+      ]) {
         expect(() => codec(codecs, adapter).decode(
           hostile === noPrompt ? "UserPromptSubmit" : "PreToolUse",
           hostile,

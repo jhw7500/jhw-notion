@@ -80,6 +80,9 @@ const claudePromptAttachments = z.array(z.object({
   file_path: coordinate(4_096).optional(),
 }).strict()).optional();
 
+// Unknown fields are judged in parseNative, not here: these schemas stay strict so
+// that every one of them is noticed.
+//
 // Keep the two native schema sets distinct. Task 2 can refine one adapter from
 // recorded fixtures without silently widening the other adapter's parser.
 // Claude Code 2.1.246 documents these optional common hook fields. Agent
@@ -214,8 +217,11 @@ export const NativeHookOutputSchema = z.union([
   sessionEndOutputSchema,
 ]);
 
+/** Receives the dotted names of the input fields a codec ignored, never their values. */
+export type UnknownFieldSink = (names: readonly string[]) => void;
+
 export interface HookCodec {
-  decode(event: HookEventName, raw: unknown): GuardCommonEvent;
+  decode(event: HookEventName, raw: unknown, onUnknownFields?: UnknownFieldSink): GuardCommonEvent;
   renderPrompt(result: GuardSideEventResult): unknown;
   renderPreTool(result: GuardDecision): unknown;
   renderPostTool(result: GuardSideEventResult): unknown;
@@ -228,14 +234,41 @@ export interface HookCodec {
 
 type NativeSchemaSet = Readonly<Record<HookEventName, z.ZodTypeAny>>;
 
+/**
+ * Claude Code adds hook metadata in its own releases, and every new field used to
+ * make Guard refuse the whole input. A Claude input whose only fault is unknown
+ * fields is therefore accepted and their names reported. Any other fault, alone or
+ * beside an unknown field, still fails, and Codex input stays fully strict.
+ */
+function parseNative(
+  adapter: "claude" | "codex",
+  schema: z.ZodTypeAny,
+  raw: unknown,
+  onUnknownFields: UnknownFieldSink | undefined,
+): unknown {
+  const result = schema.safeParse(raw);
+  if (result.success) return result.data;
+  const names = new Set<string>();
+  for (const issue of result.error.issues) {
+    if (adapter !== "claude" || issue.code !== "unrecognized_keys") throw result.error;
+    // Array positions are left out: every attachment of a message has the same fields.
+    const parents = issue.path.filter((part) => typeof part === "string");
+    for (const key of issue.keys) names.add([...parents, key].join("."));
+  }
+  onUnknownFields?.([...names].sort());
+  // Every known field passed and none is transformed, so the raw values are the parsed ones.
+  return raw;
+}
+
 function decodeNative(
   adapter: "claude" | "codex",
   schemas: NativeSchemaSet,
   event: HookEventName,
   raw: unknown,
+  onUnknownFields?: UnknownFieldSink,
 ): GuardCommonEvent {
   if (event === "UserPromptSubmit") {
-    const native = schemas.UserPromptSubmit.parse(raw) as {
+    const native = parseNative(adapter, schemas.UserPromptSubmit, raw, onUnknownFields) as {
       session_id: string;
       prompt: string;
       source?: z.infer<typeof GuardPromptSourceSchema>;
@@ -251,7 +284,7 @@ function decodeNative(
     });
   }
   if (event === "PreToolUse") {
-    const native = schemas.PreToolUse.parse(raw) as {
+    const native = parseNative(adapter, schemas.PreToolUse, raw, onUnknownFields) as {
       session_id: string;
       cwd: string;
       tool_name: string;
@@ -270,7 +303,7 @@ function decodeNative(
     });
   }
   if (event === "SessionEnd") {
-    const native = schemas.SessionEnd.parse(raw) as { session_id: string; cwd: string };
+    const native = parseNative(adapter, schemas.SessionEnd, raw, onUnknownFields) as { session_id: string; cwd: string };
     return GuardCommonEventSchema.parse({
       protocol_version: 1,
       adapter,
@@ -279,7 +312,7 @@ function decodeNative(
       cwd: native.cwd,
     });
   }
-  const native = schemas.PostToolUse.parse(raw) as { session_id: string; tool_use_id: string };
+  const native = parseNative(adapter, schemas.PostToolUse, raw, onUnknownFields) as { session_id: string; tool_use_id: string };
   return GuardCommonEventSchema.parse({
     protocol_version: 1,
     adapter,
@@ -422,7 +455,8 @@ export const adapterContractResults: Readonly<Record<"claude" | "codex", Adapter
 });
 
 export const claudeHookCodec: HookCodec = Object.freeze({
-  decode: (event: HookEventName, raw: unknown) => decodeNative("claude", claudeSchemas, event, raw),
+  decode: (event: HookEventName, raw: unknown, onUnknownFields?: UnknownFieldSink) =>
+    decodeNative("claude", claudeSchemas, event, raw, onUnknownFields),
   renderPrompt,
   renderPreTool,
   renderPostTool,

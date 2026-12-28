@@ -311,11 +311,21 @@ async function executeHookAdapter(
   const neutralAllow = (): string => serializeNative(selection.event, { hookSpecificOutput: { hookEventName: "PreToolUse" } });
   const timed = deadline !== undefined && selection.event === "PreToolUse";
   let gate: DecisionGate | undefined;
+  let unknownFields: readonly string[] = [];
+  const recordUnknownFields = async (): Promise<void> => {
+    if (unknownFields.length === 0) return;
+    await recordBoundedDiagnostic(context, {
+      adapter: selection.adapter, event: selection.event, kind: "unknown_fields", fields: unknownFields,
+    }, deadline?.io);
+  };
   // A PreToolUse decision settles through here: it disarms the deadline, emits
   // once and, when it was slow, records the latency after stdout is written.
   let emitted = false;
   const finish = async (result: HookRunResult, exitAfter = true): Promise<HookRunResult> => {
-    if (!timed) return result;
+    if (!timed) {
+      await recordUnknownFields();
+      return result;
+    }
     gate?.dispose();
     if (await deadline.emission.emit(result.stdout)) {
       emitted = true;
@@ -326,6 +336,7 @@ async function executeHookAdapter(
           adapter: selection.adapter, event: selection.event, kind: "latency", elapsed_ms: Math.round(elapsed),
         }, deadline.io);
       }
+      await recordUnknownFields();
       // An append may outlive its race; exit 0 now that the decision is written.
       if (exitAfter && (slow || diagnosticsAttempted.has(deadline.io))) deadline.io.exit();
     }
@@ -342,7 +353,7 @@ async function executeHookAdapter(
   let event: GuardCommonEvent;
   try {
     if (stdin === undefined) throw new TypeError("Invalid hook stdin");
-    event = codec.decode(selection.event, stdin);
+    event = codec.decode(selection.event, stdin, (names) => { unknownFields = names; });
   } catch {
     return failed("GUARD_PROTOCOL_MISMATCH", "decode_failure");
   }

@@ -185,7 +185,8 @@ describe("native hook input codecs", () => {
       user_prompt: `/jhw:unlock ${REQUEST_ID}`,
     };
 
-    expect(() => codec.decode("UserPromptSubmit", raw)).toThrow();
+    if (adapter === "codex") expect(() => codec.decode("UserPromptSubmit", raw)).toThrow();
+    else expect(codec.decode("UserPromptSubmit", raw)).toMatchObject({ prompt: "literal-user-prompt" });
     expect(() => codec.decode("UserPromptSubmit", {
       session_id: raw.session_id,
       cwd: raw.cwd,
@@ -242,13 +243,13 @@ describe("native hook input codecs", () => {
     }
   });
 
-  it.each(adapters)("rejects unknown top-level %s payload fields", async (adapter, key) => {
+  it.each(adapters)("never passes an unknown top-level %s payload field to Guard", async (adapter, key) => {
     // Break caught: a permissive passthrough begins treating unreviewed native fields as adapter authority.
     const codec = (await loadCodecs())[key];
-    expect(() => codec.decode("PreToolUse", {
-      ...nativePayloadFor(adapter).PreToolUse,
-      prompt: `/jhw:unlock ${REQUEST_ID}`,
-    })).toThrow();
+    const known = nativePayloadFor(adapter).PreToolUse;
+    const decode = () => codec.decode("PreToolUse", { ...known, prompt: `/jhw:unlock ${REQUEST_ID}` });
+    if (adapter === "codex") expect(decode).toThrow();
+    else expect(decode()).toEqual(codec.decode("PreToolUse", known));
   });
 });
 

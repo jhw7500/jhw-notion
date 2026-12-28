@@ -72,6 +72,31 @@ describe("Guard hook diagnostics", () => {
     },
   );
 
+  it("records the same unknown field names once per file, bounded and without odd names", async () => {
+    const dir = await stateDir();
+    const file = join(dir, GUARD_HOOK_DIAGNOSTICS_FILE);
+    const unknown = (overrides: Partial<GuardDiagnosticRow> = {}) =>
+      row({ adapter: "claude", kind: "unknown_fields", code: undefined, fields: ["attachments"], ...overrides });
+
+    for (let call = 0; call < 3; call += 1) await appendGuardHookDiagnostic(dir, unknown());
+    expect(await rowsOf(file)).toEqual([{
+      v: 1, at: expect.any(String), adapter: "claude", event: "PreToolUse", mode: "observe",
+      kind: "unknown_fields", fields: ["attachments"],
+    }]);
+    await appendGuardHookDiagnostic(dir, unknown({ event: "UserPromptSubmit" }));
+    await appendGuardHookDiagnostic(dir, unknown({ fields: ["effort.budget"] }));
+    await appendGuardHookDiagnostic(dir, unknown({ fields: ["ok", "/srv/private", "line\nbreak", "n".repeat(65)] }));
+    await appendGuardHookDiagnostic(dir, unknown({ fields: Array.from({ length: 40 }, (_value, index) => `${"f".repeat(60)}${index}`) }));
+    const fields = (await rowsOf(file)).slice(1).map((entry) => entry.fields as string[]);
+    expect(fields.slice(0, 3)).toEqual([["attachments"], ["effort.budget"], ["ok", "(other)"]]);
+    expect(fields[3]).toHaveLength(9);
+    expect(fields[3]?.at(-1)).toBe("(other)");
+
+    await writeFile(file, "x".repeat(limit), { mode: 0o600 });
+    await appendGuardHookDiagnostic(dir, unknown());
+    expect(await rowsOf(file)).toEqual([expect.objectContaining({ fields: ["attachments"] })]);
+  });
+
   it("appends every kind to the current file until it is full", async () => {
     const dir = await stateDir();
     const file = join(dir, GUARD_HOOK_DIAGNOSTICS_FILE);

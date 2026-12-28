@@ -210,6 +210,47 @@ describe("PreToolUse decision deadline", () => {
     })]);
   });
 
+  it.each(["observe", "enforce"] as const)("records an unknown Claude field once and leaves the decision unchanged in %s", async (mode) => {
+    const ctx = await context(mode);
+    const input = JSON.stringify({ ...JSON.parse(payload("PreToolUse")), brand_new: "value" });
+    const rowsAtOutput: number[] = [];
+    for (let call = 0; call < 2; call += 1) {
+      const f = fakeIo();
+      f.io.write.mockImplementation(async () => { rowsAtOutput.push((await rows(ctx)).length); });
+      const result = await runHookAdapterWithDeadline(argv, input, port(async () => allow()), f.io, ctx);
+      expect(result.stdout).toBe(NEUTRAL);
+      expect(f.io.write).toHaveBeenCalledExactlyOnceWith(NEUTRAL);
+    }
+    expect(rowsAtOutput, "the decision is written before its row").toEqual([0, 1]);
+    const recorded = await rows(ctx);
+    expect(recorded).toEqual([{
+      v: 1, at: expect.any(String), adapter: "claude", event: "PreToolUse", mode, kind: "unknown_fields", fields: ["brand_new"],
+    }]);
+  });
+
+  it("records an unknown field of an event without a deadline and keeps its output", async () => {
+    const ctx = await context("observe");
+    const event = { session_id: "s", transcript_path: "/t", cwd: "/w", hook_event_name: "SessionEnd", reason: "other" };
+    const guard = { ...port(async () => allow()), recordSessionEnd: async () => ({ status: "NO_MATCH" as const }) };
+    const run = (input: object) => runHookAdapterWithDeadline(
+      ["--adapter", "claude", "--event", "SessionEnd"], JSON.stringify(input), guard, fakeIo().io, ctx,
+    );
+    const expected = await run(event);
+    expect(await rows(ctx)).toEqual([]);
+    expect(await run({ ...event, brand_new: 1 })).toEqual(expected);
+    expect(await rows(ctx)).toEqual([expect.objectContaining({ event: "SessionEnd", kind: "unknown_fields", fields: ["brand_new"] })]);
+  });
+
+  it("answers when the unknown field cannot be recorded", async () => {
+    const f = fakeIo();
+    const input = JSON.stringify({ ...JSON.parse(payload("PreToolUse")), brand_new: "value" });
+    const result = await runHookAdapterWithDeadline(
+      argv, input, port(async () => allow()), f.io, { stateDir: join(tmpdir(), "jhw-hook-missing", "state"), mode: "enforce" },
+    );
+    expect(result.stdout).toBe(NEUTRAL);
+    expect(f.io.write).toHaveBeenCalledExactlyOnceWith(NEUTRAL);
+  });
+
   it("skips the diagnostics write once more than 7,000 ms have passed after stdout", async () => {
     const ctx = await context("enforce");
     const f = fakeIo();

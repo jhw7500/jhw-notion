@@ -8,7 +8,8 @@ import { createSensitiveDataPolicy } from "./sensitive-data.js";
 /**
  * Lock-free, bounded diagnostics for Guard hook self-failures. No release reads
  * these files, so they never feed a decision and a release rolled back to never
- * opens them. Rows hold fixed vocabulary and numbers only: no session id, no path.
+ * opens them. Rows hold fixed vocabulary, numbers and the names of ignored input
+ * fields only: no session id, no path, no field value.
  */
 export const GUARD_HOOK_DIAGNOSTICS_FILE = "guard-hook-diagnostics.v1.jsonl";
 /** What the current file becomes when it is full. The next full file replaces it. */
@@ -16,9 +17,12 @@ export const GUARD_HOOK_DIAGNOSTICS_PREVIOUS_FILE = "guard-hook-diagnostics.v1.p
 
 const MAX_DIAGNOSTIC_LINE_BYTES = 1024;
 const MAX_DIAGNOSTICS_BYTES = 1024 * 1024;
+// Eight 64-byte names keep the row inside its line bound.
+const MAX_FIELD_NAMES = 8;
+const fieldName = /^[A-Za-z0-9_.-]{1,64}$/u;
 const inspectFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-export type GuardDiagnosticKind = "deadline" | "latency" | "unrecorded_allow" | "decode_failure";
+export type GuardDiagnosticKind = "deadline" | "latency" | "unrecorded_allow" | "decode_failure" | "unknown_fields";
 
 export interface GuardDiagnosticRow {
   adapter: GuardAdapter;
@@ -27,6 +31,8 @@ export interface GuardDiagnosticRow {
   kind: GuardDiagnosticKind;
   code?: string;
   elapsed_ms?: number;
+  /** Sorted names of the ignored fields; only with "unknown_fields". */
+  fields?: readonly string[];
 }
 
 const diagnosticLabels = {
@@ -68,15 +74,39 @@ async function makeRoom(directory: SecureStateDirectory): Promise<boolean> {
   }
 }
 
+function withBoundedFields(row: GuardDiagnosticRow): GuardDiagnosticRow {
+  if (row.fields === undefined) return row;
+  const safe = row.fields.filter((name) => fieldName.test(name)).slice(0, MAX_FIELD_NAMES);
+  return { ...row, fields: safe.length === row.fields.length ? safe : [...safe, "(other)"] };
+}
+
+/** A new field comes with every call, so its row is written once per file. */
+async function alreadyRecorded(directory: SecureStateDirectory, row: GuardDiagnosticRow): Promise<boolean> {
+  let file: FileHandle | undefined;
+  try {
+    file = await directory.openFile(GUARD_HOOK_DIAGNOSTICS_FILE, inspectFlags);
+    const info = await file.stat();
+    if (!info.isFile() || info.size >= MAX_DIAGNOSTICS_BYTES) return false;
+    return (await file.readFile("utf8")).includes(JSON.stringify(row).slice(1));
+  } catch (cause) {
+    if (isNotFound(cause)) return false;
+    throw cause;
+  } finally {
+    await file?.close();
+  }
+}
+
 /**
  * Best effort and never throws: a diagnostics failure must not change a
  * decision. An uninitialized state directory is skipped without creating it.
  */
-export async function appendGuardHookDiagnostic(stateDir: string, row: GuardDiagnosticRow): Promise<void> {
+export async function appendGuardHookDiagnostic(stateDir: string, input: GuardDiagnosticRow): Promise<void> {
   try {
+    const row = withBoundedFields(input);
     const inspection = await inspectSecureStateDirectory(stateDir);
     if (inspection.status !== "ready") return;
     try {
+      if (row.kind === "unknown_fields" && await alreadyRecorded(inspection.directory, row)) return;
       if (!await makeRoom(inspection.directory)) return;
     } finally {
       await inspection.directory.close();
