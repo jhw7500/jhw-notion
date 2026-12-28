@@ -570,7 +570,7 @@ mode 0600 단일 링크 일반 파일이 아니면 옮기지 않고 그 행을 �
 | `deadline` | PreToolUse 결정이 6,500 ms deadline을 넘겼다. 관찰 모드는 허용했고 enforce는 `GUARD_DEADLINE_EXCEEDED`로 거부했다(`mode`로 구분). `elapsed_ms`를 함께 남긴다. |
 | `latency` | PreToolUse 결정이 3,250 ms를 넘겨 끝났다(`elapsed_ms`). 결정 출력 뒤 7,000 ms가 지났으면 어떤 행도 쓰지 않는다. |
 | `decode_failure` | hook 입력이 decode되지 않았지만 self-approval 사전 검사가 clear라 허용했다. 관찰 모드에서 hook 입력 형식이 바뀌어도 차단 없이 지나가므로 이 건수로 확인한다. |
-| `unknown_fields` | Claude hook 입력에 Guard가 모르는 항목이 있어 무시했다. `fields`에 이름만 남기고 값은 남기지 않는다. 관찰·강제 두 모드에서 네 이벤트 모두 기록하며, 같은 이름의 행은 파일마다 한 번만 쓴다. 필수 항목과 아는 항목의 검사는 그대로이고 Codex 입력은 모르는 항목을 계속 거부한다. 보안에 영향을 주는 항목이면 Guard에 반영해야 하므로 이 이름을 확인한다. |
+| `unknown_fields` | Claude hook 입력에 Guard가 모르는 항목이 있어 무시했다. `fields`에 이름만 남기고 값은 남기지 않는다. 관찰·강제 두 모드에서 네 이벤트 모두 답을 출력한 뒤 기록하며, 같은 이름의 행은 파일마다 한 번만 쓴다. `SessionEnd`는 Guard mode를 쓰지 않으므로 그 행에는 `mode`가 없다. 필수 항목과 아는 항목의 검사는 그대로이고 Codex 입력은 모르는 항목을 계속 거부한다. 보안에 영향을 주는 항목이면 Guard에 반영해야 하므로 이 이름을 확인한다. |
 
 건수 확인(`JHW_CONTROL_STATE_DIR`를 쓰면 그 디렉터리):
 

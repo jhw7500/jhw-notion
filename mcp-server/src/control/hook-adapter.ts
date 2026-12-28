@@ -35,6 +35,7 @@ import {
 import { MutationLock } from "./process.js";
 import { GuardDecisionSchema, type GuardDecision } from "./schemas.js";
 import { TaskService } from "./task-service.js";
+import { loadSessionEndConfig } from "./session-end-config.js";
 import {
   createProductionSessionEndRecorder,
   type SessionEndEvidenceResult,
@@ -186,7 +187,8 @@ const diagnosticsAttempted = new WeakSet<HookDeadlineIo>();
 /** Known host mode and control state directory; absent when the policy could not be resolved. */
 export interface HookRunContext {
   stateDir: string;
-  mode: "enforce" | "observe";
+  /** Absent for a production SessionEnd, which does not use the Guard mode. */
+  mode?: "enforce" | "observe";
 }
 
 export interface HookDeadlineTimer {
@@ -275,7 +277,7 @@ export async function recordBoundedDiagnostic(
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
-      appendGuardHookDiagnostic(context.stateDir, { ...row, mode: context.mode }),
+      appendGuardHookDiagnostic(context.stateDir, { ...row, ...(context.mode ? { mode: context.mode } : {}) }),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, HOOK_DIAGNOSTICS_RACE_MS); }),
     ]);
   } finally {
@@ -323,7 +325,11 @@ async function executeHookAdapter(
   let emitted = false;
   const finish = async (result: HookRunResult, exitAfter = true): Promise<HookRunResult> => {
     if (!timed) {
+      if (unknownFields.length === 0 || !context) return result;
+      // As below: the answer first, and no wait for an append that outlives its race.
+      await deadline?.emission.emit(result.stdout);
       await recordUnknownFields();
+      if (deadline && diagnosticsAttempted.has(deadline.io)) deadline.io.exit();
       return result;
     }
     gate?.dispose();
@@ -520,6 +526,12 @@ export async function runProductionHookAdapter(
     } catch (cause) {
       // Mode unknown: every failure stays denied.
       resolutionError = cause;
+    }
+  } else {
+    try {
+      context = { stateDir: loadSessionEndConfig(environment).stateDir };
+    } catch {
+      // Nowhere to record ignored fields. The recorder reads the same source and reports the failure.
     }
   }
   const deadline = io ? { io, emission: new SingleEmission((stdout) => io.write(stdout)) } : undefined;

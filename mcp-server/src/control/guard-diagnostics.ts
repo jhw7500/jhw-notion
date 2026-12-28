@@ -27,7 +27,8 @@ export type GuardDiagnosticKind = "deadline" | "latency" | "unrecorded_allow" | 
 export interface GuardDiagnosticRow {
   adapter: GuardAdapter;
   event: "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "SessionEnd";
-  mode: "enforce" | "observe";
+  /** Absent for SessionEnd, which does not use the Guard mode. */
+  mode?: "enforce" | "observe";
   kind: GuardDiagnosticKind;
   code?: string;
   elapsed_ms?: number;

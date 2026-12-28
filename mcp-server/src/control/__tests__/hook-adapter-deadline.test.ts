@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,6 +10,7 @@ import {
   recordBoundedDiagnostic,
   runHookAdapter,
   runHookAdapterWithDeadline,
+  runProductionHookAdapter,
   type HookDeadlineIo,
   type HookGuardPort,
   type HookRunContext,
@@ -226,6 +227,72 @@ describe("PreToolUse decision deadline", () => {
     expect(recorded).toEqual([{
       v: 1, at: expect.any(String), adapter: "claude", event: "PreToolUse", mode, kind: "unknown_fields", fields: ["brand_new"],
     }]);
+  });
+
+  it.each([
+    ["UserPromptSubmit", "private policy", { mode: "observe" }],
+    ["PreToolUse", "private policy", { mode: "observe" }],
+    ["PostToolUse", "private policy", { mode: "observe" }],
+    // The evidence-only path does not use the Guard mode, so its row names none.
+    ["SessionEnd", "private policy", {}],
+    ["SessionEnd", "private coordinates only", {}],
+    ["SessionEnd", "environment", {}],
+  ] as const)("records an unknown field of a production %s with its %s after the unchanged answer", async (event, source, mode) => {
+    const { stateDir } = await context("observe");
+    const home = join(stateDir, "..");
+    const coordinates = {
+      JHW_REGISTRY_DIR: join(home, "registry"), JHW_REGISTRY_REMOTE: "origin", JHW_REGISTRY_BRANCH: "main",
+      JHW_WORKTREE_ROOT: join(home, "worktrees"), JHW_CONTROL_STATE_DIR: stateDir, JHW_BUILD_HOST: "fixture-host",
+      JHW_GITHUB_OWNER: "fixture-owner", JHW_PROJECT_NUMBER: "1", JHW_REGISTRY_REPOSITORY: "fixture-owner/registry",
+      JHW_PREFLIGHT_PROJECT_ITEM_ID: "PVTI_fixture", JHW_PREFLIGHT_REGISTRY_ISSUE_NUMBER: "1",
+    };
+    const directory = join(home, ".config/jhw-control");
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if (source !== "environment") {
+      const text = Object.entries(coordinates).map(([key, value]) => `${key}=${value}\n`).join("");
+      await writeFile(join(directory, "control.env"), text, { mode: 0o600 });
+    }
+    if (source === "private policy") {
+      await writeFile(join(directory, "guard-policy.json"), '{"version":1,"mode":"observe"}\n', { mode: 0o600 });
+    }
+    const environment = { HOME: home, PATH: "/usr/bin:/bin", ...(source === "environment" ? coordinates : {}) };
+    const run = async (extra: object) => {
+      const f = fakeIo();
+      const rowsAtOutput: number[] = [];
+      f.io.write.mockImplementation(async () => { rowsAtOutput.push((await unknownRows()).length); });
+      const input = JSON.stringify({ ...JSON.parse(payload(event)), ...extra });
+      const result = await runProductionHookAdapter(["--adapter", "claude", "--event", event], input, environment, f.io);
+      return { result, written: f.io.write.mock.calls, rowsAtOutput };
+    };
+    const unknownRows = async () => (await rows({ stateDir })).filter((row) => row.kind === "unknown_fields");
+
+    const plain = await run({});
+    expect(await unknownRows()).toEqual([]);
+    const extended = await run({ brand_new: "value" });
+    expect(extended.result).toEqual(plain.result);
+    expect(extended.written).toEqual([[plain.result.stdout]]);
+    expect(extended.rowsAtOutput, "the answer is written before the row").toEqual([0]);
+    expect(await unknownRows()).toEqual([
+      { v: 1, at: expect.any(String), adapter: "claude", event, ...mode, kind: "unknown_fields", fields: ["brand_new"] },
+    ]);
+  });
+
+  it("ends the process after answering when the row of an event without a deadline outlives its race", async () => {
+    // Break caught: a slow disk keeps the hook alive until the runner replaces its answer.
+    slowAppend.delayMs = 5_000;
+    const ctx = await context("observe");
+    const f = fakeIo();
+    const guard = { ...port(async () => allow()), recordSessionEnd: async () => ({ status: "NO_MATCH" as const }) };
+    const run = (extra: object, io: HookDeadlineIo) => runHookAdapterWithDeadline(
+      ["--adapter", "claude", "--event", "SessionEnd"], JSON.stringify({ ...JSON.parse(payload("SessionEnd")), ...extra }), guard, io, ctx,
+    );
+    const plain = fakeIo();
+    await run({}, plain.io);
+    expect(plain.io.exit).not.toHaveBeenCalled();
+    await run({ brand_new: 1 }, f.io);
+    expect(f.io.write.mock.calls).toEqual(plain.io.write.mock.calls);
+    expect(f.io.exit).toHaveBeenCalledOnce();
+    expect(f.io.write.mock.invocationCallOrder[0]).toBeLessThan(f.io.exit.mock.invocationCallOrder[0] as number);
   });
 
   it("records an unknown field of an event without a deadline and keeps its output", async () => {
