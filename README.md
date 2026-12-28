@@ -559,20 +559,22 @@ command를 포함하면 `GUARD_UNAVAILABLE` 대신 `GUARD_PROTOCOL_MISMATCH`로 
 한 줄씩 남는다. 이 파일은 어떤 release도 읽지 않으므로 이전 release로 되돌려도 열리지 않고 판정에 쓰이지 않는다.
 state 디렉터리가 아직 없으면 만들지 않고, 잠금 없이 한 줄(1 KiB 이하, mode 0600)을 append하며 실패는 무시한다.
 행은 `v`, `at`, `adapter`, `event`, `mode`, `kind`와 선택적 `code`·`elapsed_ms`만 담고 session id와 경로는 없다.
-진단 파일이 크기 상한(`latency`는 512 KiB, 그 밖은 1 MiB)에 닿으면 이후 observe의 Guard 자신의 실패 허용은 진단 행을
-남기지 않는다. 그 시점부터 이 파일에는 관찰이 더 기록되지 않는다.
+진단 파일이 1 MiB에 닿으면 다음 행을 쓸 때 `guard-hook-diagnostics.v1.previous.jsonl`로 옮기고 새 파일에 이어 쓴다.
+보관하는 것은 현재 파일과 직전 파일 두 개이며, 다시 차면 직전 파일을 바꾼다. 가득 찬 파일이 현재 사용자 소유의
+mode 0600 단일 링크 일반 파일이 아니면 옮기지 않고 그 행을 남기지 않는다. 옮길 때도 잠금을 쓰지 않으므로 여러 hook이 동시에
+상한을 넘으면 직전 파일의 내용이 사라질 수 있다.
 
 | `kind` | 의미 |
 |---|---|
 | `unrecorded_allow` | Guard 실패(`code`)를 허용했고 관찰 audit row는 남기지 못했다. 관찰 기록이 상한·손상·잠금으로 막혔다는 신호다. |
 | `deadline` | PreToolUse 결정이 6,500 ms deadline을 넘겼다. 관찰 모드는 허용했고 enforce는 `GUARD_DEADLINE_EXCEEDED`로 거부했다(`mode`로 구분). `elapsed_ms`를 함께 남긴다. |
-| `latency` | PreToolUse 결정이 3,250 ms를 넘겨 끝났다(`elapsed_ms`). 가장 자주 쌓이므로 파일이 512 KiB에 닿으면 이 종류가 먼저 멈추고, 그 밖의 종류는 1 MiB까지 쓴다. 결정 출력 뒤 7,000 ms가 지났으면 어떤 행도 쓰지 않는다. |
+| `latency` | PreToolUse 결정이 3,250 ms를 넘겨 끝났다(`elapsed_ms`). 결정 출력 뒤 7,000 ms가 지났으면 어떤 행도 쓰지 않는다. |
 | `decode_failure` | hook 입력이 decode되지 않았지만 self-approval 사전 검사가 clear라 허용했다. 관찰 모드에서 hook 입력 형식이 바뀌어도 차단 없이 지나가므로 이 건수로 확인한다. |
 
 건수 확인(`JHW_CONTROL_STATE_DIR`를 쓰면 그 디렉터리):
 
 ```sh
-grep -o '"kind":"[a-z_]*"' "$HOME/.local/state/jhw-control/guard-hook-diagnostics.v1.jsonl" | sort | uniq -c
+grep -oh '"kind":"[a-z_]*"' "$HOME/.local/state/jhw-control"/guard-hook-diagnostics.v1*.jsonl | sort | uniq -c
 ```
 
 `unprotected: false`, `runtime_mode: observe`, `enforced: false`는 배선·관찰 상태이며 강제 보호 완료가 아니다.
