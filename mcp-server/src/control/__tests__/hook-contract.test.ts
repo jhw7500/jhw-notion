@@ -278,6 +278,80 @@ describe("recorded native hook contracts", () => {
     }
   });
 
+  it("accepts Claude Code 2.1.348 prompt attachments without changing the Guard event", async () => {
+    const { claudeHookCodec } = await loadCodecs();
+    // Shape recorded from Claude Code 2.1.358 for a message with a pasted image.
+    const image = { type: "image", media_type: "image/png", file_path: "/workspace/adapter-contract/tool-results/image-1.png" };
+    const native = fixtureJson("claude", "user-prompt-submit");
+    for (const prompt of [native.prompt, "describe the attached image", ""]) {
+      const expected = claudeHookCodec.decode("UserPromptSubmit", { ...native, prompt });
+      expect(Object.keys(expected).sort()).toEqual(GUARD_EVENT_KEYS.UserPromptSubmit);
+      for (const attachments of [
+        [image],
+        [image, { type: "document", media_type: "application/pdf" }],
+        [{ type: "image" }, { type: "document" }],
+        [],
+      ]) {
+        expect(claudeHookCodec.decode("UserPromptSubmit", { ...native, prompt, attachments })).toEqual(expected);
+      }
+    }
+  });
+
+  it("rejects malformed Claude prompt attachments and attachments outside a Claude prompt", async () => {
+    const { claudeHookCodec, codexHookCodec } = await loadCodecs();
+    const image = { type: "image", media_type: "image/png", file_path: "/workspace/adapter-contract/tool-results/image-1.png" };
+    const native = fixtureJson("claude", "user-prompt-submit");
+    for (const attachments of [
+      null, image, "image", [null], ["image"], [{}],
+      [{ ...image, type: "video" }], [{ ...image, media_type: "" }], [{ ...image, media_type: 1 }],
+      [{ ...image, file_path: "" }], [{ ...image, file_path: "/workspace/a\nb.png" }],
+      [{ ...image, file_path: `/${"a".repeat(4_096)}` }],
+      [{ ...image, unknown: true }], [image, { ...image, unknown: true }],
+    ]) {
+      expect(
+        () => claudeHookCodec.decode("UserPromptSubmit", { ...native, attachments }),
+        JSON.stringify(attachments).slice(0, 120),
+      ).toThrow();
+    }
+    const attachments = [image];
+    for (const [event, fixture] of [
+      ["PreToolUse", "pre-tool-edit"], ["PostToolUse", "post-tool-edit"], ["SessionEnd", "session-end"],
+    ] as const) {
+      expect(() => claudeHookCodec.decode(event, { ...fixtureJson("claude", fixture), attachments }), event).toThrow();
+    }
+    expect(() => codexHookCodec.decode("UserPromptSubmit", {
+      ...fixtureJson("codex", "user-prompt-submit"),
+      attachments,
+    })).toThrow();
+  });
+
+  it("delivers the unchanged prompt of a Claude message with attachments to submitUserPrompt", async () => {
+    const { runHookAdapter } = await loadAdapter();
+    const received: GuardCommonEvent[] = [];
+    const unused = async (): Promise<never> => { throw new Error("unused guard method"); };
+    const guard = {
+      submitUserPrompt: async (event: unknown): Promise<GuardSideEventResult> => {
+        received.push(event as GuardCommonEvent);
+        return { status: "NO_STATE_CHANGE", event: "user_prompt_submit", summary: "Prompt recorded" };
+      },
+      evaluatePreTool: unused,
+      completePostTool: unused,
+    };
+    const prompt = " 이 그림을 봐줘 \n";
+    const raw = Buffer.from(JSON.stringify({
+      ...fixtureJson("claude", "user-prompt-submit"),
+      prompt,
+      attachments: [{ type: "image", media_type: "image/png", file_path: "/workspace/adapter-contract/image-1.png" }],
+    }), "utf8");
+    const result = await runHookAdapter(["--adapter", "claude", "--event", "UserPromptSubmit"], raw, guard);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(result.stdout).toContain("NO_STATE_CHANGE");
+    expect(result.stdout).not.toContain("GUARD_PROTOCOL_MISMATCH");
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ event: "user_prompt_submit", prompt });
+    expect(Object.keys(received[0] ?? {}).sort()).toEqual(GUARD_EVENT_KEYS.UserPromptSubmit);
+  });
+
   it("catches omitted Codex 0.149.1 required native coordinates before Guard evaluation", async () => {
     const codecs = await loadCodecs();
     const required: ReadonlyArray<readonly [

@@ -72,6 +72,14 @@ const claudeToolModelMetadata = {
   }).strict().optional(),
 };
 
+// Claude Code 2.1.348 and later list the images and documents sent with a
+// prompt. Their metadata is checked but never copied into the Guard event.
+const claudePromptAttachments = z.array(z.object({
+  type: z.enum(["image", "document"]),
+  media_type: coordinate(255).optional(),
+  file_path: coordinate(4_096).optional(),
+}).strict()).optional();
+
 // Keep the two native schema sets distinct. Task 2 can refine one adapter from
 // recorded fixtures without silently widening the other adapter's parser.
 // Claude Code 2.1.246 documents these optional common hook fields. Agent
@@ -86,6 +94,7 @@ const ClaudeUserPromptSubmitSchema = z.object({
   prompt: prompt.or(z.literal("")),
   source: GuardPromptSourceSchema.optional(),
   session_title: z.string().max(4_096).refine((value) => Buffer.byteLength(value, "utf8") <= 4_096).optional(),
+  attachments: claudePromptAttachments,
 }).strict();
 const ClaudePreToolUseSchema = z.object({
   session_id: coordinate(255),
