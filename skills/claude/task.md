@@ -20,11 +20,10 @@ argument-hint: "(start | child-start | contract | completion-ready | promote | h
 
 새 Task 등록·기존 Task 재개·Handoff에서의 재개·switch의 후속 start는 사용자가 명시적으로 요청하거나 승인했을 때만 실행한다. 그 요청/승인은 이 흐름의 승인이다. 이미 명시적으로 승인했다면 두 번째 승인을 묻지 않는다. 승인되지 않았다면 start 전에 한 번만 승인을 받는다.
 
-모든 `task start`는 아래 순서로 실행한다. raw config·`.env`를 source/read하지 않고, raw `jhw-control`을 호출하지 않는다. `preflight`가 nonzero이면 그 exit로 즉시 멈추고 `task start`나 Task·Claim·worktree mutation을 시도하지 않는다. checkout root는 현재 checkout의 직접 `git rev-parse --show-toplevel` 사실로만 얻고, Project/Repository association은 launcher resolver가 Registry의 pinned read 안에서 확정한다.
+모든 `task start`는 아래 순서로 실행한다. raw config·`.env`를 source/read하지 않고, raw `jhw-control`을 호출하지 않는다. launcher는 `task start`를 넘기기 전에 스스로 `preflight`를 실행하고, 실패하면 Task·Claim·worktree를 바꾸지 않은 채 그 exit로 끝낸다. 같은 점검이 두 번 돌지 않도록 별도 `preflight`를 먼저 실행하지 않으며, nonzero이면 즉시 멈춘다. checkout root는 현재 checkout의 직접 `git rev-parse --show-toplevel` 사실로만 얻고, Project/Repository association은 launcher resolver가 Registry의 pinned read 안에서 확정한다.
 
 <!-- task-start-contract: gate:begin -->
 ```bash
-"$HOME/.local/bin/jhw-control-host" preflight >/dev/null || exit $?
 REPOSITORY_PATH="$(git rev-parse --show-toplevel)" || exit $?
 test -n "$REPOSITORY_PATH" || exit 1
 ```
