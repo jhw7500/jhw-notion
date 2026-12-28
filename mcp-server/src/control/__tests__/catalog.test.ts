@@ -1788,6 +1788,102 @@ describe("Catalog at Registry scale", () => {
     expect(insideView).toBeGreaterThanOrEqual(generated.size);
     expect(insideView).toBeLessThanOrEqual(outsideView / claimed.length + manyClaimed.length);
   }, 120_000);
+
+  const seededTaskId = (n: number) => `tsk-00000000-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
+
+  /** Commits formal Tasks `from`..`to` with their source indexes in one commit. */
+  async function seedFormalTasks(fixture: RegistryFixture, formal: FormalTask, from: number, to: number): Promise<void> {
+    for (let n = from; n <= to; n += 1) {
+      const id = seededTaskId(n);
+      // Unique to this fixture: a blob an earlier test left remembered would skip a read here.
+      const nodeId = `I_kwDOSeeded${n}_${formal.id}`;
+      await writeFile(join(fixture.registryDir, `tasks/${id}.yaml`), `${JSON.stringify({
+        ...formal,
+        id,
+        issue_node_id: nodeId,
+        issue_url: `https://github.com/jhw7500/wlan/issues/${n + 100}`,
+        aliases: [`jhw7500/wlan#${n + 100}`],
+        // A contract names the one Task it belongs to; the clones go without.
+        work_contract: undefined,
+      }, null, 2)}\n`, "utf8");
+      await writeFile(
+        join(fixture.registryDir, `tasks/by-source/github/${sourceIndexKey(nodeId)}.yaml`),
+        `${JSON.stringify({ task_id: id }, null, 2)}\n`,
+        "utf8",
+      );
+    }
+    await git(fixture.registryDir, "add", "--", "tasks");
+    await git(fixture.registryDir, "commit", "-m", `Seed Tasks ${from} to ${to}`);
+    await git(fixture.registryDir, "push", "origin", "main");
+  }
+
+  it.each<[string, (catalog: Catalog, round: number) => Promise<unknown>]>([
+    ["a Task read inside a pinned Repository view", (catalog) =>
+      catalog.withPinnedRepositoryByGitHubNode(repositoryInput.github_node_id, () => catalog.getTask(seededTaskId(1)))],
+    ["a Task read inside a read-only pinned Repository view", (catalog) =>
+      catalog.withPinnedRepositoryByGitHubNodeReadOnly(repositoryInput.github_node_id, () => catalog.getTask(seededTaskId(1)))],
+    ["registering a new formal Task", (catalog, round) =>
+      catalog.registerFormalTask({
+        ...emptyTaskContractIntent(),
+        ...issueInput,
+        issue_node_id: `I_kwDONew${round}`,
+        issue_url: `https://github.com/jhw7500/wlan/issues/${9_000 + round}`,
+        alias: `jhw7500/wlan#${9_000 + round}`,
+      })],
+    ["registering an existing formal Task again", (catalog) =>
+      catalog.registerFormalTask({ ...emptyTaskContractIntent(), ...issueInput })],
+    ["registering a new temporary Task", (catalog, round) =>
+      catalog.registerTemporaryTask({
+        ...emptyTaskContractIntent(),
+        project_id: issueInput.project_id,
+        repo_id: issueInput.repo_id,
+        alias: `wlan:seeded-${round}`,
+        goal: "look the alias up among many Tasks",
+        done_conditions: ["bounded"],
+        expected_scope: ["src/control"],
+      })],
+  ])("starts no more git processes for %s when the Registry holds more Tasks", async (_label, work) => {
+    const { catalog, fixture } = await catalogFixture();
+    await catalog.registerRepository(repositoryInput);
+    const formal = (await catalog.registerFormalTask(issueInput)).task;
+    const config = configFor(fixture.registryDir);
+    const runner = new ProcessRunner();
+
+    const processes: number[] = [];
+    for (const [round, [from, to]] of ([[1, 5], [6, 45]] as const).entries()) {
+      await seedFormalTasks(fixture, formal, from, to);
+      let started = 0;
+      const counting: ProcessRunnerLike = {
+        run: async (command, args, options) => {
+          started += 1;
+          return runner.run(command, args, options);
+        },
+        runRaw: async (command, args, options, maximumBytes) => {
+          started += 1;
+          return runner.runRaw(command, args, options, maximumBytes);
+        },
+      };
+      await work(new Catalog(config, isolatedRegistryGit(config, counting)), round);
+      processes.push(started);
+    }
+
+    expect(processes[0]).toBeGreaterThan(0);
+    expect(processes[1]).toBe(processes[0]);
+  }, 60_000);
+
+  it("still compares every Task with the checkout inside a pinned Repository view", async () => {
+    const { catalog, fixture } = await catalogFixture();
+    await catalog.registerRepository(repositoryInput);
+    const formal = (await catalog.registerFormalTask(issueInput)).task;
+    await seedFormalTasks(fixture, formal, 1, 2);
+    const other = join(fixture.registryDir, `tasks/${seededTaskId(2)}.yaml`);
+
+    await expect(catalog.withPinnedRepositoryByGitHubNode(repositoryInput.github_node_id, async () => {
+      await expect(catalog.getTask(seededTaskId(1))).resolves.toMatchObject({ id: seededTaskId(1) });
+      await writeFile(other, `${await readFile(other, "utf8")} `, "utf8");
+      return catalog.getTask(seededTaskId(1));
+    })).rejects.toMatchObject({ code: "REGISTRY_CORRUPT" });
+  });
 });
 
 describe("one Task audit", () => {

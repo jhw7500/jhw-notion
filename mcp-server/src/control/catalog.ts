@@ -790,7 +790,10 @@ export class Catalog {
     if (!parsed.success) {
       throw new ControlError("INVALID_REPOSITORY_ID", "GitHub Repository node ID is invalid");
     }
-    return this.registry.withCommittedTree(["repositories"], async () => {
+    // The callback resolves the Project, whose next Task is read through a full
+    // Task audit. That audit joins this scope, so the scope has to cover Tasks
+    // too; left out, each Task record would start its own git processes.
+    return this.registry.withCommittedTree(["tasks", "repositories"], async () => {
       await this.auditRepositorySourceIndexesWithin();
       const sourcePath = repositorySourceRelativePath(parsed.data);
       const indexed = await this.repositoryForSource(sourcePath, parsed.data);
@@ -808,7 +811,8 @@ export class Catalog {
     const parsed = githubNodeIdSchema.safeParse(githubNodeId);
     if (!parsed.success) throw new ControlError("INVALID_REPOSITORY_ID", "GitHub Repository node ID is invalid");
     await this.registry.assertReadyReadOnly();
-    return this.registry.withCommittedTreeReadOnly(["repositories"], async () => {
+    // Covers Tasks for the same reason as the mutating variant above.
+    return this.registry.withCommittedTreeReadOnly(["tasks", "repositories"], async () => {
       await this.auditRepositorySourceIndexesWithin();
       const indexed = await this.repositoryForSource(repositorySourceRelativePath(parsed.data), parsed.data);
       if (!indexed) throw new ControlError("REPOSITORY_NOT_FOUND", "Canonical Repository source is not registered");
@@ -994,6 +998,11 @@ export class Catalog {
   }
 
   private async tasksForAlias(alias: string): Promise<TaskRecord[]> {
+    // Reads every Task, so one listing answers for all of them.
+    return this.registry.withCommittedTree(["tasks"], () => this.tasksForAliasWithin(alias));
+  }
+
+  private async tasksForAliasWithin(alias: string): Promise<TaskRecord[]> {
     const names = await this.records.listRegularFileNames("tasks", maximumCatalogEntries);
     const matches: TaskRecord[] = [];
     for (const name of names) {
