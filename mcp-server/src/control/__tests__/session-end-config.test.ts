@@ -212,7 +212,7 @@ describe("SessionEnd private host configuration", () => {
       { ...f.environment, ...policy },
     );
     expect(result).toEqual({ exitCode: 0, stdout: "{}\n", stderr: "" });
-    const journalBytes = await readFile(join(config.stateDir, "guard-journal.jsonl"), "utf8");
+    const journalBytes = await readFile(join(config.stateDir, "guard-session-end.v1.jsonl"), "utf8");
     const journal = journalBytes.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(journal).toHaveLength(1);
     expect(journal[0]).toMatchObject({ event: "session-ended", task_id: taskId, claim_id: claimId,
@@ -224,7 +224,7 @@ describe("SessionEnd private host configuration", () => {
     expect(await git(f.registryDir, "rev-parse", "HEAD")).toBe(beforeHead);
     expect(await git(f.registryDir, "status", "--porcelain")).toBe("");
     expect((await readdir(config.stateDir)).filter((name) => !beforeStateNames.includes(name)))
-      .toEqual(["guard-journal.jsonl"]);
+      .toEqual(["guard-session-end.v1.jsonl"]);
   });
 
   it.each(["JHW_REGISTRY_DIR", "JHW_REGISTRY_REMOTE", "JHW_CONTROL_STATE_DIR"] as const)(
