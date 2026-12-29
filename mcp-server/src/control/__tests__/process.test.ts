@@ -1,5 +1,5 @@
 import { spawn, type SpawnOptions } from "node:child_process";
-import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -244,6 +244,44 @@ describe("control process boundary", () => {
     );
 
     expect(result.stdout).toBe("0|Never|ssh -i /fixture/key -oBatchMode=yes");
+  });
+
+  it("adds shared ssh connection options only when ssh can keep its socket in the given directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jhw-ssh-"));
+    const separate = "ssh -oBatchMode=yes";
+    const sshCommand = async (sharedSshDirectory?: string, environment: NodeJS.ProcessEnv = {}) =>
+      (await new ProcessRunner(environment).run("bash", ["-c", "printf %s \"$GIT_SSH_COMMAND\""], { sharedSshDirectory })).stdout;
+    try {
+      const directory = join(root, "state");
+      await mkdir(directory, { mode: 0o700 });
+
+      expect(await sshCommand(directory)).toBe(
+        `${separate} -oControlMaster=auto -oControlPath=${directory}/ssh-%C -oControlPersist=10`
+          + " -oServerAliveInterval=5 -oServerAliveCountMax=2",
+      );
+      expect(await sshCommand()).toBe(separate);
+      expect(await sshCommand(directory, { GIT_SSH_COMMAND: "ssh -i /fixture/key" })).toBe("ssh -i /fixture/key -oBatchMode=yes");
+      expect(await sshCommand(directory, { GIT_SSH_COMMAND: " " })).toContain("-oControlMaster=auto");
+
+      await symlink(directory, join(root, "link"));
+      await writeFile(join(root, "file"), "", { mode: 0o600 });
+      for (const name of ["with space", "per%cent", "quo'te", "dollar$x", "semi;colon", "l".repeat(60)]) {
+        await mkdir(join(root, name), { mode: 0o700 });
+        expect(await sshCommand(join(root, name)), name).toBe(separate);
+      }
+      for (const name of ["missing", "link", "file"]) expect(await sshCommand(join(root, name)), name).toBe(separate);
+      expect(await sshCommand("state")).toBe(separate);
+      const foreign = await lstat("/root").catch(() => undefined);
+      if (foreign && foreign.uid !== process.getuid!() && (foreign.mode & 0o077) === 0) {
+        expect(await sshCommand("/root")).toBe(separate);
+      }
+      for (const mode of [0o750, 0o705, 0o777]) {
+        await chmod(directory, mode);
+        expect(await sshCommand(directory), mode.toString(8)).toBe(separate);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("kills a hanging command at the caller's bounded timeout", async () => {

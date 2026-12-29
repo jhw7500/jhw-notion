@@ -40,7 +40,7 @@ function config(): ControlConfig {
 
 class QueuedRunner implements PreflightRunner {
   readonly ghCalls: Array<{ args: string[]; credential: "project" | "repo" }> = [];
-  readonly calls: Array<{ command: string; args: string[]; cwd?: string }> = [];
+  readonly calls: Array<{ command: string; args: string[]; cwd?: string; sharedSshDirectory?: string }> = [];
   private readonly ghResponses: Array<{ stdout: string }> = [];
 
   enqueueGh(...responses: Array<{ stdout: string }>): void {
@@ -54,8 +54,8 @@ class QueuedRunner implements PreflightRunner {
     return { command: "gh", args, stdout: response.stdout, stderr: "", exitCode: 0 as const };
   }
 
-  async run(command: string, args: string[], options?: { cwd?: string }) {
-    this.calls.push({ command, args, cwd: options?.cwd });
+  async run(command: string, args: string[], options?: { cwd?: string; sharedSshDirectory?: string }) {
+    this.calls.push({ command, args, cwd: options?.cwd, sharedSshDirectory: options?.sharedSshDirectory });
     return { command, args, stdout: "", stderr: "", exitCode: 0 as const };
   }
 }
@@ -641,7 +641,10 @@ describe("PreflightService", () => {
       { command: "git", args: ["status", "--porcelain=v1", "--untracked-files=all"], cwd: "/srv/registry" },
       { command: "git", args: ["rev-parse", "HEAD"], cwd: "/srv/registry" },
       { command: "git", args: ["rev-parse", "origin/main"], cwd: "/srv/registry" },
-      { command: "git", args: ["push", "--dry-run", "origin", "HEAD:main"], cwd: "/srv/registry" },
+      {
+        command: "git", args: ["push", "--dry-run", "origin", "HEAD:main"], cwd: "/srv/registry",
+        sharedSshDirectory: "/srv/state",
+      },
     ]);
   });
 

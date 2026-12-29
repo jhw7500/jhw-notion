@@ -373,6 +373,7 @@ export class PreflightService {
   private async proveDryRunPush(): Promise<void> {
     const push = () => this.options.runner.run("git", ["push", "--dry-run", this.options.config.registryRemote, `HEAD:${this.options.config.registryBranch}`], {
       cwd: this.options.config.registryDir,
+      sharedSshDirectory: this.options.config.stateDir,
     });
     try {
       await push();

@@ -46,6 +46,7 @@ export JHW_PREFLIGHT_REGISTRY_ISSUE_NUMBER=<positive-number>
 - `GH_PROJECT_TOKEN`: 짧게 만료되는 별도 classic PAT. 정규화된 scope가 정확히 `project` 하나여야 한다. `repo`, `workflow`, `gist`, `user`, admin 계열 등 추가 scope는 금지한다.
 - `GH_REPO_TOKEN`: Registry와 등록 대상 source repository만 선택한 별도 repository credential. Registry Issue read/write 및 source repository metadata/Issue read에 필요한 최소 권한만 준다. source Issue 검증과 Repository 등록에도 쓰이므로 “Registry 한 저장소만”으로 잘못 제한하지 않는다.
 - 두 token은 서로 달라야 한다. Registry Git fetch/push는 canonical SSH remote의 host credential을 사용한다.
+- Registry fetch와 push는 SSH 연결 하나를 함께 쓴다. 소켓은 `JHW_CONTROL_STATE_DIR`의 `ssh-<hash>`이고, 마지막 사용 뒤 10초가 지나면 연결 프로세스와 함께 사라진다. 프로세스 환경에 `GIT_SSH_COMMAND`가 있거나, 그 폴더가 없거나 현재 사용자만의 폴더(`0700`)가 아니거나, 경로가 45바이트를 넘거나 영문·숫자·`.`·`_`·`-`·`/` 밖의 문자가 있으면 통신마다 새로 연결한다.
 
 ## 3. committed authority — epoch 1 / legacy
 
