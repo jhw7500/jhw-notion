@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -74,6 +74,8 @@ interface FreshnessFixture {
   requestStore: GuardRequestStore;
   stableService: GuardService;
   flakyService: GuardService;
+  observeService: GuardService;
+  registryLock: MutationLock;
   flakyHeadCalls(): number;
   event(toolUseId?: string): unknown;
 }
@@ -161,6 +163,13 @@ async function freshnessFixture(includeModifyGrant: boolean): Promise<FreshnessF
     claims: stableClaims,
     registry_view: stableClaims,
   });
+  const observeService = new GuardService({
+    ...common,
+    mode: "observe",
+    inspect_guard_state: async () => true,
+    claims: stableClaims,
+    registry_view: stableClaims,
+  });
 
   const laterHead = laterHeadFailureRunner();
   const flakyRegistry = isolatedRegistryGit(config, laterHead.runner);
@@ -179,6 +188,8 @@ async function freshnessFixture(includeModifyGrant: boolean): Promise<FreshnessF
     requestStore,
     stableService,
     flakyService,
+    observeService,
+    registryLock: new MutationLock(config, {}),
     flakyHeadCalls: laterHead.headCalls,
     event: (toolUseId = "call-freshness") => ({
       protocol_version: 1,
@@ -204,6 +215,33 @@ function prompt(requestId: string): unknown {
 }
 
 describe("Guard Registry freshness adapter", () => {
+  it("decides in observe mode from the committed records while a writer holds registry.lock", async () => {
+    const value = await freshnessFixture(false);
+
+    await value.registryLock.run(async () => {
+      await expect(value.observeService.evaluatePreTool(value.event())).resolves
+        .toMatchObject({ decision: "ALLOW", observed_decision: "PERMIT_REQUIRED" });
+    });
+  });
+
+  it("waits in observe mode for a writer whose record change is not committed yet", async () => {
+    const value = await freshnessFixture(false);
+    const record = join("tasks", `${value.task.id}.yaml`);
+    const order: string[] = [];
+    let evaluation: Promise<unknown> | undefined;
+
+    await value.registryLock.run(async () => {
+      await appendFile(join(value.fixture.registryDir, record), "\n", "utf8");
+      evaluation = value.observeService.evaluatePreTool(value.event()).finally(() => { order.push("decided"); });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await commitFile(value.fixture.registryDir, record, `${JSON.stringify(value.task, null, 2)}\n\n`);
+      order.push("committed");
+    });
+
+    await expect(evaluation).resolves.toMatchObject({ decision: "ALLOW", observed_decision: "PERMIT_REQUIRED" });
+    expect(order).toEqual(["committed", "decided"]);
+  });
+
   it("denies an ordinary in-contract ALLOW when genuine later Registry HEAD inspection fails", async () => {
     const graph = await freshnessFixture(true);
 

@@ -716,7 +716,7 @@ export class GuardService {
     }
 
     let authoritativeDecision: GuardDecision | undefined;
-    const evaluateWithinBarrier = async (): Promise<GuardDecision> =>
+    const evaluateCommittedView = async (context: GuardDecisionJournalContext): Promise<GuardDecision> =>
       this.options.registry_view.withCommittedView(async () => {
         const decision = await this.evaluatePinned(event, resolvedTool, {
           mayCommit: async () => {
@@ -733,7 +733,7 @@ export class GuardService {
             }
             authoritativeDecision = committedDecision;
           },
-        }, journalContext);
+        }, context);
         if (authoritativeDecision) return authoritativeDecision;
         if (await this.options.registry_view.committedViewIsStale()) {
           return this.deny("GUARD_UNAVAILABLE");
@@ -741,8 +741,22 @@ export class GuardService {
         return decision;
       });
 
+    // Observe mode never writes permit state in here, so it reads without
+    // registry.lock first and neither waits for a writer nor holds one up. A
+    // read that overlapped a writer does not match its pinned commit and ends in
+    // one of these two codes; it is dropped and repeated under the lock below.
+    if (this.mode === "observe") {
+      const context: GuardDecisionJournalContext = {};
+      const decision = await evaluateCommittedView(context).catch(() => undefined);
+      const code = decision && this.observedDenialCodes.get(decision)?.code;
+      if (decision && code !== "GUARD_UNAVAILABLE" && code !== "GUARD_RESOURCE_AUTHORITY_UNAVAILABLE") {
+        Object.assign(journalContext, context);
+        return decision;
+      }
+    }
+
     try {
-      const callbackDecision = await runWithinRegistryBarrier(evaluateWithinBarrier);
+      const callbackDecision = await runWithinRegistryBarrier(() => evaluateCommittedView(journalContext));
       return authoritativeDecision ?? callbackDecision;
     } catch (cause) {
       if (authoritativeDecision) return authoritativeDecision;
