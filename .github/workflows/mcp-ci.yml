@@ -20,10 +20,11 @@ jobs:
       # Collect every suite's result, even after another one failed.
       fail-fast: false
       matrix:
-        suite: [server, runtime-split-1, runtime-split-2, runtime-rest, installer, skill-contracts]
+        suite: [server, runtime-split-1, runtime-split-2, runtime-split-3, runtime-rest, installer, skill-contracts]
     outputs:
       split-1: ${{ steps.suite.outputs.split-1 }}
       split-2: ${{ steps.suite.outputs.split-2 }}
+      split-3: ${{ steps.suite.outputs.split-3 }}
     defaults:
       run:
         shell: bash
@@ -82,11 +83,9 @@ jobs:
           case "$SUITE" in
             server)
               node --test scripts/test-ci-split-tests.mjs
-              bash scripts/test-deploy-window.sh
-              python3 scripts/test-deploy-window-sessions.py
               ;;
             runtime-split-*)
-              node scripts/ci-split-tests.mjs run "${SUITE##*-}/2"
+              node scripts/ci-split-tests.mjs run "${SUITE##*-}/3"
               ;;
             runtime-rest)
               split_files=" $(node scripts/ci-split-tests.mjs files | tr '\n' ' ')"
@@ -105,6 +104,8 @@ jobs:
               node --test \
                 --test-skip-pattern='^an entry drains more than SESSION_LIMIT completed records so control and PreToolUse still run$' \
                 "${runtime_tests[@]}"
+              bash scripts/test-deploy-window.sh
+              python3 scripts/test-deploy-window-sessions.py
               ;;
             installer|skill-contracts)
               JHW_INSTALL_TEST_ONLY="$SUITE" bash scripts/test-install-safety.sh
@@ -144,4 +145,5 @@ jobs:
         env:
           SPLIT_1: ${{ needs.suites.outputs.split-1 }}
           SPLIT_2: ${{ needs.suites.outputs.split-2 }}
-        run: node scripts/ci-split-tests.mjs verify "$SPLIT_1" "$SPLIT_2"
+          SPLIT_3: ${{ needs.suites.outputs.split-3 }}
+        run: node scripts/ci-split-tests.mjs verify "$SPLIT_1" "$SPLIT_2" "$SPLIT_3"
