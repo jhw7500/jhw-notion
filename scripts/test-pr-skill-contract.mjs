@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -1590,13 +1590,29 @@ async function assertPollingDeadline(skillText) {
     "the polling exit rule must not end an App review at the workflow deadline");
 }
 
+// Run every section of main() in a process of its own, as many at a time as there are processors.
+async function runSections(names) {
+  const waiting = [...names];
+  const failed = [];
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 8) }, async () => {
+    for (let name = waiting.shift(); name !== undefined; name = waiting.shift()) {
+      const started = Date.now();
+      try {
+        await execFileAsync(process.execPath, [fileURLToPath(import.meta.url), name], { maxBuffer: 64 * 1024 * 1024 });
+        console.log(`ok ${name} (${Math.round((Date.now() - started) / 1000)}s)`);
+      } catch (error) {
+        failed.push(name);
+        console.error(`not ok ${name}\n${error.stdout}${error.stderr}`);
+      }
+    }
+  }));
+  assert.deepEqual(failed, [], "every section must pass");
+}
+
 async function main() {
   const skillText = await readFile(canonicalPr, "utf8");
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
-  await assertInstalledContractLoading(skillText);
-  await assertAppSnapshotIgnoresGitSettings(roundContract);
-  await assertPollingDeadline(skillText);
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {
     const rendered = prText.replace(/\$([1-9])/g, (token, index) => args[Number(index) - 1] ?? token);
     assert.ok(rendered === prText,
@@ -1860,7 +1876,48 @@ async function main() {
     }
   }
 
-  try {
+  // Each section runs in its own process with fixtures of its own, so it must not rely on what another one did.
+  const sections = new Map();
+  const section = (name, body) => {
+    assert.ok(!sections.has(name), `two sections are named ${name}`);
+    sections.set(name, body);
+  };
+
+  const isGitPush = (args) => args[0] === "git" && args[1] === "push";
+  const isWorkflowDispatch = (args) => args[0] === "workflow" && args[1] === "run";
+  const isGh = (args, group, command) => args[0] === group && args[1] === command;
+  const isWorkflowFloorLookup = (args) =>
+    args[0] === "api" && args[1]?.includes(`/actions/runs?head_sha=${currentHead}&per_page=100`);
+  const hasOption = (args, name, value) => {
+    const index = args.indexOf(name);
+    return index >= 0 && args[index + 1] === value;
+  };
+  const callIndex = (log, predicate, start = 0) => {
+    const relative = log.slice(start).findIndex(predicate);
+    return relative < 0 ? -1 : start + relative;
+  };
+  const requireBefore = (log, first, second, message) => {
+    const firstIndex = callIndex(log, first);
+    const secondIndex = callIndex(log, second);
+    assert.ok(firstIndex >= 0, `${message}: first call missing`);
+    assert.ok(secondIndex >= 0, `${message}: second call missing`);
+    assert.ok(firstIndex < secondIndex, message);
+  };
+  const mutationCalls = (log) => log.filter((args) =>
+    isGitPush(args) ||
+    isGh(args, "label", "create") ||
+    (args[0] === "pr" && ["create", "edit", "ready", "merge"].includes(args[1])) ||
+    (args[0] === "api" && args.includes("POST")));
+  const afterPush = (log) => log.slice(callIndex(log, isGitPush) + 1);
+  const countPosts = (result) => result.log.filter((args) => args.includes("POST")).length;
+
+  section("installed files, Git settings and polling deadline", async () => {
+    await assertInstalledContractLoading(skillText);
+    await assertAppSnapshotIgnoresGitSettings(roundContract);
+    await assertPollingDeadline(skillText);
+  });
+
+  section("signal classification and review plan", async () => {
     const issueFailureCases = [
       ["observed Codex quota response", "chatgpt-codex-connector[bot]", "2026-08-29T00:02:00Z", "You have reached your Codex usage limits for code reviews", "FAILED,reviewer_response_failed"],
       ["quota response plus upgrade link", "chatgpt-codex-connector[bot]", "2026-08-29T00:02:00Z", "You have reached your Codex usage limits for code reviews.\nUpgrade at https://example.invalid/usage", "FAILED,reviewer_response_failed"],
@@ -2085,32 +2142,6 @@ async function main() {
     assert.equal((await run(baseState(), `jhw_pr_global_auto_enabled ${JSON.stringify(configPath)}`)).stdout.trim(), "false");
     await writeFile(configPath, "review:\n  auto: yes\n");
     assert.notEqual((await runResult(baseState(), `jhw_pr_global_auto_enabled ${JSON.stringify(configPath)}`)).code, 0);
-
-    const isGitPush = (args) => args[0] === "git" && args[1] === "push";
-    const isWorkflowDispatch = (args) => args[0] === "workflow" && args[1] === "run";
-    const isGh = (args, group, command) => args[0] === group && args[1] === command;
-    const isWorkflowFloorLookup = (args) =>
-      args[0] === "api" && args[1]?.includes(`/actions/runs?head_sha=${currentHead}&per_page=100`);
-    const hasOption = (args, name, value) => {
-      const index = args.indexOf(name);
-      return index >= 0 && args[index + 1] === value;
-    };
-    const callIndex = (log, predicate, start = 0) => {
-      const relative = log.slice(start).findIndex(predicate);
-      return relative < 0 ? -1 : start + relative;
-    };
-    const requireBefore = (log, first, second, message) => {
-      const firstIndex = callIndex(log, first);
-      const secondIndex = callIndex(log, second);
-      assert.ok(firstIndex >= 0, `${message}: first call missing`);
-      assert.ok(secondIndex >= 0, `${message}: second call missing`);
-      assert.ok(firstIndex < secondIndex, message);
-    };
-    const mutationCalls = (log) => log.filter((args) =>
-      isGitPush(args) ||
-      isGh(args, "label", "create") ||
-      (args[0] === "pr" && ["create", "edit", "ready", "merge"].includes(args[1])) ||
-      (args[0] === "api" && args.includes("POST")));
 
     const partialSignalCollection = await runResult(
       baseState({ failEndpoints: ["/pulls/42/comments"] }),
@@ -2881,7 +2912,10 @@ async function main() {
     assert.match(aggregateAppCoordinates.roundState, /request_comment_id=9002/,
       "the durable Codex round state must be written before another App request runs");
     assert.match(aggregateAppCoordinates.roundState, new RegExp(`target_base_oid=${currentBaseOid}`));
+  });
 
+  section("PR creation, labels and base drift", async () => {
+    await writeFile(geminiConfigPath, enabledGeminiCodeAssistConfig);
     await writeFile(
       join(fixtureWorkflowDir, "claude-code-review.yml"),
       "on:\n  workflow_dispatch:\n    inputs:\n      pr_number:\n",
@@ -3944,7 +3978,6 @@ async function main() {
     assert.equal(staleHead.log.filter(isGitPush).length, 1);
 
     const headRead = (args) => isGh(args, "pr", "view") && hasOption(args, "--jq", ".headRefOid");
-    const afterPush = (log) => log.slice(callIndex(log, isGitPush) + 1);
     const delayedExistingHead = await run(
       baseState({ prLabels: ["review:request"], prDraft: true, staleHeadReadsAfterPush: 2 }),
       `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
@@ -4051,8 +4084,10 @@ async function main() {
     assert.notEqual(unexpectedlyReady.code, 0);
     assert.equal(unexpectedlyReady.log.some(ready), false,
       "a PR that is already ready must fail verification instead of issuing another ready mutation");
+  });
 
-    const countPosts = (result) => result.log.filter((args) => args.includes("POST")).length;
+  section("App review requests and budget", async () => {
+    await writeFile(geminiConfigPath, enabledGeminiCodeAssistConfig);
     const currentCodexRequest = {
       id: 9101,
       actor: "jhw7500",
@@ -5161,7 +5196,10 @@ async function main() {
       ],
       "the CLI diagnostic alone must not stand in for required-check policy metadata",
     );
+  });
 
+  section("required checks and merge", async () => {
+    await writeFile(geminiConfigPath, enabledGeminiCodeAssistConfig);
     // #326: without required checks, the CI observed on the head decides the merge. The round only reports it, so a
     // round without --merge keeps collecting reviews.
     const pytest = (bucket) => observedCheck("Pytest", bucket, "Pytest");
@@ -5877,7 +5915,9 @@ async function main() {
     );
     assert.equal(explicitSkipMerge.state.prMerged, true,
       "explicit --no-review remains the sole zero-review merge exemption");
+  });
 
+  section("wait plan and review triggers", async () => {
     const skipWaitPlan = await run(baseState(), "jhw_pr_mode_wait_plan skip true");
     assert.equal(
       skipWaitPlan.stdout,
@@ -6757,7 +6797,9 @@ async function main() {
       assert.equal(failedArtifact.stdout.trim(), "FAILED,reviewer_response_failed",
         `a current-head Codex ${surface} that reports provider failure must fail closed`);
     }
+  });
 
+  section("Codex findings and reactions", async () => {
     for (const body of [
       "No usage limits were encountered. No P1 findings.",
       "The connector-unavailable error path is correctly tested. No P1 findings.",
@@ -7430,7 +7472,9 @@ async function main() {
       "ship_codex_trigger\nship_codex_signal_status\nprintf '%s\\n' \"$SHIP_CODEX_REVIEW_STATUS\"",
     );
     assert.equal(currentReaction.stdout.trim(), "CLEAN");
+  });
 
+  section("reviewers that could not run", async () => {
     const timedOut = await run(
       baseState({
         issueComments: [{ id: 9002, actor: "jhw7500", createdAt: requestCreatedAt, body: requestBody }],
@@ -8173,7 +8217,9 @@ async function main() {
       "each round must keep its planned reviewers before any exclusion");
     assert.match(prText, /표시 사유\([^)]*\)와 무관하게 `ship_gemini_provider_failure <run_id> <run_attempt>`를 호출한다/,
       "Gemini failures must be classified whatever reason the sticky displays");
+  });
 
+  section("refused merges and late answers", async () => {
     // #334: a failed head check says which check failed, so an unread head is never reported as a changed one.
     for (const { name, state = {}, before = "", code, stderr } of [
       { name: "the round contract is not loaded", before: "unset -f jhw_pr_verified_head_ref\n", code: 1,
@@ -8314,14 +8360,21 @@ async function main() {
         assert.match(late.stdout, accepted ? /^status=CLEAN reason=\n/ : /^status=FAILED reason=result_record_failed\n/, label);
       }
     }
+  });
 
-    console.log("pr skill contract: ok");
+  try {
+    const only = process.argv[2];
+    if (only !== undefined) {
+      assert.ok(sections.has(only), `unknown section: ${only}`);
+      await sections.get(only)();
+    } else {
+      await runSections([...sections.keys()]);
+      console.log("pr skill contract: ok");
+    }
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+process.exitCode = 1; // until main() has finished, so that a run that stops early is not taken for a pass
+main().then(() => { process.exitCode = 0; }, (error) => console.error(error));
