@@ -686,7 +686,7 @@ export class RegistryGit {
 
     try {
       await this.assertRemoteIdentity();
-      await this.git(["push", this.config.registryRemote, `HEAD:${this.config.registryBranch}`]);
+      await this.remoteGit(["push", this.config.registryRemote, `HEAD:${this.config.registryBranch}`]);
     } catch (cause) {
       if (cause instanceof ControlError && cause.code === "COMMAND_FAILED" && isNonFastForwardPushFailure(cause)) {
         throw new ControlError("REMOTE_DIVERGED", "Registry push was rejected; no retry or force push was attempted", {
@@ -698,7 +698,7 @@ export class RegistryGit {
     }
 
     try {
-      await this.git(["fetch", this.config.registryRemote, this.config.registryBranch]);
+      await this.remoteGit(["fetch", this.config.registryRemote, this.config.registryBranch]);
       const verifiedHead = await this.revision("HEAD");
       const verifiedRemoteHead = await this.revision(`${this.config.registryRemote}/${this.config.registryBranch}`);
       if (verifiedHead !== verifiedRemoteHead) {
@@ -725,7 +725,7 @@ export class RegistryGit {
       throw new ControlError("REGISTRY_DIRTY", "Registry checkout has pre-existing or ignored changes");
     }
 
-    await this.git(["fetch", this.config.registryRemote, this.config.registryBranch]);
+    await this.remoteGit(["fetch", this.config.registryRemote, this.config.registryBranch]);
     const initialHead = await this.revision("HEAD");
     const initialRemoteHead = await this.revision(`${this.config.registryRemote}/${this.config.registryBranch}`);
     if (initialHead !== initialRemoteHead) {
@@ -926,12 +926,20 @@ export class RegistryGit {
     return parsed.objectId;
   }
 
-  private async git(args: string[]): Promise<ProcessResult> {
+  private async git(args: string[], options: Pick<ProcessRunOptions, "sharedSshDirectory"> = {}): Promise<ProcessResult> {
     return this.runner.run(
       "git",
       this.readOnlyGit.getStore() === true ? ["--no-optional-locks", ...args] : args,
-      { cwd: this.config.registryDir },
+      { cwd: this.config.registryDir, ...options },
     );
+  }
+
+  /**
+   * Fetch and push may share one ssh connection. The read-only path keeps its
+   * own, because it must not leave a socket in the state directory.
+   */
+  private async remoteGit(args: string[]): Promise<ProcessResult> {
+    return this.git(args, { sharedSshDirectory: this.config.stateDir });
   }
 
   private async withReadOnlyGit<T>(operation: () => Promise<T>): Promise<T> {

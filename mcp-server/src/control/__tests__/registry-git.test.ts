@@ -152,6 +152,34 @@ describe("RegistryGit", () => {
     expect(await git(registryDir, "log", "--oneline", "-1")).toContain("registry test mutation");
   });
 
+  it("lets only the network calls of a mutation share an ssh connection", async () => {
+    const { registryDir } = await fixture();
+    const config = configFor(registryDir);
+    const calls: Array<[string | undefined, string | undefined]> = [];
+    const runner = new ProcessRunner();
+    const registry = fixtureRegistryGit(config, {
+      run: async (command, args, options) => {
+        calls.push([args.find((arg) => !arg.startsWith("-")), options?.sharedSshDirectory]);
+        return runner.run(command, args, options);
+      },
+      runRaw: (command, args, options, maximumBytes) => runner.runRaw(command, args, options, maximumBytes),
+    });
+
+    await registry.transact("registry shared connection", async () => {
+      await writeFile(join(registryDir, "shared.json"), "{}\n", "utf8");
+      return mutation(["shared.json"]);
+    });
+    expect(calls.filter(([, directory]) => directory !== undefined)).toEqual([
+      ["fetch", config.stateDir], ["push", config.stateDir], ["fetch", config.stateDir],
+    ]);
+    expect(calls.filter(([name]) => name === "fetch" || name === "push")).toHaveLength(3);
+
+    calls.length = 0;
+    await registry.assertReadyReadOnly();
+    expect(calls.map(([name]) => name)).toContain("ls-remote");
+    expect(calls.filter(([, directory]) => directory !== undefined)).toEqual([]);
+  });
+
   it("returns the current commit without creating one when a mutation reports no paths", async () => {
     const { registryDir } = await fixture();
     const registry = fixtureRegistryGit(configFor(registryDir), new ProcessRunner());

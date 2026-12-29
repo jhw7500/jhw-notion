@@ -31,6 +31,13 @@ const LOCK_HELPER_TIMEOUT_MS = 5_000;
 const LOCK_HOLDER_RECORD_MAX_BYTES = 1024;
 const GUARD_REGISTRY_WAIT_SECONDS = 5;
 const GUARD_REGISTRY_ADMISSION_LIMIT = 16;
+/** A shared ssh connection closes itself after this long without a command. */
+const SHARED_SSH_IDLE_SECONDS = 10;
+/**
+ * ssh refuses a socket path of 108 bytes or more. It replaces `%C` with 40
+ * characters and adds 17 more to the name while it creates the socket.
+ */
+const SHARED_SSH_DIRECTORY_MAX_BYTES = 107 - "/ssh-".length - 40 - 17;
 
 export interface ProcessResult {
   command: string;
@@ -45,6 +52,11 @@ export interface ProcessRunOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Private directory in which `run` lets ssh keep a socket, so that commands
+   * naming the same directory within seconds of each other share a connection.
+   */
+  sharedSshDirectory?: string;
 }
 
 /** `runRaw` alone can feed a child: bytes written to its stdin, which is then closed. */
@@ -65,6 +77,31 @@ export function sanitizedChildEnvironment(env: NodeJS.ProcessEnv): NodeJS.Proces
     GIT_SSH_COMMAND: /(?:^|\s)-o\s*BatchMode=|(?:^|\s)-oBatchMode=/.test(configuredSsh)
       ? configuredSsh
       : `${configuredSsh} -oBatchMode=yes`,
+  };
+}
+
+/**
+ * Adds connection sharing to the default ssh command. With no usable socket path
+ * ssh fails instead of connecting, so each command then keeps its own connection,
+ * as it does when the operator chose the ssh command. The keepalive makes ssh
+ * notice a dead shared connection, which a new connection would not have met.
+ */
+async function sharedSshEnvironment(
+  env: NodeJS.ProcessEnv,
+  directory: string | undefined,
+): Promise<NodeJS.ProcessEnv> {
+  if (
+    directory === undefined
+    || env.GIT_SSH_COMMAND?.trim()
+    || !/^\/[A-Za-z0-9._/-]+$/.test(directory)
+    || directory.length > SHARED_SSH_DIRECTORY_MAX_BYTES
+  ) return env;
+  const info = await lstat(directory).catch(() => undefined);
+  if (!info?.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) return env;
+  return {
+    ...env,
+    GIT_SSH_COMMAND: `ssh -oBatchMode=yes -oControlMaster=auto -oControlPath=${directory}/ssh-%C`
+      + ` -oControlPersist=${SHARED_SSH_IDLE_SECONDS} -oServerAliveInterval=5 -oServerAliveCountMax=2`,
   };
 }
 
@@ -310,7 +347,7 @@ export class ProcessRunner {
       command,
       args,
       options,
-      sanitizedChildEnvironment(rawEnvironment),
+      sanitizedChildEnvironment(await sharedSshEnvironment(rawEnvironment, options.sharedSshDirectory)),
       secretValues(rawEnvironment),
     );
   }
