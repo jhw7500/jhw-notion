@@ -1321,6 +1321,12 @@ async function defaultBuild({ stagingRoot }) {
     fs.chmodSync(path.join(mcpRoot, output), executable ? 0o755 : 0o644);
   }
   await run(process.execPath, ['scripts/sync-codex-skills.mjs'], stagingRoot, env);
+  // Only the build uses the packages, and every entry re-reads each file of the
+  // release. Keep the empty folder: retained libraries refuse a release without it.
+  const dependencies = path.join(mcpRoot, 'node_modules');
+  fs.rmSync(dependencies, { recursive: true });
+  fs.mkdirSync(dependencies);
+  fs.chmodSync(dependencies, 0o755);
   fs.rmSync(home, { recursive: true });
 }
 

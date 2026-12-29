@@ -403,7 +403,9 @@ runtime artifact는 canonical trusted checkout의 `.jhw-runtime/`에 있다.
 
 `--prepare`는 private `0700` same-store stage에 allowlisted source만 복사하고 그 안에서
 `npm ci`와 build를 실행한다. MCP/control/hook selector는 각각 code splitting 없는 단일 CJS
-bundle로 생성한다. manifest와 content digest를 검증한 complete release만 atomic rename으로
+bundle로 생성한다. 진입할 때마다 release의 모든 파일을 읽으므로 의존성 패키지는 build 뒤에 지우고,
+이전 release의 라이브러리가 요구하는 빈 `mcp-server/node_modules`만 남긴다. 묶지 않은 `dist` 파일은
+release에서 직접 실행하지 않는다. manifest와 content digest를 검증한 complete release만 atomic rename으로
 보존하며 live checkout의 `dist`·`node_modules`, `current`, HOME wiring을 바꾸지 않는다.
 staging fixture에서 생긴 ID는 live deployable artifact가 아니다.
 
