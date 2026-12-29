@@ -1038,9 +1038,7 @@ export async function observeCompatiblePairDeployment({repositoryRoot,home,procR
     if(rollback)candidate=selectPairRollbackTarget({repositoryRoot,current,deployLease:writer}).pair;
     else {
       validateRelease({repositoryRoot,releaseId});
-      try{candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,reuseBootstrapId:current.bootstrapId,deployLease:writer});}
-      catch(error){if(error.code!=='DEPLOY_BOOTSTRAP_INVALID')throw error;
-        candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,deployLease:writer});}
+      candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,deployLease:writer});
     }
     if(!validRuntimePair(candidate))fail('DEPLOY_COMPATIBILITY_MISMATCH');
     const snapshot=pairRows(repositoryRoot);
@@ -1372,8 +1370,9 @@ export async function runCompatiblePairDeployment({repositoryRoot,home,procRoot,
     if(rollback)candidate=selectPairRollbackTarget({repositoryRoot,current:origin,deployLease:writer}).pair;
     else {
       validateRelease({repositoryRoot,releaseId});
-      try{candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,reuseBootstrapId:origin.bootstrapId,deployLease:writer});}
-      catch(error){if(error.code!=='DEPLOY_BOOTSTRAP_INVALID')throw error;candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,deployLease:writer});}
+      // Every entry verifies the whole tree of the selected release and of the bootstrap's source release.
+      // Building the bootstrap from the selected release keeps that to one tree.
+      candidate=ensureBootstrapGeneration({repositoryRoot,releaseId,deployLease:writer});
     }
     if(!validRuntimePair(candidate))fail('DEPLOY_COMPATIBILITY_MISMATCH');
     // A stopped update and the dedicated service keep the strict rules.

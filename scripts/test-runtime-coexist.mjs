@@ -238,6 +238,22 @@ test('v2 compatible publication keeps both bound pairs callable',async t=>{
   assert.ok(samples.every(row=>row.codes.every(code=>code===0)));
   assert.equal((await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status']})).recoveryPending,0);
 });
+for(const operation of ['--activate-compatible','--activate'])
+  test(`v2 ${operation} builds the bootstrap from the deployed release although its helpers did not change`,async t=>{
+    const f=await v2Fixture(t);write(f.root,'mcp-server/src/index.ts','export const generation="v2-b";');const releaseB=await f.prepare();
+    const helpersOf=releaseId=>['runtime-entry.mjs','runtime-safety.mjs','runtime-store.mjs'].map(name=>fs.readFileSync(path.join(f.root,'.jhw-runtime/releases',releaseId,'scripts',name),'utf8'));
+    assert.deepEqual(helpersOf(releaseB.releaseId),helpersOf(f.releaseA.releaseId));
+    await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:[operation,releaseB.releaseId],phaseRunner:async()=>{}});
+    const current=readActivation({repositoryRoot:f.root});assert.equal(current.releaseId,releaseB.releaseId);
+    const spoil=releaseId=>fs.appendFileSync(path.join(f.root,'.jhw-runtime/releases',releaseId,'skills/claude/task.md'),'changed');
+    // Every entry verifies the whole tree of the selected release and of the bootstrap's source release.
+    spoil(f.releaseA.releaseId);
+    const called=run(f,['control']);assert.equal(called.status,0,called.stderr);assert.deepEqual(JSON.parse(called.stdout),{release:releaseB.releaseId});
+    spoil(releaseB.releaseId);
+    const refused=run(f,['control']);assert.notEqual(refused.status,0);assert.equal(refused.stdout,'');assert.match(refused.stderr,/DEPLOY_/);
+    const source=bootstrapId=>JSON.parse(fs.readFileSync(path.join(f.root,`.jhw-runtime/v2/bootstrap-catalog/${bootstrapId}.json`),'utf8')).sourceReleaseId;
+    assert.equal(source(current.bootstrapId),releaseB.releaseId);assert.equal(source(f.pairA.bootstrapId),f.releaseA.releaseId);
+  });
 test('v2 activate-compatible rejects incompatible candidate without consumers',async t=>{
   const f=await v2Fixture(t);const before=readActivation({repositoryRoot:f.root});
   write(f.root,'mcp-server/src/control/schemas.ts','export const stateVersion=99;');const candidate=await f.prepare();

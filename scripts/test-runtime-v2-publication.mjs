@@ -525,6 +525,9 @@ test('module-only pair observation stops after the first incomplete stage', asyn
   fs.mkdirSync(path.join(procRoot,'100'),{mode:0o700});
   const result=await observeCompatiblePairDeployment({repositoryRoot:f.root,home:f.home,procRoot,
     environment:f.environment,releaseId:candidate.releaseId,phaseRunner:async()=>{}});
+  const catalog=path.join(f.root,'.jhw-runtime/v2/bootstrap-catalog');
+  assert.deepEqual(fs.readdirSync(catalog).map(name=>JSON.parse(fs.readFileSync(path.join(catalog,name),'utf8')).sourceReleaseId).sort(),
+    [release.releaseId,candidate.releaseId].sort());
   assert.deepEqual(result.reached,['preliminary']);
   assert.deepEqual(result.missed,['post_probe','publication']);
   assert.equal(result.stages[0].observation.outcome,'incomplete');

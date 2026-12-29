@@ -183,8 +183,9 @@ ownership proof와 기존 no-clobber transaction으로 생성한다.
 `DEPLOY_PREDECESSOR_INVALID`로 거부된다. 자동 복원 command는 없다.
 
 이후 일반 retained release 활성화는 `current` pointer만 바꾸고 TUI 설정을 다시 쓰지 않는다.
-일반 activation/rollback은 bootstrap도 다시 설치하지 않으며, bootstrap은 처음 helper를
-가져온 release(`sourceReleaseId`)를 계속 고정한다.
+일반 activation/rollback은 stable bootstrap(`.jhw-runtime/bootstrap`)도 다시 설치하지 않으며, 이
+bootstrap은 처음 helper를 가져온 release(`sourceReleaseId`)를 계속 고정한다. v2의 bootstrap 세대는
+이와 별개로 배포하는 release마다 만든다.
 
 
 ### 세션을 유지하는 호환 MCP 업데이트
@@ -427,8 +428,8 @@ maintenance gate를 통과하며, Codex 설정 이행이 끝나지 않으면 boo
 ./install.sh --refresh-bootstrap
 ```
 
-이행은 v1 current와 원래 bootstrap의 검증된 anchor를 남긴다. 이후 helper가 다른 호환 release는
-`--activate-compatible`이 새 bootstrap 세대를 준비해 pair로 게시하므로 정지 refresh를 반복하지
+이행은 v1 current와 원래 bootstrap의 검증된 anchor를 남긴다. 이후 새 release를 배포하면
+helper가 그대로여도 그 release로 새 bootstrap 세대를 준비해 pair로 게시하므로 정지 refresh를 반복하지
 않는다. v2 `--refresh-bootstrap`은 current pair와 stable router를 검증하는 no-op이다.
 
 | 변경/상태 | 공개 경로 | live bound root·일반 호출 |

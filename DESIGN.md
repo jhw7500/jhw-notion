@@ -455,9 +455,11 @@ lock을 다시 읽지 않는다. `--activate-compatible`은 기존 binding을 �
 default pair만 게시한다. 호환성은 release 내부의
 `mcp-server/src/control/runtime-compatibility.json`과 보호된 manifest entries로 결정한다.
 
-v2 bootstrap 세대는 helper bytes에서 계산한 `bootstrapId`를 사용한다. generation directory의
-manifest와 별도 catalog manifest는 byte-identical이며 원래 `sourceReleaseId`와 봉인된 helper
-bytes에 연결된다. 같은 helper를 재사용하는 후속 release는 기존 catalog source를 유지한다.
+v2 bootstrap 세대는 원본 release(`sourceReleaseId`)와 helper bytes에서 계산한 `bootstrapId`를
+사용한다. generation directory의 manifest와 별도 catalog manifest는 byte-identical이며 원래
+`sourceReleaseId`와 봉인된 helper bytes에 연결된다. 배포는 helper가 이전 release와 같아도 배포하는
+release로 새 세대를 만들고, 이미 있는 세대의 catalog source는 바꾸지 않는다. entry는 선택된 release와
+세대의 원본 release를 모두 전수 검증하므로, 둘이 같아야 호출마다 한 번만 검증한다.
 세대 복사본이 회수된 과거 activation은 catalog가 가리키는 retained source release에서 같은
 `bootstrapId`를 재구성한 뒤에만 rollback 대상으로 쓸 수 있다.
 
