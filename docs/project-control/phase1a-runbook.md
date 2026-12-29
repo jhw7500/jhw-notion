@@ -1,6 +1,6 @@
 # Project Control Phase 1A 운영 runbook
 
-Phase 1A는 별도 private Registry와 개인 private GitHub Project를 이용하는 **명시적 trial**이다. 기존 Notion이 변경 없이 live authority다. 이 문서는 authority 전환, migration, cutover 절차가 아니다.
+Phase 1A는 별도 private Registry와 개인 private GitHub Project를 이용하는 control plane이며 명시적 요청으로만 쓴다. Task·Claim·Handoff의 원본은 Registry이고, 프로젝트 진행·결정·성과·보고의 원본은 Notion이다. 이 문서는 authority 전환, migration, cutover 절차가 아니다. Registry로 전환하지 않는다는 결정은 11절에 있다.
 
 ## 1. 경계와 사전조건
 
@@ -68,7 +68,7 @@ git commit -m "governance: initialize legacy authority"
 git push origin HEAD:main
 ```
 
-파일은 regular HEAD blob이어야 한다. installed `jhw-control` version은 `minimum_tool_version` 이상이어야 하며 관찰한 epoch를 되돌릴 수 없다. Phase 1A 동안 `mode`를 `registry`로 바꾸거나 `cutover_at`을 설정하지 않는다. local cache와 `JHW_NOTION_WRITES_DISABLED`는 권한을 더 제한할 수만 있고 authority를 선택하지 않는다.
+파일은 regular HEAD blob이어야 한다. installed `jhw-control` version은 `minimum_tool_version` 이상이어야 하며 관찰한 epoch를 되돌릴 수 없다. `mode`를 `registry`로 바꾸거나 `cutover_at`을 설정하지 않는다. 바꾸면 `preflight`가 `AUTHORITY_POLICY_NOT_LEGACY`로 실패한다. local cache와 `JHW_NOTION_WRITES_DISABLED`는 권한을 더 제한할 수만 있고 authority를 선택하지 않는다.
 
 ## 4. live preflight와 stable outcome
 
@@ -575,8 +575,14 @@ actual runtime checkout의 retained `.jhw-runtime/.deploy.<32 lowercase hex>/sta
 증거가 ambiguous한 상태에서 journal, release, old bootstrap, legacy artifact를 삭제하거나
 임의 wiring을 덮어쓰지 않는다.
 
-## 11. evidence와 Phase 1B 경계
+## 11. evidence와 전환하지 않는다는 결정
 
 로컬 test/build/e2e/preflight fixture 구현 완료는 pilot evidence가 아니다. 실제 업무에서 정확히 세 자연 cycle이 아직 발생하지 않았으면 상태는 `insufficient evidence`다. 이 문서나 테스트를 근거로 synthetic cycle/Handoff를 만들거나 live preflight 결과를 꾸미지 않는다.
 
-자연 evidence가 생겨도 Phase 1B, daily schedule, cross-host retry, Notion reconciliation/migration, `legacy → registry` cutover는 별도 승인 계획이 필요하다. 그 전에는 Notion이 live authority이고 Registry는 trial control data다.
+`legacy → registry` 전환(Phase 1B)은 진행하지 않기로 2026-12-30에 확정했다. 원본은 다음과 같이 나눈다.
+
+- Notion: 프로젝트(기능·목표 단위) 진행, 결정, 성과, 보고
+- Registry: Task, Claim, Handoff
+- GitHub Issue: 할 일과 완료 조건
+
+자연 evidence가 쌓여도 전환이 자동으로 다음 단계가 되지 않는다. 다시 검토하려면 새 결정과 별도 승인 계획이 필요하다. daily schedule, cross-host retry, Notion reconciliation/migration도 별도 승인 계획 없이는 하지 않는다.

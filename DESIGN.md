@@ -31,7 +31,13 @@
 
 ### 2.1 Project Control Phase 1A 경계
 
-Phase 1A는 위 Notion workspace를 대체하지 않는 trial control plane이다.
+Project Control은 위 Notion workspace를 대체하지 않는다. 원본은 다음과 같이 나눈다(2026-12-30 확정).
+
+| 원본 | 담는 것 |
+|---|---|
+| Notion | 프로젝트(기능·목표 단위) 진행, 결정, 성과, 보고 |
+| Registry | Task, Claim, Handoff |
+| GitHub Issue | 할 일과 완료 조건 |
 
 ```text
 명시적 /jhw:task, /jhw:portfolio, /jhw:project --trial
@@ -60,7 +66,7 @@ build server의 jhw-control CLI
 - Registry Task/Claim/Handoff I/O는 descriptor-relative no-follow record store를 공유하며 symlink, non-directory ancestor, nonregular/multi-link leaf, traversal, path/content ID mismatch를 거부한다. Registry transaction은 host lock, clean/fast-forward check, push/refetch verification 전체를 감싼다.
 - 새 session에 이전 session·Notion·memory·Git history를 자동 주입하지 않는다. 현재 요청과 현재 repository 사실에서 시작하고 사용자가 지정한 Project/Task/page만 확장한다. Handoff는 fixed six-section/12 KiB schema이며 goal/lifecycle/full transcript를 복제하지 않는다.
 - committed regular HEAD `governance/authority.yaml`, monotonic cache, minimum tool version, server-side Notion database/data-source ancestry guard가 fail-closed authority boundary다. local cache는 권한을 더 제한할 수만 있고 authority를 선택하지 않는다.
-- Phase 1A authority는 epoch 1 / `legacy` / null cutover이며 Notion이 live authority다. Phase 1B/cutover, schedule, cross-host retry, reconciliation/migration은 natural evidence 뒤 별도 승인 계획을 요구한다.
+- Phase 1A authority는 epoch 1 / `legacy` / null cutover로 유지한다. `legacy → registry` 전환(Phase 1B)은 진행하지 않는다. 전환을 다시 검토하려면 새 결정과 별도 승인 계획이 필요하고, schedule, cross-host retry, reconciliation/migration도 별도 승인 계획을 요구한다.
 
 ### 2.2 운영·credential 제약
 
@@ -609,7 +615,7 @@ legacy, foreign, transaction/race/recovery 경계를 검증한다.
 
 ## 7. 설치 호환성과 migration 경계
 
-현재 Notion MCP/tool과 shared skill 설치는 기존 Notion database/page를 그대로 사용한다. Project Control Phase 1A는 별도 Registry/private Project에만 trial record를 만들며 Notion record migration을 수행하지 않는다. `legacy → registry` authority 전환과 reconciliation은 별도 승인 계획 전에는 구현·실행하지 않는다.
+현재 Notion MCP/tool과 shared skill 설치는 기존 Notion database/page를 그대로 사용한다. Project Control Phase 1A는 별도 Registry/private Project에만 record를 만들며 Notion record migration을 수행하지 않는다. `legacy → registry` authority 전환은 진행하지 않으며(2.1절), reconciliation은 별도 승인 계획 전에는 구현·실행하지 않는다.
 
 ### 호환성
 

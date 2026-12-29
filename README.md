@@ -919,9 +919,9 @@ Phase 1A control plane은 이 저장소와 **별도 checkout**인 비공개 Regi
 
 경계는 의도적으로 단순하다.
 
-- 사용자가 `/jhw:task`, `/jhw:portfolio`, 또는 `/jhw:project --trial`을 명시해야만 trial control을 사용한다.
+- 사용자가 `/jhw:task`, `/jhw:portfolio`, 또는 `/jhw:project --trial`을 명시해야만 Project Control을 사용한다.
 - 현재 요청과 현재 저장소 사실만 쓴다. 이전 세션, Notion, memory, recall/load/cclog, 광범위 Git history를 자동 주입하지 않는다.
-- 일반 `/jhw:project`/`--start`/`--close`와 `/jhw:status`는 계속 기존 Notion workflow다. **Phase 1A에서 Notion이 변경 없이 live authority**이며 Registry trial은 authority flip이나 migration이 아니다.
+- 일반 `/jhw:project`/`--start`/`--close`와 `/jhw:status`는 계속 기존 Notion workflow다. **원본은 나뉜다**: Notion은 프로젝트 진행·결정·성과·보고, Registry는 Task·Claim·Handoff, GitHub Issue는 할 일과 완료 조건이다. Registry로 원본을 옮기는 전환은 진행하지 않는다(2026-12-30 확정).
 - 개인 Project는 fine-grained PAT로 제어할 수 없어 별도 short-lived classic Project token이 필요하다. `GH_PROJECT_TOKEN`은 정확히 `project` scope 하나만 허용한다. 분리된 `GH_REPO_TOKEN`은 Registry와 등록할 private source repository의 Issue/metadata 검증에 필요한 최소 repository 권한만 가진다. token을 재사용하거나 scope를 자동 확장하지 않는다.
 - `JHW_REGISTRY_DIR`, Registry SSH remote/repository slug, `JHW_CONTROL_STATE_DIR`를 한 host identity로 고정한다. alternate checkout/symlink/state directory를 섞으면 전역 lock과 Registry identity가 깨지므로 허용하지 않는다.
 - Project Record는 개인 비공개 GitHub Project의 canonical DraftIssue다. 제목과 `{id, objective, repositories}` 본문은 DraftIssue가, 다섯 운영 필드는 같은 Project item이 소유한다. Registry Issue와 node ID를 결합하지 않는다.
@@ -1013,7 +1013,7 @@ measurement journal은 authority가 아니다. 성공 output에 `journal_warning
 
 `COMMAND_FAILED`는 실패한 자식 process의 redacted 진단만 `error.detail`로 제공한다. 필드는 `command`, nullable `exit_code`, optional 최대 512 UTF-8 bytes의 `stderr_head`로 닫혀 있으며 args/stdout/raw cause와 일반 `ControlError` 메시지는 내보내지 않는다. 같은 detail은 measurement journal의 `error_detail`에 기록된다.
 
-설정, 안전한 credential 주입, stable exit code, 세 번의 자연 Task cycle, 중단 기준은 [Phase 1A runbook](docs/project-control/phase1a-runbook.md)을 따른다. Phase 1B/cutover는 별도 승인 계획이 필요하다.
+설정, 안전한 credential 주입, stable exit code, 세 번의 자연 Task cycle, 중단 기준은 [Phase 1A runbook](docs/project-control/phase1a-runbook.md)을 따른다. Registry로 전환하는 단계(Phase 1B)는 진행하지 않으며, 다시 검토하려면 새 결정과 별도 승인 계획이 필요하다.
 
 ## 업데이트
 
