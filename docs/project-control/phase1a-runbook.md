@@ -518,6 +518,22 @@ TUI/app server 시작 금지를 유지하고 ordinary SSH shell에서 다음을 
 
 ### 실패와 recovery
 
+첫 설치, `--uninstall` 뒤의 재활성화, bootstrap 세대 이전과 그 rollback, 1세대 배포는 `guard preflight`의 진단도
+검사한다. 2세대의 일반 업데이트는 이 진단을 실행하지 않는다. 진단이 거부되면 그 배포의 비공개 기록 폴더에 있는
+`validate.*.log`에 아래 한 줄이 남는다(`find .jhw-runtime -name 'validate.*.log'`). 거부된 출력의 원문은 남기지 않는다.
+
+```text
+Guard diagnostic refused: rc=75 bytes=39 json=yes code=DEPLOY_MAINTENANCE claude=none codex=none
+```
+
+`rc`는 `guard preflight`의 종료 코드, `bytes`는 출력 크기다. `code`는 정해진 형식의 오류 코드이고, `claude`와 `codex`는
+그 도구 hook의 prompt 출처, 실행 전 차단, 실행 뒤 연결 상태다.
+
+- `code`가 `DEPLOY_*`: 실행 도구가 명령을 시작하지 못했다. 그 코드가 이유다.
+- 그 밖의 `code`: control 명령이 진단 대신 오류를 냈거나, Claude hook 확인이 실패했다(`GUARD_*`).
+- `claude`나 `codex`에 `missing`: 그 도구의 hook을 확인하지 못했다.
+- `json=no`: 출력이 비었거나 다른 문구가 섞였다.
+
 activation 이후 검증이 실패하면 maintenance를 계속 유지한다. 새 working session을 열지
 않는다. 기존 설치 완료 wiring을 유지한 managed pointer update에서
 `DEPLOY_VALIDATION_FAILED` / `validated_rollback_required`이고 managed predecessor가
