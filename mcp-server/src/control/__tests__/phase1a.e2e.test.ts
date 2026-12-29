@@ -2709,7 +2709,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
       "--validation", "reject injected path", "--progress", `${fixture.sourceRepo}/progress`,
       "--failures", `${fixture.sourceRepo}/failure`, "--next-step", `${fixture.sourceRepo}/next`,
     ], dependencies);
-    expect(JSON.parse(rejectedHandoff.stderr)).toEqual({ error: { code: "SENSITIVE_DATA_REJECTED" } });
+    expect(JSON.parse(rejectedHandoff.stderr)).toEqual({ error: { code: "SENSITIVE_DATA_REJECTED", reason: "field_progress" } });
     expect((await git(fixture.cloneA, "rev-parse", "HEAD")).trim()).toBe(beforeHandoff);
     expect(await graph.claims.getActive(active.task.task_id)).toMatchObject({ claim_id: active.claim.claim_id });
     expect(await exists(join(fixture.cloneA, "handoffs", active.task.task_id))).toBe(false);

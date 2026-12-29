@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ERROR_REASONS } from "../schemas.js";
+import { ERROR_REASONS, ErrorReasonSchema } from "../schemas.js";
 
 const controlDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const repositoryRoot = dirname(dirname(dirname(controlDir)));
@@ -79,6 +79,26 @@ describe("error reason vocabulary", () => {
       if ((GIT_STATE_PARSE_FAMILY as readonly string[]).includes(reason)) continue;
       expect(doc).toContain(`\`${reason}\``);
     }
+  });
+
+  it("accepts a refused-field reason only for the known fields and positions, and documents each field", () => {
+    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const scalar = ["outcome", "source_task_revision", "progress", "failures", "next_step", "related_adr_and_evidence"];
+
+    for (const field of scalar) {
+      expect(ErrorReasonSchema.safeParse(`field_${field}`).success).toBe(true);
+      expect(doc).toContain(`\`field_${field}\``);
+    }
+    for (const field of ["validation", "integration_validation"]) {
+      for (const position of [1, 9, 10, 64]) {
+        expect(ErrorReasonSchema.safeParse(`field_${field}_${position}`).success).toBe(true);
+      }
+      expect(doc).toContain(`\`field_${field}_<순번>\``);
+    }
+    for (const other of [
+      "field_", "field_task_id", "field_validation", "field_validation_0", "field_validation_01", "field_validation_100",
+      "field_outcome_1", "field_validation_1 /tmp/x", "field_validation_1\n", "FIELD_OUTCOME", " field_outcome",
+    ]) expect(ErrorReasonSchema.safeParse(other).success).toBe(false);
   });
 
   it("keeps every registered reason inside the bounded identifier shape that emission relies on", () => {
