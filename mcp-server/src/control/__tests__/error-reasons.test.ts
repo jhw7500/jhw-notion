@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { ERROR_REASONS, ErrorReasonSchema } from "../schemas.js";
+import { assertNoAbsoluteHostPaths } from "../sensitive-data.js";
 
 const controlDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const repositoryRoot = dirname(dirname(dirname(controlDir)));
@@ -99,6 +100,19 @@ describe("error reason vocabulary", () => {
       "field_", "field_task_id", "field_validation", "field_validation_0", "field_validation_01", "field_validation_100",
       "field_outcome_1", "field_validation_1 /tmp/x", "field_validation_1\n", "FIELD_OUTCOME", " field_outcome",
     ]) expect(ErrorReasonSchema.safeParse(other).success).toBe(false);
+  });
+
+  it("gives path examples in the operator doc that the real check judges the same way", () => {
+    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const line = doc.split("\n").find((entry) => entry.startsWith("- `SENSITIVE_DATA_REJECTED`는 ")) ?? "";
+    const refused = ["/tmp/x.log", "/dev/null", "/usr/bin/git", "~/.claude/a", "/resume", "skills/*/SKILL.md", "https://github.com/a?next=/b"];
+    const accepted = ["docs/a.md", "src/*.ts", "https://github.com/a/b", "/jhw:save"];
+
+    for (const example of [...refused, ...accepted]) expect(line).toContain(`\`${example}\``);
+    for (const example of refused) {
+      expect(() => assertNoAbsoluteHostPaths(example), example).toThrow(expect.objectContaining({ code: "SENSITIVE_DATA_REJECTED" }));
+    }
+    for (const example of accepted) expect(() => assertNoAbsoluteHostPaths(example), example).not.toThrow();
   });
 
   it("keeps every registered reason inside the bounded identifier shape that emission relies on", () => {

@@ -369,7 +369,7 @@ function assertFinishInput(input: TaskFinishInput): void {
 }
 
 /** Names the first refused content field, never its text. The policies themselves stay the only judges. */
-function assertContentFields(input: object, check: (value: unknown) => void): void {
+export function assertContentFields(input: object, check: (value: unknown) => void): void {
   const refused = (value: unknown, reason: string): void => {
     try {
       check(value);

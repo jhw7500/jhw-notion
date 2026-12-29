@@ -61,6 +61,7 @@ import { RegistrationHintStore } from "./registration-hint.js";
 import { RegistryGit } from "./registry-git.js";
 import { createSensitiveDataPolicy } from "./sensitive-data.js";
 import {
+  assertContentFields,
   TaskService,
   type CurrentTaskContextResult,
   type CurrentTaskSummary,
@@ -100,6 +101,8 @@ import {
   PreflightResultSchema,
   ProjectRecordLinkSchema,
   ProjectRecordUpdateSchema,
+  REFUSED_LIST_FIELDS,
+  REFUSED_SCALAR_FIELDS,
   RegisterProjectInputSchema,
   RetainedTaskSummarySchema,
   SnapshotExportResultSchema,
@@ -685,6 +688,13 @@ function assertSafeFlags(flags: ParsedFlags, dependencies: CliDependencies): voi
     .map((name) => value(flags, name))
     .filter((path): path is string => typeof path === "string" && isAbsolute(path));
   const policy = createSensitiveDataPolicy(dependencies.env, [dependencies.stateDir, ...paths]);
+  // Name a refused content field here as the lifecycle service does, on the same
+  // non-blank entries it receives, so a position means the same in both checks.
+  const flagOf = (field: string): string => `--${field.replaceAll("_", "-")}`;
+  assertContentFields(Object.fromEntries([
+    ...REFUSED_SCALAR_FIELDS.map((field) => [field, value(flags, flagOf(field))]),
+    ...REFUSED_LIST_FIELDS.map((field) => [field, values(flags, flagOf(field)).filter((entry) => isNonEmpty(entry))]),
+  ]), (content) => policy.assertSafe(content));
   policy.assertSafe(Object.fromEntries([...flags].filter(([name]) =>
     !OPERATIONAL_PATH_FLAGS.includes(name))));
 }
