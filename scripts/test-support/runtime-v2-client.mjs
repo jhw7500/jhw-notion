@@ -118,7 +118,6 @@ async function timedCall(args, input = '') {
   let stderr = '';
   let error = null;
   let invocation = null;
-  let liveRow = null;
   function observeInvocation() {
     const published = publishedInvocation(child.pid);
     if (!published) return null;
@@ -126,20 +125,20 @@ async function timedCall(args, input = '') {
       && row.owner.startTime === published.owner.startTime
       && row.manifest.dev === published.manifest.dev && row.manifest.ino === published.manifest.ino
       && row.lease.dev === published.lease.dev && row.lease.ino === published.lease.ino;
-    // A control invocation can end while the full store inventory is being read.
-    // The descriptor snapshot and the validated live row must refer to the same publication.
-    const early = invocationDescriptors(child.pid, published.lease);
-    if (!matches(liveRow)) {
-      liveRow = inspectSessionBindingsV2({repositoryRoot})
+    if (!invocationDescriptors(child.pid, published.lease)) return null;
+    // An invocation can end while the full store inventory is being read, so hold its owner meanwhile.
+    // Descriptors read after the hold show that the executor still runs, so the owner is not releasing yet.
+    child.kill('SIGSTOP');
+    try {
+      const proof = invocationDescriptors(child.pid, published.lease);
+      const liveRow = proof && inspectSessionBindingsV2({repositoryRoot})
         .find(row => row.kind === 'invocation' && row.live && matches(row));
-    }
-    if (!liveRow) return null;
-    const proof = early ?? invocationDescriptors(child.pid, liveRow.lease);
-    if (!proof) return null;
-    const {id, releaseId, bootstrapId, runtimeContract, compatibilityDigest,
-      parentBinding, owner, lease, manifest} = liveRow;
-    return {id, releaseId, bootstrapId, runtimeContract, compatibilityDigest,
-      parentBinding, owner, lease, manifest, ...proof};
+      if (!liveRow) return null;
+      const {id, releaseId, bootstrapId, runtimeContract, compatibilityDigest,
+        parentBinding, owner, lease, manifest} = liveRow;
+      return {id, releaseId, bootstrapId, runtimeContract, compatibilityDigest,
+        parentBinding, owner, lease, manifest, ...proof};
+    } finally { child.kill('SIGCONT'); }
   }
 
   child.stdout.setEncoding('utf8');

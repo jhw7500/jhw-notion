@@ -491,6 +491,8 @@ test('default npm build and skill generation stay private with safe modes under 
     for (const name of ['cli', 'hook-adapter']) fs.writeFileSync('dist/control/' + name + '.js', '#!/usr/bin/env node\\n', { mode: 0o755 });
     fs.writeFileSync('node_modules/.bin/rolldown', '#!/bin/sh\\ninput="$1"\\nshift\\nargs="$*"\\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "--file" ]; then output="$2"; shift 2; else shift; fi; done\\ncp -- "$input" "$output"\\nprintf "\\n// %s\\n" "$args" >> "$output"\\n', { mode: 0o755 });
     fs.chmodSync('node_modules/.bin/rolldown', 0o755);
+    fs.mkdirSync('node_modules/example', { recursive: true });
+    fs.writeFileSync('node_modules/example/index.js', 'export {};');
   `);
   write(root, 'scripts/sync-codex-skills.mjs', "import fs from 'node:fs'; fs.mkdirSync(new URL('../skills/generated', import.meta.url)); fs.writeFileSync(new URL('../skills/generated/done', import.meta.url), 'generated');\n");
   const old = process.umask(0);
@@ -499,6 +501,12 @@ test('default npm build and skill generation stay private with safe modes under 
   finally { process.umask(old); }
   assert.equal(fs.readFileSync(path.join(releasePath(root, release), 'skills/generated/done'), 'utf8'), 'generated');
   assert.equal(fs.existsSync(path.join(releasePath(root, release), '.build-home')), false);
+  // Every hook reads each file of the release, so the packages the build needed must not stay.
+  // The empty folder must: libraries of retained releases refuse a release without it.
+  assert.deepEqual(fs.readdirSync(path.join(releasePath(root, release), 'mcp-server/node_modules')), []);
+  const manifest = JSON.parse(fs.readFileSync(path.join(releasePath(root, release), 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.entries.filter(entry => entry.path.startsWith('mcp-server/node_modules')),
+    [{ mode: 0o755, path: 'mcp-server/node_modules', type: 'directory' }]);
   const defines = {};
   for (const name of ['mcp.cjs', 'control.cjs', 'hook.cjs']) {
     const bundle=fs.readFileSync(path.join(releasePath(root, release), 'mcp-server/dist/runtime', name), 'utf8');
