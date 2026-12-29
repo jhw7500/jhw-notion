@@ -1,13 +1,17 @@
 import { constants, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { TextDecoder } from "node:util";
 
 import type { z } from "zod";
 
 import { ControlError } from "./errors.js";
-import type { SecureStateDirectory, SecureStateDirectoryHooks } from "./journal.js";
+import {
+  archiveNameOf,
+  removeExpiredArchives,
+  type SecureStateDirectory,
+  type SecureStateDirectoryHooks,
+} from "./journal.js";
 import { createObserveJournalLock, type MutationLock } from "./process.js";
 
 const OBSERVE_JOURNAL_FILE = "guard-observe-journal.v1.jsonl";
@@ -44,11 +48,6 @@ function sameStableFile(left: BigIntStats, right: BigIntStats): boolean {
     && left.ctimeNs === right.ctimeNs;
 }
 
-function archiveName(): string {
-  const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
-  return `guard-observe-journal.v1.${stamp}-${randomUUID()}.jsonl`;
-}
-
 export class ObserveJournal<Row> {
   readonly #stateDir: string;
   readonly #schema: z.ZodType<Row, z.ZodTypeDef, unknown>;
@@ -81,7 +80,8 @@ export class ObserveJournal<Row> {
     try {
       let before: BigIntStats;
       let existing: { bytes: Buffer; rows: number };
-      for (let rotated = false; ; rotated = true) {
+      let rotated = false;
+      for (; ; rotated = true) {
         try {
           file = await directory.openFile(OBSERVE_JOURNAL_FILE, createFlags, 0o600);
         } catch (cause) {
@@ -100,7 +100,7 @@ export class ObserveJournal<Row> {
         await this.#assertCurrentPathIdentity(directory, before);
         await file.close();
         file = undefined;
-        await directory.renameWithin(OBSERVE_JOURNAL_FILE, archiveName());
+        await directory.renameWithin(OBSERVE_JOURNAL_FILE, archiveNameOf(OBSERVE_JOURNAL_FILE));
         if (this.#hooks.syncJournalDirectory) await this.#hooks.syncJournalDirectory(directory);
         else await directory.sync();
       }
@@ -139,6 +139,7 @@ export class ObserveJournal<Row> {
       if (complete.rows !== existing.rows + 1 || !complete.bytes.subarray(Number(before.size)).equals(encoded)) {
         throw unavailable("Guard observation journal did not publish one exact independent row");
       }
+      if (rotated) await removeExpiredArchives(directory, OBSERVE_JOURNAL_FILE);
     } catch (cause) {
       if (cause instanceof ControlError) throw cause;
       throw unavailable("Unable to publish the Guard observation journal row");

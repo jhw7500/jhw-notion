@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 import { ControlError } from "./errors.js";
@@ -11,6 +11,8 @@ const MAX_JOURNAL_LINE_BYTES = 4096;
 const MAX_CONFIGURABLE_JOURNAL_LINE_BYTES = 64 * 1024;
 const JOURNAL_FILE = "pilot-journal.jsonl";
 const MAX_JOURNAL_OPEN_ATTEMPTS = 5;
+const ARCHIVE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const archiveSuffix = /^\.(\d{8}T\d{6}Z)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl$/;
 const directoryOpenFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const journalBaseOpenFlags = constants.O_APPEND | constants.O_WRONLY |
   constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -59,8 +61,9 @@ export interface SecureStateDirectory {
    * window the descriptor exists to close.
    */
   renameWithin(from: string, to: string): Promise<void>;
-  /** Removes one child name, for abandoning a temporary that never published. */
+  /** Removes one child name: a temporary that never published, or an expired archive. */
   unlinkWithin(name: string): Promise<void>;
+  listNames(): Promise<string[]>;
   sync(): Promise<void>;
   close(): Promise<void>;
 }
@@ -145,6 +148,10 @@ class AnchoredStateDirectory implements SecureStateDirectory {
   async unlinkWithin(name: string): Promise<void> {
     if (!safeStateFileName(name)) throw unsafeStatePath();
     await unlink(this.child(name));
+  }
+
+  async listNames(): Promise<string[]> {
+    return readdir(`/proc/self/fd/${this.handle.fd}`);
   }
 
   async sync(): Promise<void> {
@@ -265,14 +272,33 @@ export interface BoundedJournalAppendOptions {
   strictExistingFileMode?: boolean;
   /**
    * Once the file has reached this size, it is renamed to a unique archive name
-   * and the row starts a new file. Applies only with strictExistingFileMode.
+   * and the row starts a new file. The write that starts it then removes expired
+   * archives. Applies only with strictExistingFileMode.
    */
   archiveAtBytes?: number;
 }
 
-function archiveNameOf(fileName: string): string {
-  const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
-  return `${fileName.replace(/\.jsonl$/, "")}.${stamp}-${randomUUID()}.jsonl`;
+function archiveStamp(time: number): string {
+  return new Date(time).toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
+}
+
+export function archiveNameOf(fileName: string): string {
+  return `${fileName.replace(/\.jsonl$/, "")}.${archiveStamp(Date.now())}-${randomUUID()}.jsonl`;
+}
+
+/**
+ * Removes the archives of one journal whose names are older than the retention.
+ * Age, not count: a writer may still hold a file that was moved a moment ago.
+ * Never throws. What it cannot remove stays until the journal is next moved.
+ */
+export async function removeExpiredArchives(directory: SecureStateDirectory, fileName: string): Promise<void> {
+  const stem = fileName.replace(/\.jsonl$/, "");
+  const oldestKept = archiveStamp(Date.now() - ARCHIVE_RETENTION_MS);
+  const names = await directory.listNames().catch(() => []);
+  for (const name of names) {
+    const stamp = name.startsWith(stem) ? archiveSuffix.exec(name.slice(stem.length))?.[1] : undefined;
+    if (stamp !== undefined && stamp < oldestKept) await directory.unlinkWithin(name).catch(() => undefined);
+  }
 }
 
 /** Returns false when the file could not be moved and is still in place. */
@@ -397,6 +423,7 @@ export async function appendBoundedJournalLine(
         await directory.sync();
       }
       await hooks.afterJournalSync?.();
+      if (created && options.archiveAtBytes !== undefined) await removeExpiredArchives(directory, fileName);
     } finally {
       await file.close();
     }

@@ -311,6 +311,68 @@ describe("ObserveJournal", () => {
       }
     });
 
+    const HOUR = 60 * 60 * 1000;
+    const archivedAgo = (ms: number): string => {
+      const stamp = new Date(Date.now() - ms).toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
+      return `.${stamp}-6e60b8eb-e463-4b25-9963-87ae618a59dd.jsonl`;
+    };
+    const expired = `guard-observe-journal.v1${archivedAgo(30 * 24 * HOUR + HOUR)}`;
+
+    it("removes only its own archives older than 30 days when it rotates", async () => {
+      const { stateDir, path } = await prefilled(rows(4096));
+      const old = archivedAgo(400 * 24 * HOUR);
+      const kept = [
+        `guard-observe-journal.v1${archivedAgo(30 * 24 * HOUR - HOUR)}`,
+        `guard-journal${old}`,
+        `guard-observe-journal.v2${old}`,
+        `guard-observe-journal.v1${old}.bak`,
+        `guard-observe-journal.v1${old.slice(0, 17)}.jsonl`,
+        "guard-observe-journal.v1.archived.jsonl",
+      ];
+      for (const name of [expired, `guard-observe-journal.v1${old}`, ...kept]) {
+        await writeFile(join(stateDir, name), "{}\n", { mode: 0o600 });
+      }
+      const folder = `guard-observe-journal.v1${archivedAgo(500 * 24 * HOUR)}`;
+      await mkdir(join(stateDir, folder));
+
+      await new ObserveJournal(stateDir, RowSchema).append({ sequence: 9_000 });
+
+      expect(await readFile(path, "utf8")).toBe('{"sequence":9000}\n');
+      const names = await readdir(stateDir);
+      const rotated = names.filter((name) => ARCHIVE_PATTERN.test(name) && name !== folder && !kept.includes(name));
+      expect(rotated).toHaveLength(1);
+      expect(await readFile(join(stateDir, rotated[0]!))).toEqual(rows(4096));
+      expect(names.sort()).toEqual(
+        [...kept, folder, rotated[0]!, "guard-observe-journal.lock", "guard-observe-journal.v1.jsonl"].sort());
+    });
+
+    it("keeps an expired archive while it does not rotate", async () => {
+      const { stateDir } = await prefilled(rows(1));
+      await writeFile(join(stateDir, expired), "{}\n", { mode: 0o600 });
+
+      await new ObserveJournal(stateDir, RowSchema).append({ sequence: 1 });
+
+      expect(await archives(stateDir)).toEqual([expired]);
+    });
+
+    it.each(["listNames", "unlinkWithin"])("records the row when %s fails on an expired archive", async (method) => {
+      const { stateDir, path } = await prefilled(rows(4096));
+      await writeFile(join(stateDir, expired), "{}\n", { mode: 0o600 });
+      let calls = 0;
+
+      await new ObserveJournal(stateDir, RowSchema, {
+        afterDirectoryOpen(directory) {
+          Object.defineProperty(directory, method, {
+            value: async () => { calls += 1; throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+          });
+        },
+      }).append({ sequence: 9_000 });
+
+      expect(calls).toBe(1);
+      expect(await readFile(path, "utf8")).toBe('{"sequence":9000}\n');
+      expect(await archives(stateDir)).toContain(expired);
+    });
+
     it("appends to a missing and to an empty journal without rotating", async () => {
       const missing = await fixture();
       await new ObserveJournal(missing.stateDir, RowSchema).append({ sequence: 1 });
