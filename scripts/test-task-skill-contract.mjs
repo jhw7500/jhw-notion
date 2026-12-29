@@ -808,7 +808,7 @@ function assertCoordinateLessResumeContract(label, markdown) {
     /선택한 이슈의 `url`이 `https:\/\/github\.com\/<owner>\/<repo>\/issues\/<number>`와 정확히 같을 때만[^\n]*다르면[^\n]*멈춘다/,
     label + ": the selected issue URL must be verified before recovery discovery");
   assert.match(issueSelection, /`TASK_NOT_FOUND`[^\n]*Task start authorization gate[^\n]*Formal start/);
-  assert.match(issueSelection, /54~58초/,
+  assert.match(issueSelection, /8~13초\(실측\)/,
     label + ": the measured recover cost explains why only the selected issue is checked");
 
   const resume = markdown.match(

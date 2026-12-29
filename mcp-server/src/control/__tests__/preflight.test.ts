@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -73,6 +74,38 @@ function projectPort(overrides: Partial<PreflightProjectPort> = {}): PreflightPr
 
 const openLock: MutationLockPort = { run: async (callback) => callback() };
 
+/** Lets one section run at a time, like the real lock, and tells each step which section it runs in. */
+function trackedLock() {
+  const section = new AsyncLocalStorage<number>();
+  const contexts: unknown[] = [];
+  let last: Promise<unknown> = Promise.resolve();
+  const registryLock: MutationLockPort = {
+    run: (callback, context) => {
+      const number = contexts.push(context);
+      const result = last.then(() => section.run(number, callback));
+      last = result.catch(() => undefined);
+      return result;
+    },
+  };
+  return { registryLock, contexts, current: () => section.getStore() };
+}
+
+/** Resolves once every member of the group has started, so checks that run one after another fail here. */
+function meeting(size: number): () => Promise<void> {
+  let arrived = 0;
+  let open = () => {};
+  const everyone = new Promise<void>((resolve) => { open = resolve; });
+  return async () => {
+    arrived += 1;
+    if (arrived === size) open();
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("the other checks of this group have not started")), 500);
+    });
+    try { await Promise.race([everyone, late]); } finally { clearTimeout(timer); }
+  };
+}
+
 function service(input: {
   environment?: NodeJS.ProcessEnv;
   runner?: QueuedRunner;
@@ -141,19 +174,10 @@ describe("PreflightService", () => {
   });
 
   it("holds the Registry lock only for the Registry section and the Project date probe", async () => {
-    let section = 0;
-    let held = false;
-    const steps: string[] = [];
-    const step = (name: string) => { steps.push(held ? `${name} [lock ${section}]` : name); };
-    const contexts: unknown[] = [];
-    const registryLock: MutationLockPort = {
-      run: async (callback, context) => {
-        contexts.push(context);
-        section += 1;
-        held = true;
-        try { return await callback(); } finally { held = false; }
-      },
-    };
+    const { registryLock, contexts, current } = trackedLock();
+    const steps: Array<{ name: string; section: number | undefined }> = [];
+    const step = (name: string) => { steps.push({ name, section: current() }); };
+    const stepsIn = (section: number | undefined) => steps.filter((entry) => entry.section === section).map((entry) => entry.name);
     const runner = new QueuedRunner();
     const runGh = runner.runGh.bind(runner);
     runner.runGh = async (args, credential) => {
@@ -183,27 +207,109 @@ describe("PreflightService", () => {
       registryLock,
     }).preflight.run();
 
-    expect(steps).toEqual([
+    expect(stepsIn(1)).toEqual([
+      "registry ready",
+      "status --porcelain=v1",
+      "rev-parse HEAD",
+      "rev-parse origin/main",
+      "authority cache",
+    ]);
+    expect(stepsIn(2)).toEqual(["date read", "date write", "date read", "date write", "date read"]);
+    expect(stepsIn(undefined)).toEqual([
       "token scope",
       "private repository",
-      "registry ready [lock 1]",
-      "status --porcelain=v1 [lock 1]",
-      "rev-parse HEAD [lock 1]",
-      "rev-parse origin/main [lock 1]",
-      "authority cache [lock 1]",
       "notion routes",
       "issue read",
       "project fields",
       "project item",
-      "date read [lock 2]",
-      "date write [lock 2]",
-      "date read [lock 2]",
-      "date write [lock 2]",
-      "date read [lock 2]",
       "issue write",
       "push --dry-run",
     ]);
     expect(contexts).toEqual([{ command: "preflight" }, { command: "preflight" }]);
+  });
+
+  it("runs checks that do not use each other's result together", async () => {
+    const [routes, reads, writes] = [meeting(2), meeting(3), meeting(3)];
+    const runner = new QueuedRunner();
+    const runGh = runner.runGh.bind(runner);
+    runner.runGh = async (args, credential) => {
+      if (credential === "repo") await (args.includes("PATCH") ? writes : reads)();
+      return runGh(args, credential);
+    };
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, options) => {
+      if (args[0] === "push") await writes();
+      return run(command, args, options);
+    };
+    const store = projectPort();
+    let dateReads = 0;
+
+    const result = await service({
+      runner,
+      registry: { assertReady: routes },
+      notion: { verifyReadOnlyRoutes: routes },
+      project: projectPort({
+        verifyFields: reads,
+        verifyPreflightItem: reads,
+        readLastReviewed: async (id) => {
+          dateReads += 1;
+          if (dateReads === 1) await writes();
+          return store.readLastReviewed(id);
+        },
+        writeLastReviewed: store.writeLastReviewed,
+      }),
+    }).preflight.run();
+
+    expect(result.status).toBe("ready");
+  });
+
+  it("touches no fixture when the Notion routes fail beside a passing Registry", async () => {
+    let projectCalls = 0;
+    let authorityCalls = 0;
+    const { preflight, runner } = service({
+      authority: { observeCommittedLegacy: async () => { authorityCalls += 1; } },
+      notion: { verifyReadOnlyRoutes: async () => { throw new ControlError("NOTION_GUARD_INDETERMINATE", "routes"); } },
+      project: projectPort({ verifyFields: async () => { projectCalls += 1; } }),
+    });
+
+    await expect(preflight.run()).rejects.toMatchObject({ code: "NOTION_GUARD_INDETERMINATE" });
+    expect(authorityCalls).toBe(1);
+    expect(projectCalls).toBe(0);
+    expect(runner.ghCalls).toHaveLength(1);
+  });
+
+  it("reports the Registry failure even when the Notion routes fail sooner", async () => {
+    const { preflight } = service({
+      registry: { assertReady: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new ControlError("REGISTRY_DIRTY", "registry");
+      } },
+      notion: { verifyReadOnlyRoutes: async () => { throw new ControlError("NOTION_GUARD_INDETERMINATE", "routes"); } },
+    });
+
+    await expect(preflight.run()).rejects.toMatchObject({ code: "REGISTRY_DIRTY" });
+  });
+
+  it("restores the Project date before it reports a failed Issue write", async () => {
+    let stored = "2026-08-12";
+    const written: string[] = [];
+    const runner = new QueuedRunner();
+    const runGh = runner.runGh.bind(runner);
+    runner.runGh = async (args, credential) => {
+      if (args.includes("PATCH")) throw new ControlError("COMMAND_FAILED", "issue write");
+      return runGh(args, credential);
+    };
+    const { preflight } = service({
+      runner,
+      project: projectPort({
+        readLastReviewed: async () => { await new Promise((resolve) => setTimeout(resolve, 5)); return stored; },
+        writeLastReviewed: async (_id, date) => { written.push(date); stored = date; },
+      }),
+    });
+
+    await expect(preflight.run()).rejects.toMatchObject({ code: "COMMAND_FAILED", message: "issue write" });
+    expect(written).toEqual(["2026-08-13", "2026-08-12"]);
+    expect(stored).toBe("2026-08-12");
   });
 
   it("fetches the Registry once with the real readiness check", async () => {
@@ -245,20 +351,17 @@ describe("PreflightService", () => {
   });
 
   function dryRunFailures(failures: ControlError[]) {
-    let locked = false;
+    const { registryLock, current } = trackedLock();
     const attempts: boolean[] = [];
     const runner = new QueuedRunner();
     const run = runner.run.bind(runner);
     runner.run = async (command, args, options) => {
       if (args[0] === "push") {
-        attempts.push(locked);
+        attempts.push(current() !== undefined);
         const failure = failures.shift();
         if (failure) throw failure;
       }
       return run(command, args, options);
-    };
-    const registryLock: MutationLockPort = {
-      run: async (callback) => { locked = true; try { return await callback(); } finally { locked = false; } },
     };
     return { attempts, run: () => service({ runner, registryLock }).preflight.run() };
   }
@@ -290,11 +393,8 @@ describe("PreflightService", () => {
       { stdout: "HTTP/2.0 200 OK\r\nx-oauth-scopes: project\r\n\r\n{}\n" },
       { stdout: `${JSON.stringify({ ...PREFLIGHT_ISSUE, body: `contains ${secret}` })}\n` },
     );
-    let projectCalls = 0;
-    const project = projectPort({
-      verifyFields: async () => { projectCalls += 1; },
-      verifyPreflightItem: async () => { projectCalls += 1; },
-    });
+    let projectWrites = 0;
+    const project = projectPort({ writeLastReviewed: async () => { projectWrites += 1; } });
     const { preflight } = service({
       runner,
       project,
@@ -304,7 +404,7 @@ describe("PreflightService", () => {
     const error = await preflight.run().catch((cause) => cause);
     expect(error).toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });
     expect(JSON.stringify(error)).not.toContain(secret);
-    expect(projectCalls).toBe(0);
+    expect(projectWrites).toBe(0);
     expect(runner.ghCalls).toHaveLength(2);
   });
 
@@ -385,7 +485,8 @@ describe("PreflightService", () => {
 
     const result = await preflight.run();
 
-    expect(calls).toEqual(["repository:owner/registry", "authority", "notion"]);
+    expect(calls[0]).toBe("repository:owner/registry");
+    expect(calls.slice(1).sort()).toEqual(["authority", "notion"]);
     expect(result.checks).toMatchObject({ authority: "ok", notion_guard: "ok", registry_repository: "ok" });
   });
 
@@ -418,7 +519,6 @@ describe("PreflightService", () => {
 
     await expect(preflight.run()).rejects.toMatchObject({ code: "INVALID_PREFLIGHT_ISSUE" });
     expect(runner.ghCalls).toHaveLength(3);
-    expect(runner.calls.some((call) => call.command === "git" && call.args[0] === "push")).toBe(false);
   });
 
   it.each([
@@ -430,11 +530,11 @@ describe("PreflightService", () => {
       { stdout: "HTTP/2.0 200 OK\r\nx-oauth-scopes: project\r\n\r\n{}\n" },
       { stdout: `${JSON.stringify({ ...PREFLIGHT_ISSUE, ...override })}\n` },
     );
-    let projectCalls = 0;
-    const project = projectPort({ verifyPreflightItem: async () => { projectCalls += 1; } });
+    let projectWrites = 0;
+    const project = projectPort({ writeLastReviewed: async () => { projectWrites += 1; } });
 
     await expect(service({ runner, project }).preflight.run()).rejects.toMatchObject({ code: "INVALID_PREFLIGHT_ISSUE" });
-    expect(projectCalls).toBe(0);
+    expect(projectWrites).toBe(0);
     expect(runner.ghCalls).toHaveLength(2);
   });
 
@@ -472,13 +572,14 @@ describe("PreflightService", () => {
 
   it.each(["missing", "wrong-content"])("fails closed when the configured DraftIssue fixture is %s", async (_label) => {
     let writeCalls = 0;
-    const { preflight } = service({ project: projectPort({
+    const { preflight, runner } = service({ project: projectPort({
       verifyPreflightItem: async () => { throw new ControlError("INVALID_PREFLIGHT_ITEM", "invalid fixed DraftIssue"); },
       writeLastReviewed: async () => { writeCalls += 1; },
     }) });
 
     await expect(preflight.run()).rejects.toMatchObject({ code: "INVALID_PREFLIGHT_ITEM" });
     expect(writeCalls).toBe(0);
+    expect(runner.ghCalls.some((call) => call.args.includes("PATCH"))).toBe(false);
   });
 
   it("preserves Project transport failures instead of misclassifying them as scope", async () => {

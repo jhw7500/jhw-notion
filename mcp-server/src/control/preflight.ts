@@ -113,6 +113,19 @@ function rethrowProjectProbeFailure(cause: unknown): never {
   throw new ControlError("PREFLIGHT_PROJECT_INTEGRITY", "Project preflight fixture integrity could not be proven");
 }
 
+/**
+ * Runs checks that do not use each other's result. It waits for all of them, so
+ * a failed check never ends the command while another one still has something to
+ * restore, and then reports the first failure in the order given.
+ */
+async function together<T extends unknown[]>(...checks: { [K in keyof T]: () => Promise<T[K]> }): Promise<T> {
+  const settled = await Promise.allSettled(checks.map((check) => check()));
+  return settled.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  }) as T;
+}
+
 /** Live fail-closed probe for the intentionally split Project/Registry credentials. */
 export class PreflightService {
   private readonly today: () => string;
@@ -151,10 +164,22 @@ export class PreflightService {
     if (scopes.size !== 1) throw new ControlError("PROJECT_SCOPE_NOT_EXACT", "Project token must expose exactly project scope");
 
     await this.options.repository.verifyPrivateRepository(this.options.config.registryRepository);
-    await this.locked(() => this.proveRegistry());
-    await this.options.notion.verifyReadOnlyRoutes();
-    await this.probeFixtures();
-    await this.proveDryRunPush();
+    await together(
+      () => this.locked(() => this.proveRegistry()),
+      () => this.options.notion.verifyReadOnlyRoutes(),
+    );
+    // The fixtures are touched only after every prerequisite above has passed,
+    // and written only after all of them have been read and verified.
+    const [issue] = await together(
+      () => this.readIssueFixture(),
+      () => this.options.project.verifyFields(),
+      () => this.verifyProjectFixture(),
+    );
+    await together(
+      () => this.locked(() => this.probeProjectDate()),
+      () => this.writeIssueUnchanged(issue),
+      () => this.proveDryRunPush(),
+    );
 
     return {
       status: "ready",
@@ -251,10 +276,13 @@ export class PreflightService {
     await this.options.authority.observeCommittedLegacy();
   }
 
-  private async probeFixtures(): Promise<void> {
-    const issuePath = `repos/${this.options.config.registryRepository}/issues/${this.options.config.preflightRegistryIssueNumber}`;
+  private issuePath(): string {
+    return `repos/${this.options.config.registryRepository}/issues/${this.options.config.preflightRegistryIssueNumber}`;
+  }
+
+  private async readIssueFixture(): Promise<z.infer<typeof IssueResponseSchema>> {
     const issue = parseJson(
-      (await this.options.runner.runGh(["api", issuePath, ...restHeaders()], "repo")).stdout,
+      (await this.options.runner.runGh(["api", this.issuePath(), ...restHeaders()], "repo")).stdout,
       IssueResponseSchema,
       "INVALID_PREFLIGHT_ISSUE",
     );
@@ -268,18 +296,21 @@ export class PreflightService {
     if (!fixtureLabels.has("trial") || fixtureLabels.has("project-record")) {
       throw new ControlError("INVALID_PREFLIGHT_ISSUE", "The Registry preflight Issue must be trial-only");
     }
+    return issue;
+  }
 
-    await this.options.project.verifyFields();
+  private async verifyProjectFixture(): Promise<void> {
     try {
       await this.options.project.verifyPreflightItem(this.options.config.preflightProjectItemId);
     } catch (cause) {
       rethrowProjectProbeFailure(cause);
     }
-    await this.locked(() => this.probeProjectDate());
+  }
 
+  private async writeIssueUnchanged(issue: z.infer<typeof IssueResponseSchema>): Promise<void> {
     const updated = parseJson(
       (await this.options.runner.runGh([
-        "api", "--method", "PATCH", issuePath, ...restHeaders(), "--raw-field", `body=${issue.body}`,
+        "api", "--method", "PATCH", this.issuePath(), ...restHeaders(), "--raw-field", `body=${issue.body}`,
       ], "repo")).stdout,
       IssueResponseSchema,
       "INVALID_PREFLIGHT_ISSUE",

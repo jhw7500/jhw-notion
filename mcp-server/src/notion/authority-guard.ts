@@ -170,13 +170,14 @@ function notionGuardIndeterminate(): ControlError {
 /**
  * Exercises the same ancestry resolver used by append/delete against every
  * configured data source. Database coordinates are independently retrieved so
- * both halves of the configured Notion route are proven read-only.
+ * both halves of the configured Notion route are proven read-only. The
+ * databases do not depend on each other, so they are proven together.
  */
 export async function verifyConfiguredNotionAuthorityRoutes(
   notion: Pick<Client, "pages" | "databases" | "dataSources">,
 ): Promise<void> {
   try {
-    for (const [name, schema] of Object.entries(DATABASE_SCHEMAS)) {
+    await Promise.all(Object.entries(DATABASE_SCHEMAS).map(async ([name, schema]) => {
       const database = await notion.databases.retrieve({ database_id: schema.id });
       const record = database as { id?: unknown; object?: unknown };
       if (
@@ -189,7 +190,7 @@ export async function verifyConfiguredNotionAuthorityRoutes(
         notion,
       );
       if (resolved !== name) throw notionGuardIndeterminate();
-    }
+    }));
   } catch {
     throw notionGuardIndeterminate();
   }
