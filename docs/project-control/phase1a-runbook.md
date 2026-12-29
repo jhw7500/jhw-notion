@@ -68,7 +68,7 @@ git commit -m "governance: initialize legacy authority"
 git push origin HEAD:main
 ```
 
-파일은 regular HEAD blob이어야 한다. installed `jhw-control` version은 `minimum_tool_version` 이상이어야 하며 관찰한 epoch를 되돌릴 수 없다. `mode`를 `registry`로 바꾸거나 `cutover_at`을 설정하지 않는다. 바꾸면 `preflight`가 `AUTHORITY_POLICY_NOT_LEGACY`로 실패한다. local cache와 `JHW_NOTION_WRITES_DISABLED`는 권한을 더 제한할 수만 있고 authority를 선택하지 않는다.
+파일은 regular HEAD blob이어야 한다. installed `jhw-control` version은 `minimum_tool_version` 이상이어야 하며 관찰한 epoch를 되돌릴 수 없다. `mode`를 `registry`로 바꾸거나 `cutover_at`을 설정하지 않는다. 한 필드만 바꾸면 `preflight`가 `AUTHORITY_UNAVAILABLE`로 실패한다. 두 필드를 함께 바꾸면 `AUTHORITY_POLICY_NOT_LEGACY`로 실패하고 그 값이 host cache에 남아, 파일을 되돌려도 `AUTHORITY_EPOCH_ROLLBACK`으로 계속 실패한다. local cache와 `JHW_NOTION_WRITES_DISABLED`는 권한을 더 제한할 수만 있고 authority를 선택하지 않는다.
 
 ## 4. live preflight와 stable outcome
 
