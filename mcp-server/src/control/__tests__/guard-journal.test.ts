@@ -547,6 +547,77 @@ describe("GuardJournal", () => {
     }
   });
 
+  describe("expired archives", () => {
+    const HOUR = 60 * 60 * 1000;
+    const archivedAgo = (ms: number): string => {
+      const stamp = new Date(Date.now() - ms).toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "");
+      return `.${stamp}-7fe6f59b-3c38-4fda-8142-9fef61610f2e.jsonl`;
+    };
+    const expired = `guard-journal${archivedAgo(30 * 24 * HOUR + HOUR)}`;
+
+    async function planted(size: number, names: string[]): Promise<{ stateDir: string; path: string }> {
+      const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
+      roots.push(root);
+      const stateDir = join(root, "state");
+      const path = join(stateDir, "guard-journal.jsonl");
+      await mkdir(stateDir, { mode: 0o700 });
+      for (const name of ["guard-journal.jsonl", ...names]) await writeFile(join(stateDir, name), "", { mode: 0o600 });
+      await truncate(path, size);
+      return { stateDir, path };
+    }
+
+    it("removes only decision archives older than 30 days when it moves a full journal", async () => {
+      const old = archivedAgo(400 * 24 * HOUR);
+      const kept = [
+        `guard-journal${archivedAgo(30 * 24 * HOUR - HOUR)}`,
+        `guard-observe-journal.v1${old}`,
+        `guard-session-end.v1${old}`,
+        "guard-session-end.v1.jsonl",
+        "guard-journal.moved.jsonl",
+      ];
+      const { stateDir, path } = await planted(FULL_JOURNAL_BYTES, [expired, `guard-journal${old}`, ...kept]);
+      const journal = new GuardJournal(stateDir);
+      const sessions = Array.from({ length: 24 }, (_value, index) => `session-${index}`);
+
+      await Promise.all(sessions.map((session_id) => journal.append(event({ session_id }))));
+
+      const names = await readdir(stateDir);
+      expect(names).toEqual(expect.arrayContaining([...kept, "guard-journal.jsonl"]));
+      expect(names).not.toContain(expired);
+      expect(names).not.toContain(`guard-journal${old}`);
+      const texts = await Promise.all(names.map((name) => readFile(join(stateDir, name), "utf8")));
+      const rows = texts.flatMap((text) => [...text.matchAll(/"session_id":"(session-\d+)"/g)].map((match) => match[1]));
+      expect(rows.sort()).toEqual([...sessions].sort());
+      expect((await lstat(path)).size).toBeLessThan(FULL_JOURNAL_BYTES);
+    });
+
+    it("keeps an expired archive while the journal stays in place", async () => {
+      const { stateDir } = await planted(0, [expired]);
+
+      await new GuardJournal(stateDir).append(event());
+
+      expect((await readdir(stateDir)).sort()).toEqual([expired, "guard-journal.jsonl"].sort());
+    });
+
+    it.each([["listNames", 1], ["unlinkWithin", 2]])("records the row when %s fails", async (method, attempts) => {
+      const second = `guard-journal${archivedAgo(400 * 24 * HOUR)}`;
+      const { stateDir, path } = await planted(FULL_JOURNAL_BYTES, [expired, second]);
+      let calls = 0;
+
+      await new GuardJournal(stateDir, {
+        afterDirectoryOpen(directory) {
+          Object.defineProperty(directory, method, {
+            value: async () => { calls += 1; throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+          });
+        },
+      }).append(event());
+
+      expect(calls).toBe(attempts);
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual(event());
+      expect(await readdir(stateDir)).toEqual(expect.arrayContaining([expired, second]));
+    });
+  });
+
   it("leaves a decision journal below the limit in place", async () => {
     const root = await mkdtemp(join(tmpdir(), "jhw-guard-journal-"));
     roots.push(root);
