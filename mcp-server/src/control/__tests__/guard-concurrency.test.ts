@@ -227,6 +227,11 @@ async function fixture(options: {
   };
 }
 
+async function observedRows(stateDir: string): Promise<Array<Record<string, unknown>>> {
+  return (await readFile(join(stateDir, "guard-observe-journal.v1.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
 function completedLockAcquisition(status = 0): ReturnType<MutationLockRuntime["spawn"]> {
   const emitter = new EventEmitter();
   queueMicrotask(() => emitter.emit("close", status));
@@ -640,10 +645,16 @@ describe("GuardService concurrency and Registry composition", () => {
 
   it("lets observe mode record and allow a Registry writer holding registry.lock, while enforce denies", async () => {
     // Status 75 is the flock helper's contention exit: another Registry writer
-    // holds registry.lock past the bounded Guard wait (#241).
+    // holds registry.lock past the bounded Guard wait (#241). Observe mode only
+    // waits for it after an unlocked read it cannot trust (#390).
     const heldByWriter = { spawn: () => completedLockAcquisition(75) };
     const registryLockOptions: MutationLockOptions = { contendedReason: "registry_state_lock" };
-    const observeOverrides = { mode: "observe" as const, inspect_guard_state: async () => true };
+    const recordsChanging = async (): Promise<never> => { throw new Error("Registry checkout disagrees with HEAD"); };
+    const observeOverrides = {
+      mode: "observe" as const,
+      inspect_guard_state: async () => true,
+      claims: { resolveSessionClaim: recordsChanging, listActiveClaims: recordsChanging },
+    };
 
     const enforce = await fixture({ registryLockRuntime: heldByWriter, registryLockOptions });
     await expect(enforce.composition.service.evaluatePreTool(preTool(enforce.cwd, "call-busy-enforce")))
@@ -691,6 +702,130 @@ describe("GuardService concurrency and Registry composition", () => {
       expect(row, label).toMatchObject({ mode: "observe", observed_decision: "DENY", decision_code: "GUARD_UNAVAILABLE" });
       expect(row, label).not.toHaveProperty("error_reason");
     }
+  });
+
+  it("decides in observe mode without registry.lock while another process holds it", async () => {
+    const acquisitions: string[][] = [];
+    const value = await fixture({
+      registryLockRuntime: {
+        spawn: (_command, args) => {
+          acquisitions.push([...args]);
+          return completedLockAcquisition(75);
+        },
+      },
+      serviceOverrides: { mode: "observe", inspect_guard_state: async () => true },
+    });
+
+    await expect(value.composition.service.evaluatePreTool(preTool(value.cwd, "call-unlocked")))
+      .resolves.toMatchObject({ decision: "ALLOW", observed_decision: "PERMIT_REQUIRED" });
+
+    expect(acquisitions).toEqual([]);
+    expect(await observedRows(value.stateDir)).toEqual([
+      expect.objectContaining({ observed_decision: "PERMIT_REQUIRED", task_id: TASK_ID, claim_id: CLAIM_ID }),
+    ]);
+  });
+
+  it("reads again under registry.lock when the unlocked observe read cannot be trusted", async () => {
+    const failOnce = <T>(value: () => T) => {
+      let calls = 0;
+      return async (): Promise<T> => {
+        if (++calls === 1) throw new Error("Registry checkout disagrees with HEAD");
+        return value();
+      };
+    };
+    // The evaluation asks twice whether HEAD moved: after its last record read and right before it answers.
+    const staleAt = (check: number) => {
+      let checks = 0;
+      return {
+        withCommittedView: async <T>(read: () => Promise<T>) => read(),
+        committedViewIsStale: async () => ++checks === check,
+      };
+    };
+    const activeClaim = claim(contract());
+    const untrusted: Record<string, Partial<GuardServiceOptions>> = {
+      "record differs from the commit": {
+        claims: { resolveSessionClaim: async () => activeClaim, listActiveClaims: failOnce(() => [activeClaim]) },
+      },
+      "HEAD moved during the read": { registry_view: staleAt(1) },
+      "HEAD moved right before the answer": { registry_view: staleAt(2) },
+      "resource authority could not be read": { authority: { assertKnownRequirement: failOnce(() => undefined) } },
+      "commit could not be pinned": {
+        registry_view: {
+          withCommittedView: (() => {
+            let calls = 0;
+            return async <T>(read: () => Promise<T>) => {
+              if (++calls === 1) throw new Error("Unable to resolve Registry HEAD");
+              return read();
+            };
+          })(),
+          committedViewIsStale: async () => false,
+        },
+      },
+    };
+    for (const [label, overrides] of Object.entries(untrusted)) {
+      const acquisitions: string[][] = [];
+      const value = await fixture({
+        registryLockRuntime: {
+          spawn: (_command, args) => {
+            acquisitions.push([...args]);
+            return completedLockAcquisition();
+          },
+        },
+        serviceOverrides: { mode: "observe", inspect_guard_state: async () => true, ...overrides },
+      });
+
+      await expect(value.composition.service.evaluatePreTool(preTool(value.cwd, "call-read-again")), label)
+        .resolves.toMatchObject({ decision: "ALLOW", observed_decision: "PERMIT_REQUIRED" });
+
+      expect(acquisitions, label).toEqual([["-w", "5", "-E", "75", "3"]]);
+      expect(await observedRows(value.stateDir), label).toEqual([
+        expect.objectContaining({ observed_decision: "PERMIT_REQUIRED", task_id: TASK_ID, claim_id: CLAIM_ID }),
+      ]);
+    }
+  });
+
+  it("records nothing of a dropped unlocked read", async () => {
+    const activeClaim = claim(contract());
+    let reads = 0;
+    const value = await fixture({
+      serviceOverrides: {
+        mode: "observe",
+        inspect_guard_state: async () => true,
+        // The Claim ends between the two reads, after the first one had already seen it.
+        claims: { resolveSessionClaim: async () => undefined, listActiveClaims: async () => ++reads === 1 ? [activeClaim] : [] },
+        authority: { assertKnownRequirement: async () => { throw new Error("Repository record is being replaced"); } },
+      },
+    });
+
+    await expect(value.composition.service.evaluatePreTool(preTool(value.cwd, "call-dropped-read")))
+      .resolves.toMatchObject({ decision: "ALLOW", observed_decision: "DENY" });
+
+    expect(reads).toBe(2);
+    const rows = await observedRows(value.stateDir);
+    expect(rows).toEqual([expect.objectContaining({ observed_decision: "DENY", decision_code: "GUARD_CLAIM_REQUIRED" })]);
+    for (const key of ["task_id", "claim_id", "operation_digest", "requirements"]) expect(rows[0]).not.toHaveProperty(key);
+  });
+
+  it("reads nothing before registry.lock in enforce mode or for an approval prompt", async () => {
+    let views = 0;
+    const value = await fixture({
+      registryLockRuntime: { spawn: () => completedLockAcquisition(75) },
+      serviceOverrides: {
+        registry_view: {
+          withCommittedView: async <T>(read: () => Promise<T>) => {
+            views += 1;
+            return read();
+          },
+          committedViewIsStale: async () => false,
+        },
+      },
+    });
+
+    await expect(value.composition.service.evaluatePreTool(preTool(value.cwd, "call-enforce-order")))
+      .resolves.toMatchObject({ decision: "DENY", code: "GUARD_UNAVAILABLE" });
+    await expect(value.composition.service.submitUserPrompt(prompt("/jhw:unlock req-018f21e0-7b2c-7a00-8000-000000000003")))
+      .resolves.toMatchObject({ code: "GUARD_UNAVAILABLE" });
+    expect(views).toBe(0);
   });
 
   it("appends the decision journal only after releasing the Registry writer lock", async () => {

@@ -1689,7 +1689,7 @@ describe("GuardService", () => {
     expect(JSON.parse(await readFile(join(stateDir, "guard-observe-journal.v1.jsonl"), "utf8")))
       .toMatchObject({ mode: "observe", observed_decision: "PERMIT_REQUIRED" });
     expect(fixture.permitCalls).toBe(0);
-    expect(fixture.barrierCalls).toBe(1);
+    expect(fixture.barrierCalls).toBe(0);
   });
 
   it("allows and reports an unrecorded observation when no trusted observation writer is available", async () => {
