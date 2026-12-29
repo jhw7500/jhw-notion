@@ -450,11 +450,35 @@ save_phase_state() {
   exit "$rc"
 }
 trap save_phase_state EXIT
+# The library stops without saying why it refused a diagnostic. Its bytes are pinned across releases and a
+# rollback selects an older one, so the reason is added here: exit code, size and fixed-form states only,
+# never the refused text.
+explain_refused_diagnostic() {
+  declare -F validate_guard_preflight_diagnostic >/dev/null || return 0
+  eval "library_$(declare -f validate_guard_preflight_diagnostic)"
+  validate_guard_preflight_diagnostic() {
+    library_validate_guard_preflight_diagnostic "$@" && return 0
+    printf '%s' "$1" | node -e '
+      const raw = require("node:fs").readFileSync(0, "utf8");
+      let value, json = "yes";
+      try { value = JSON.parse(raw); } catch { json = "no"; }
+      const coverage = value?.result?.diagnostics?.adapter_coverage;
+      const state = name => ["ok", "missing", "unsupported"].includes(name) ? name : "other";
+      const hooks = entry => entry && typeof entry === "object"
+        ? [entry.prompt_origin, entry.pre_tool_block, entry.post_tool_correlation].map(state).join("/") : "none";
+      const code = value?.error?.code ?? coverage?.claude?.probe_code;
+      const known = typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : "none";
+      console.error("Guard diagnostic refused: rc=" + process.argv[1] + " bytes=" + Buffer.byteLength(raw) +
+        " json=" + json + " code=" + known + " claude=" + hooks(coverage?.claude) + " codex=" + hooks(coverage?.codex));
+    ' "$2" || :
+    return 1
+  }
+}
 case "$3" in
   verify) verify_wiring ;;
   verify-host-transition) require_control_host; verify_wiring ;;
   wire) if [[ "$guard_action" = begin ]]; then begin_guard_observe_transition absent; else install_wiring; fi ;;
-  validate) require_control_host; run_guard_preflight ;;
+  validate) require_control_host; explain_refused_diagnostic; run_guard_preflight ;;
   finalize) finalize_wiring ;;
   rollback) if [[ "$guard_action" = rollback ]]; then rollback_install_transaction; else rollback_first_wiring_complete; fi ;;
   uninstall) uninstall_wiring ;;
