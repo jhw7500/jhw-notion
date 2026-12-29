@@ -3,15 +3,21 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "..");
 const editor = path.join(repositoryRoot, "scripts/install-config.mjs");
 const mcpEntry = path.join(repositoryRoot, "mcp-server/dist/index.js");
 const canonicalPolicy = '{"version":1,"mode":"observe"}\n';
 
+const roots = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "jhw-guard-policy-wiring-"));
+  roots.push(root);
   const home = path.join(root, "home");
   const directory = path.join(home, ".config/jhw-control");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
