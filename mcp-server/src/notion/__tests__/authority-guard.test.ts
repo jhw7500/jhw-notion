@@ -53,6 +53,26 @@ describe("Notion authority target resolution", () => {
     expect(dataSources.retrieve).toHaveBeenCalledTimes(Object.keys(DATABASE_SCHEMAS).length);
   });
 
+  it("retrieves the configured databases together", async () => {
+    const waiting: Array<() => void> = [];
+    const retrieve = vi.fn(async ({ database_id }: { database_id: string }) => {
+      await new Promise<void>((resolve) => { waiting.push(resolve); });
+      return { object: "database", id: database_id, parent: { type: "workspace", workspace: true } };
+    });
+
+    const proof = verifyConfiguredNotionAuthorityRoutes({
+      pages: { retrieve: vi.fn() },
+      databases: { retrieve },
+      dataSources: { retrieve: vi.fn(async () => { throw new Error("stop after the first requests"); }) },
+    } as any);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const started = retrieve.mock.calls.map(([input]) => input.database_id);
+    for (const release of waiting) release();
+
+    await expect(proof).rejects.toMatchObject({ code: "NOTION_GUARD_INDETERMINATE" });
+    expect(started.sort()).toEqual(Object.values(DATABASE_SCHEMAS).map((schema) => schema.id).sort());
+  });
+
   it("fails the preflight route proof when an allowed data source resolves to a protected database", async () => {
     const notion = {
       pages: { retrieve: vi.fn() },

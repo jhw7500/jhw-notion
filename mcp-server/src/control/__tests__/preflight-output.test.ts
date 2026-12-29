@@ -4,6 +4,7 @@ import { format } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { DATABASE_SCHEMAS } from "../../schema.js";
 import { commitFile, git, makeRegistryFixture, type RegistryFixture } from "./helpers.js";
 
 vi.mock("../../env.js", () => ({
@@ -90,7 +91,7 @@ describe("preflight Notion output boundary", () => {
 
     const result = await runCli(["preflight"], dependencies);
 
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(Object.keys(DATABASE_SCHEMAS).length);
     expect(githubRequests).toHaveLength(2);
     expect(result.exitCode).toBe(78);
     expect(result.stdout).toBe("");
@@ -129,7 +130,7 @@ describe("preflight Notion output boundary", () => {
 
     const result = await runCli(["preflight"], dependencies);
 
-    expect(authorization).toEqual([`Bearer ${notionToken}`]);
+    expect(authorization).toEqual(Object.keys(DATABASE_SCHEMAS).map(() => `Bearer ${notionToken}`));
     expect(result).toEqual({ exitCode: 78, stdout: "", stderr: '{"error":{"code":"NOTION_GUARD_INDETERMINATE"}}\n' });
   });
 
