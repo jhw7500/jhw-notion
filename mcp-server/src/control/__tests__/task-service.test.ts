@@ -606,6 +606,118 @@ describe("TaskService", () => {
     expect(worktrees.inspect).not.toHaveBeenCalled();
   });
 
+  // The operator fixes the refused field instead of guessing, so the reason names
+  // the field and its position. The text itself must never reach the error.
+  const refusedText = [
+    ["an absolute path", "see /tmp/refused-note.log", {}],
+    ["a home path", "see ~/.config/refused-note", {}],
+    ["a protected value", "contains unmistakably-fake-field-token", { FAKE_API_TOKEN: "unmistakably-fake-field-token" }],
+  ] as const;
+
+  it.each(refusedText.flatMap(([kind, text, environment]) => ([
+    ["field_outcome", { status: "completed", outcome: text, validation: ["tests pass"] }],
+    ["field_validation_1", { status: "completed", outcome: "done", validation: [text] }],
+    ["field_validation_3", { status: "completed", outcome: "done", validation: ["tests pass", "docs/a.md read", text] }],
+    ["field_validation_12", { status: "abandoned", validation: [...Array.from({ length: 11 }, (_, i) => `check ${i}`), text] }],
+    ["field_progress", { status: "handoff", validation: ["tests pass"], progress: text }],
+    ["field_failures", { status: "handoff", validation: ["tests pass"], failures: text }],
+    ["field_next_step", { status: "handoff", validation: ["tests pass"], next_step: text }],
+    ["field_related_adr_and_evidence", { status: "handoff", validation: ["tests pass"], related_adr_and_evidence: text }],
+  ] as const).map(([reason, fields]) => [kind, reason, text, environment, fields] as const)))(
+    "names the finish field that holds %s: %s",
+    async (_kind, reason, text, environment, fields) => {
+      const { tasks, claims, worktrees } = await taskFixture(createSensitiveDataPolicy(environment));
+
+      const error = await tasks.finish({ task_id: TASK_ID, claim_id: CLAIM_ID, ...fields, validation: [...fields.validation] })
+        .catch((cause) => cause);
+
+      expect(error).toMatchObject({ code: "SENSITIVE_DATA_REJECTED", details: { reason } });
+      expect(JSON.stringify([error, error.message, error.details])).not.toContain(text.slice(-12));
+      expect(claims.assertOwner).not.toHaveBeenCalled();
+      expect(worktrees.inspect).not.toHaveBeenCalled();
+    },
+  );
+
+  it("names the first refused field when several hold protected text", async () => {
+    const { tasks } = await taskFixture();
+
+    await expect(tasks.finish({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      status: "completed",
+      validation: ["tests pass", "ran /usr/bin/git", "read /dev/null"],
+      outcome: "done",
+    })).rejects.toMatchObject({ code: "SENSITIVE_DATA_REJECTED", details: { reason: "field_validation_2" } });
+  });
+
+  it("names the finish field that holds the trusted source-checkout path", async () => {
+    const { tasks, worktrees, claims } = await taskFixture();
+    // A letter before the slash keeps the path past the general check, so only
+    // the check bound to this Task's Repository root can refuse it.
+    const error = await tasks.finish({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      status: "abandoned",
+      validation: ["tests pass", `copied from x${startInput.repository_path}`],
+    }).catch((cause) => cause);
+
+    expect(worktrees.inspect).toHaveBeenCalled();
+    expect(error).toMatchObject({ code: "SENSITIVE_DATA_REJECTED", details: { reason: "field_validation_2" } });
+    expect(JSON.stringify([error, error.message, error.details])).not.toContain(startInput.repository_path);
+    expect(claims.finishClaim).not.toHaveBeenCalled();
+  });
+
+  it.each(refusedText)("names the completion evidence field that holds %s", async (_kind, text, environment) => {
+    const { tasks, claims } = await taskFixture(createSensitiveDataPolicy(environment));
+
+    const error = await tasks.markCompletionReady({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      integration_validation: ["tests pass", text],
+      child_dispositions: [],
+    }).catch((cause) => cause);
+
+    expect(error).toMatchObject({ code: "SENSITIVE_DATA_REJECTED", details: { reason: "field_integration_validation_2" } });
+    expect(JSON.stringify([error, error.message, error.details])).not.toContain(text.slice(-12));
+    expect(claims.markCompletionReady).not.toHaveBeenCalled();
+  });
+
+  it("keeps the oversized-content error free of a field name", async () => {
+    const { tasks } = await taskFixture();
+
+    const error = await tasks.finish({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      status: "completed",
+      outcome: "o".repeat(300 * 1024),
+      validation: ["tests pass"],
+    }).catch((cause) => cause);
+
+    expect(error).toMatchObject({ code: "SENSITIVE_SCAN_TOO_LARGE" });
+    expect(error.details).toEqual({});
+  });
+
+  it("still scans the whole input: shared size bound, and fields that have no name of their own", async () => {
+    const { tasks, claims } = await taskFixture();
+
+    await expect(tasks.finish({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      status: "completed",
+      outcome: "done",
+      validation: Array.from({ length: 60 }, () => "v".repeat(5 * 1024)),
+    })).rejects.toMatchObject({ code: "SENSITIVE_SCAN_TOO_LARGE" });
+    const error = await tasks.markCompletionReady({
+      task_id: TASK_ID,
+      claim_id: CLAIM_ID,
+      integration_validation: ["tests pass"],
+      child_dispositions: [{ task_id: "/tmp/refused-note.log", disposition: "accepted-risk" }],
+    }).catch((cause) => cause);
+    expect(error).toMatchObject({ code: "SENSITIVE_DATA_REJECTED" });
+    expect(error.details).toEqual({});
+    expect(claims.markCompletionReady).not.toHaveBeenCalled();
+  });
+
   it("rejects protected content at the standalone Handoff builder boundary", () => {
     const secret = "unmistakably-fake-handoff-token";
     const policy = createSensitiveDataPolicy({ FAKE_API_TOKEN: secret });

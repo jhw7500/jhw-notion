@@ -35,6 +35,8 @@ import {
   type ContractActiveClaim,
   type ErrorReason,
   type FormalTask,
+  REFUSED_LIST_FIELDS,
+  REFUSED_SCALAR_FIELDS,
   type RepositoryRecord,
   RepositoryRecordSchema,
   type TaskRecord,
@@ -366,6 +368,28 @@ function assertFinishInput(input: TaskFinishInput): void {
   }
 }
 
+/** Names the first refused content field, never its text. The policies themselves stay the only judges. */
+export function assertContentFields(input: object, check: (value: unknown) => void): void {
+  const refused = (value: unknown, reason: string): void => {
+    try {
+      check(value);
+    } catch (cause) {
+      if (!(cause instanceof ControlError) || cause.code !== "SENSITIVE_DATA_REJECTED") throw cause;
+      throw new ControlError(cause.code, cause.message, { reason });
+    }
+  };
+  const fields = input as Record<string, unknown>;
+  for (const field of REFUSED_SCALAR_FIELDS) {
+    if (fields[field] !== undefined) refused(fields[field], `field_${field}`);
+  }
+  for (const field of REFUSED_LIST_FIELDS) {
+    const list = fields[field];
+    if (Array.isArray(list)) list.slice(0, 99).forEach((value, index) => refused(value, `field_${field}_${index + 1}`));
+  }
+  // The whole input keeps its shared scan bounds and covers everything not named above.
+  check(input);
+}
+
 interface HandoffGitState {
   branch: string;
   head_sha: string;
@@ -642,11 +666,17 @@ export class TaskService {
   }
 
   async markCompletionReady(input: TaskCompletionReadyInput): Promise<TaskCompletionEvidenceRecord> {
-    this.sensitiveData.assertSafe(input);
-    assertNoAbsoluteHostPaths(input);
+    this.assertContent(input);
     return this.claims.markCompletionReady(input.task_id, input.claim_id, {
       integration_validation: input.integration_validation,
       child_dispositions: input.child_dispositions,
+    });
+  }
+
+  private assertContent(input: object): void {
+    assertContentFields(input, (value) => {
+      this.sensitiveData.assertSafe(value);
+      assertNoAbsoluteHostPaths(value);
     });
   }
 
@@ -916,15 +946,15 @@ export class TaskService {
   }
 
   async finish(input: TaskFinishInput): Promise<TaskFinishResult> {
-    this.sensitiveData.assertSafe(input);
-    assertNoAbsoluteHostPaths(input);
+    this.assertContent(input);
     assertFinishInput(input);
     const active = await this.assertOwner(input.task_id, input.claim_id);
     const inspection = await this.worktrees.inspect(active);
     if (typeof inspection.repository_path !== "string") {
       throw new ControlError("WORKTREE_MAPPING_MISMATCH", "Worktree inspection lacks its trusted Repository root");
     }
-    createSensitiveDataPolicy({}, [inspection.repository_path]).assertSafe(input);
+    const repositoryPolicy = createSensitiveDataPolicy({}, [inspection.repository_path]);
+    assertContentFields(input, (value) => repositoryPolicy.assertSafe(value));
     // Inspection is a port boundary. Duplicate entries turn the dirty digest
     // into multiset evidence and can make the two-candidate retry check
     // ambiguous, so reject them before either initial generation or retry.

@@ -388,7 +388,25 @@ export const ERROR_REASONS = [
   // LOCK_CONTENDED — the independent one-time Guard request state lock.
   "guard_state_lock",
 ] as const;
-export const ErrorReasonSchema = z.enum(ERROR_REASONS);
+
+// SENSITIVE_DATA_REJECTED — the first refused content field of task finish or
+// completion-ready. A repeated flag adds its position, counted from 1.
+export const REFUSED_SCALAR_FIELDS = [
+  "outcome",
+  "source_task_revision",
+  "progress",
+  "failures",
+  "next_step",
+  "related_adr_and_evidence",
+] as const;
+export const REFUSED_LIST_FIELDS = ["validation", "integration_validation"] as const;
+const RefusedFieldReasonSchema = z.string().refine((value): value is `field_${string}` =>
+  REFUSED_SCALAR_FIELDS.some((field) => value === `field_${field}`) ||
+  REFUSED_LIST_FIELDS.some((field) =>
+    value.startsWith(`field_${field}_`) && /^[1-9][0-9]?$/.test(value.slice(`field_${field}_`.length))),
+);
+
+export const ErrorReasonSchema = z.union([z.enum(ERROR_REASONS), RefusedFieldReasonSchema]);
 export type ErrorReason = z.infer<typeof ErrorReasonSchema>;
 
 /** Stable, closed Guard policy codes. Normal denials use this schema, not exceptions. */

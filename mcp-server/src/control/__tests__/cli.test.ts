@@ -2815,6 +2815,60 @@ describe("runCli", () => {
     expect(text).not.toContain("configured-private-value");
   });
 
+  // The CLI checks the flags before any service runs, so it has to name the field
+  // itself: otherwise a protected value is refused without a reason.
+  const finishArgs = ["task", "finish", "--task", TASK_ID, "--claim", CLAIM_ID, "--status"];
+  const readyArgs = ["task", "completion-ready", "--task", TASK_ID, "--claim", CLAIM_ID];
+  it.each([
+    ["field_outcome", [...finishArgs, "completed", "--validation", "ok", "--outcome", "VALUE"]],
+    ["field_source_task_revision", [...finishArgs, "handoff", "--validation", "ok", "--source-task-revision", "VALUE"]],
+    ["field_progress", [...finishArgs, "handoff", "--validation", "ok", "--progress", "VALUE"]],
+    ["field_failures", [...finishArgs, "handoff", "--validation", "ok", "--failures", "VALUE"]],
+    ["field_next_step", [...finishArgs, "handoff", "--validation", "ok", "--next-step", "VALUE"]],
+    ["field_related_adr_and_evidence", [...finishArgs, "handoff", "--validation", "ok", "--related-adr-and-evidence", "VALUE"]],
+    ["field_validation_1", [...finishArgs, "abandoned", "--validation", "VALUE"]],
+    ["field_validation_2", [...finishArgs, "abandoned", "--validation", "ok", "--validation", "VALUE"]],
+    ["field_validation_2", [...finishArgs, "abandoned", "--validation", " ", "--validation", "ok", "--validation", "VALUE"]],
+    ["field_integration_validation_2", [...readyArgs, "--integration-validation", "ok", "--integration-validation", "VALUE"]],
+  ])("names %s when a protected value reaches the CLI", async (reason, argv) => {
+    const finish = vi.fn();
+    const markCompletionReady = vi.fn();
+    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-field-"));
+    const secret = "configured-private-value";
+    const dependencies = makeCliDependencies({ stateDir, env: { GH_TOKEN: secret } });
+
+    const result = await runCli(argv.map((entry) => entry.replace("VALUE", `has ${secret} inside`)), {
+      ...dependencies,
+      taskService: { ...dependencies.taskService, finish, markCompletionReady } as unknown as CliDependencies["taskService"],
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stderr)).toEqual({ error: { code: "SENSITIVE_DATA_REJECTED", reason } });
+    const text = await readFile(join(stateDir, "pilot-journal.jsonl"), "utf8");
+    expect(JSON.parse(text)).toMatchObject({ ok: false, error_code: "SENSITIVE_DATA_REJECTED", error_reason: reason });
+    expect(text + result.stdout + result.stderr).not.toContain(secret);
+    expect(finish).not.toHaveBeenCalled();
+    expect(markCompletionReady).not.toHaveBeenCalled();
+  });
+
+  it("names the field that holds the operator's state directory", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-state-"));
+    const result = await runCli([...finishArgs, "abandoned", "--validation", "ok", "--validation", `see ${stateDir}/a`],
+      makeCliDependencies({ stateDir }));
+
+    expect(JSON.parse(result.stderr)).toEqual({ error: { code: "SENSITIVE_DATA_REJECTED", reason: "field_validation_2" } });
+    expect(result.stderr).not.toContain(stateDir);
+  });
+
+  it("keeps a protected value in a coordinate flag free of a field name", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-coordinate-"));
+    const result = await runCli([
+      "task", "finish", "--task", "configured-private-value", "--claim", CLAIM_ID, "--status", "abandoned", "--validation", "ok",
+    ], makeCliDependencies({ stateDir, env: { GH_TOKEN: "configured-private-value" } }));
+
+    expect(JSON.parse(result.stderr)).toEqual({ error: { code: "SENSITIVE_DATA_REJECTED" } });
+  });
+
   it("keeps lock failure precedence without journaling unparsed Task coordinates", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-lock-journal-"));
     const result = await runCli([
