@@ -7571,7 +7571,7 @@ async function main() {
     const invalidReviewer = await run(baseState(), budgetProbe("codex", 9701, 1));
     assert.match(invalidReviewer.stdout, /^rc=2 decision= action=$/m);
 
-    const providerTmp = await mkdtemp(join(tmpdir(), "jhw-pr-provider-test-"));
+    const providerTmp = await mkdtemp(join(tempRoot, "provider-"));
     // Round state the #200 exclusion path reads: this round's plan.
     const roundPlan = (expected) => [
       `ROUND_EXPECTED_REVIEWERS=$'${expected}'; ROUND_PLANNED_REVIEWERS="$ROUND_EXPECTED_REVIEWERS"`,

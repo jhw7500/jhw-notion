@@ -1,4 +1,5 @@
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdtempSync } from "node:fs";
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createCliDependencies, controlErrorResult, requiresMutationLock, runCli, type CliDependencies } from "../cli.js";
 import type { ContractAuthorityPort } from "../contract-authority.js";
@@ -23,6 +24,19 @@ const CLAIM_ID = "clm-0198e748-3a00-7000-8000-000000000002";
 const CHILD_TASK_ID = "tsk-0198e748-3a00-7000-8000-000000000003";
 const PROJECT_ID = "prj-control";
 const REPO_ID = "repo-control";
+
+const temporaryDirectories: string[] = [];
+
+/** Creates a private directory that is removed after the test that asked for it. */
+function temporaryDirectory(prefix: string): string {
+  const directory = mkdtempSync(join(tmpdir(), prefix));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
 
 function currentStatusArgs(): string[] {
   return [
@@ -367,7 +381,7 @@ function makeCliDependencies(overrides: Overrides = {}): CliDependencies {
   };
 
   return {
-    stateDir: overrides.stateDir ?? join(tmpdir(), "jhw-control-cli-state"),
+    stateDir: overrides.stateDir ?? temporaryDirectory("jhw-control-cli-state-"),
     env: overrides.env ?? {},
     now: () => new Date("2026-08-13T00:00:00.000Z"),
     taskService,
@@ -509,7 +523,7 @@ async function task3CodexHome(
   corePath: string;
   foreignLauncherTarget?: string;
 }> {
-  const home = await mkdtemp(join(tmpdir(), `jhw-hook-preflight-${hooks}-`));
+  const home = temporaryDirectory(`jhw-hook-preflight-${hooks}-`);
   const hooksPath = join(home, ".codex", "hooks.json");
   const launcherPath = join(home, ".local", "bin", "jhw-control-hook");
   const repositoryRoot = join(home, "repository");
@@ -1440,7 +1454,7 @@ describe("runCli", () => {
   // only diagnosis a Claim conflict gives anyone, and redaction that reached
   // them would leave the operator with a code and nothing to act on.
   it("returns stable JSON and exit code 4 for a Claim conflict", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-conflict-"));
+    const stateDir = temporaryDirectory("jhw-cli-conflict-");
     const conflictingClaim = {
       task_id: TASK_ID,
       claim_id: CLAIM_ID,
@@ -1596,7 +1610,7 @@ describe("runCli", () => {
   });
 
   it("emits the schema-pinned reason for a Handoff retry conflict and journals it", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-reason-"));
+    const stateDir = temporaryDirectory("jhw-cli-reason-");
     const result = await runCli([
       "task", "finish", "--task", TASK_ID, "--claim", CLAIM_ID, "--status", "handoff", "--validation", "npm test: pass",
     ], makeCliDependencies({
@@ -1777,7 +1791,7 @@ describe("runCli", () => {
   });
 
   it("journals the emitted COMMAND_FAILED diagnostic summary", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-command-failed-"));
+    const stateDir = temporaryDirectory("jhw-cli-command-failed-");
     const privatePaths = [
       String.raw`\\build-host\private\repository`,
       String.raw`\\?\C:\private\repository`,
@@ -1817,7 +1831,7 @@ describe("runCli", () => {
   });
 
   it("keeps the escaped COMMAND_FAILED journal row within the 4 KiB line limit", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-command-failed-escaping-"));
+    const stateDir = temporaryDirectory("jhw-cli-command-failed-escaping-");
     const result = await runCli(["portfolio", "status"], makeCliDependencies({
       stateDir,
       portfolio: {
@@ -1884,7 +1898,7 @@ describe("runCli", () => {
   });
 
   it("never writes tokens to output or the measurement journal", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-"));
+    const stateDir = temporaryDirectory("jhw-cli-");
     const result = await runCli(["portfolio", "status"], makeCliDependencies({
       stateDir,
       env: { GH_PROJECT_TOKEN: "secret-token" },
@@ -2036,7 +2050,7 @@ describe("runCli", () => {
   });
 
   it("starts a formal task without echoing its repository path or issue input", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-"));
+    const stateDir = temporaryDirectory("jhw-cli-");
     const dependencies = makeCliDependencies({ stateDir });
 
     const result = await runCli(formalStartArgs(), dependencies);
@@ -2064,7 +2078,7 @@ describe("runCli", () => {
   });
 
   it("composes Catalog board contracts with the production BoardService authority port", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-authority-"));
+    const stateDir = temporaryDirectory("jhw-cli-authority-");
     const dependencies = createCliDependencies({
       HOME: stateDir,
       JHW_REGISTRY_DIR: join(stateDir, "registry"),
@@ -2619,7 +2633,7 @@ describe("runCli", () => {
   });
 
   it("maps immediate contention to exit 75 and appends one complete journal event per concurrent command", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-contention-"));
+    const stateDir = temporaryDirectory("jhw-cli-contention-");
     const mutationLock = new MutationLock(lockConfig(stateDir), {}, immediateContentionRuntime());
     const dependencies = makeCliDependencies({ stateDir, mutationLock });
     const args = registerArgs();
@@ -2670,7 +2684,7 @@ describe("runCli", () => {
   });
 
   it("records active work minutes without writing validation text to the journal", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-"));
+    const stateDir = temporaryDirectory("jhw-cli-");
     const dependencies = makeCliDependencies({ stateDir });
     const validation = "validation must not enter journal";
 
@@ -2697,7 +2711,7 @@ describe("runCli", () => {
   });
 
   it("retains active-work minutes in the journal when finish fails after parsing", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-"));
+    const stateDir = temporaryDirectory("jhw-cli-");
     const result = await runCli([
       "task", "finish",
       "--task", TASK_ID,
@@ -2759,7 +2773,7 @@ describe("runCli", () => {
       "--issue-url", "https://github.com/example/control/issues/1",
     ], false],
   ] as const)("retains parsed failure journal coordinates for %s", async (_name, port, method, args, hasClaim) => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-failure-journal-"));
+    const stateDir = temporaryDirectory("jhw-cli-failure-journal-");
     const result = await runCli([...args], makeCliDependencies({
       stateDir,
       [port]: { [method]: async () => { throw new ControlError("REMOTE_DIVERGED", "private-error-text"); } },
@@ -2792,7 +2806,7 @@ describe("runCli", () => {
     ["duplicate task", ["--task", TASK_ID]],
     ["invalid claim", ["--claim", "not-a-claim"]],
   ] as const)("does not journal rejected Task arguments: %s", async (_name, extra) => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-rejected-journal-"));
+    const stateDir = temporaryDirectory("jhw-cli-rejected-journal-");
     const result = await runCli(["task", "status", "--task", TASK_ID, ...extra], makeCliDependencies({ stateDir }));
 
     expect(result.exitCode).toBe(2);
@@ -2800,7 +2814,7 @@ describe("runCli", () => {
   });
 
   it("does not retain journal coordinates before sensitive-data validation", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-sensitive-journal-"));
+    const stateDir = temporaryDirectory("jhw-cli-sensitive-journal-");
     const result = await runCli([
       "task", "recover", "--task", TASK_ID, "--expect", CLAIM_ID,
       "--action", "takeover", "--origin-adapter", "codex", "--session", "configured-private-value",
@@ -2833,7 +2847,7 @@ describe("runCli", () => {
   ])("names %s when a protected value reaches the CLI", async (reason, argv) => {
     const finish = vi.fn();
     const markCompletionReady = vi.fn();
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-field-"));
+    const stateDir = temporaryDirectory("jhw-cli-refused-field-");
     const secret = "configured-private-value";
     const dependencies = makeCliDependencies({ stateDir, env: { GH_TOKEN: secret } });
 
@@ -2852,7 +2866,7 @@ describe("runCli", () => {
   });
 
   it("names the field that holds the operator's state directory", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-state-"));
+    const stateDir = temporaryDirectory("jhw-cli-refused-state-");
     const result = await runCli([...finishArgs, "abandoned", "--validation", "ok", "--validation", `see ${stateDir}/a`],
       makeCliDependencies({ stateDir }));
 
@@ -2861,7 +2875,7 @@ describe("runCli", () => {
   });
 
   it("keeps a protected value in a coordinate flag free of a field name", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-refused-coordinate-"));
+    const stateDir = temporaryDirectory("jhw-cli-refused-coordinate-");
     const result = await runCli([
       "task", "finish", "--task", "configured-private-value", "--claim", CLAIM_ID, "--status", "abandoned", "--validation", "ok",
     ], makeCliDependencies({ stateDir, env: { GH_TOKEN: "configured-private-value" } }));
@@ -2870,7 +2884,7 @@ describe("runCli", () => {
   });
 
   it("keeps lock failure precedence without journaling unparsed Task coordinates", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-lock-journal-"));
+    const stateDir = temporaryDirectory("jhw-cli-lock-journal-");
     const result = await runCli([
       "task", "recover", "--task", TASK_ID, "--expect", CLAIM_ID, "--action", "cleanup",
     ], makeCliDependencies({
@@ -3744,7 +3758,7 @@ describe("runCli", () => {
     makeWritable,
   ) => {
     const fixture = await task3ClaudeHome();
-    const outsideCwd = await mkdtemp(join(tmpdir(), "jhw-claude-probe-cwd-"));
+    const outsideCwd = temporaryDirectory("jhw-claude-probe-cwd-");
     await makeWritable(fixture);
     const cwd = vi.spyOn(process, "cwd").mockReturnValue(outsideCwd);
     const runtime = task3ClaudeRuntime();
@@ -4504,7 +4518,7 @@ describe("runCli", () => {
   });
 
   it("reports safe uninitialized state and never creates request or digest-key files", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-guard-status-uninitialized-"));
+    const stateDir = temporaryDirectory("jhw-guard-status-uninitialized-");
     const before = await stat(stateDir);
     const result = await runCli(["guard", "status"], makeCliDependencies({
       stateDir,
@@ -4527,7 +4541,7 @@ describe("runCli", () => {
   });
 
   it("counts an expired-by-clock persisted PENDING snapshot without cleanup or byte/mtime changes", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-guard-status-persisted-"));
+    const stateDir = temporaryDirectory("jhw-guard-status-persisted-");
     const statePath = join(stateDir, "guard-requests.yaml");
     const keyPath = join(stateDir, "guard-digest.key");
     await writeFile(statePath, JSON.stringify({ version: 1, requests: [guardRequest("PENDING", 1)] }), { mode: 0o600 });
@@ -4554,7 +4568,7 @@ describe("runCli", () => {
   });
 
   it("keeps corrupt Guard state byte-for-byte untouched, status available, and preflight fail-closed", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-guard-status-corrupt-"));
+    const stateDir = temporaryDirectory("jhw-guard-status-corrupt-");
     const statePath = join(stateDir, "guard-requests.yaml");
     const raw = '{"raw_operation":"secret-token /private/worktree --force"}';
     await writeFile(statePath, raw, { mode: 0o600 });
@@ -4594,7 +4608,7 @@ describe("runCli", () => {
 
   it("reports digest-key ready, missing, or unsafe without creation or repair", async () => {
     for (const scenario of ["ready", "missing", "unsafe"] as const) {
-      const stateDir = await mkdtemp(join(tmpdir(), `jhw-guard-key-${scenario}-`));
+      const stateDir = temporaryDirectory(`jhw-guard-key-${scenario}-`);
       const keyPath = join(stateDir, "guard-digest.key");
       if (scenario !== "missing") {
         await writeFile(keyPath, Buffer.alloc(32, 0x73), { mode: 0o600 });
@@ -4696,7 +4710,7 @@ describe("runCli", () => {
   });
 
   it("keeps concurrent read-only journal events as complete redacted lines", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "jhw-cli-"));
+    const stateDir = temporaryDirectory("jhw-cli-");
     const dependencies = makeCliDependencies({
       stateDir,
       env: { GH_PROJECT_TOKEN: "journal-token" },
@@ -4772,6 +4786,7 @@ describe("managed deployment hook trust", () => {
     const source = resolve(import.meta.dirname, "../../../..");
     const store = await import(pathToFileURL(join(source, "scripts/runtime-store.mjs")).href);
     const entry = await import(pathToFileURL(join(source, "scripts/runtime-entry.mjs")).href);
+    const cleanup = await import(pathToFileURL(join(source, "scripts/test-support/runtime-fixture-cleanup.mjs")).href);
     for (const name of ["runtime-entry.mjs", "runtime-safety.mjs", "runtime-store.mjs", "jhw-runtime-entry", "jhw-runtime-control", "jhw-runtime-hook"]) {
       await writeFile(join(root, "scripts", name), await readFile(join(source, "scripts", name)), {mode: name.startsWith("jhw-") ? 0o755 : 0o644});
       await chmod(join(root, "scripts", name), name.startsWith("jhw-") ? 0o755 : 0o644);
@@ -4804,6 +4819,10 @@ describe("managed deployment hook trust", () => {
         expect((await inspect()).enforced).toBe(false);await writeFile(target,bytes);
       }
       expect((await inspect()).enforced).toBe(true);
-    } finally {cwd.mockRestore();}
+    } finally {
+      cwd.mockRestore();
+      // A prepared release keeps its skill directories read-only.
+      cleanup.makeRuntimeFixtureRemovable(fixture.home, { repositories: ["repository"] });
+    }
   });
 });
