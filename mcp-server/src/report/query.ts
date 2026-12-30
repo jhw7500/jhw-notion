@@ -71,10 +71,11 @@ export async function queryReportItems(
 
     const filters: any[] = [];
     if (dateProp) {
-      filters.push({
-        property: dateProp,
-        date: { on_or_after: opts.start, on_or_before: opts.end },
-      });
+      // Notion은 연산자가 둘 이상인 date 조건을 거부하므로 범위의 양 끝을 나눠 보낸다 (#413).
+      filters.push(
+        { property: dateProp, date: { on_or_after: opts.start } },
+        { property: dateProp, date: { on_or_before: opts.end } }
+      );
     }
     if (hasReport && baseReports.length > 0) {
       filters.push({
