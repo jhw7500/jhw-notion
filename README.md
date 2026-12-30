@@ -311,9 +311,10 @@ consumer를 정지한 뒤 일반 `--activate`, `--migrate-codex-config`, `--refr
 v2 pair와 router를 직접 게시하므로 이 v1 이행 순서를 적용하지 않는다.
 
 current와 후보의 MCP를 각각 초기화하고
-tools/list를 확인해 protocol·capabilities 및 기존 tool의 input/output schema·annotations·
+tools/list를 확인해 protocol·capabilities 및 기존 tool의 input/output schema·
 execution·_meta와 기타 동작 필드가 같은지도 검사한다. title·description·icons는 표시
-metadata로 보고 계약 비교에서 제외한다. MCP 형식 검증을 통과한 새 tool 추가는 허용한다.
+metadata이고 annotations는 호출 방법과 결과를 바꾸지 않는 안내이므로 계약 비교에서
+제외한다. MCP 형식 검증을 통과한 새 tool 추가는 허용한다.
 구현의 의미적 호환성까지 이 검사로 증명하지는 않으므로 후보 자체의 제품 시험은 계속 필요하다.
 
 공존 전환은 candidate 검증과 MCP 계약 비교를 publication lock 밖에서 마친다. 그 뒤 짧은
