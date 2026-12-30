@@ -1495,6 +1495,25 @@ for(const [label,extension] of [
   await assert.rejects(compatible(f,candidate.releaseId),{code:'DEPLOY_COMPATIBILITY_MISMATCH'});
   assert.deepEqual(readActivation({repositoryRoot:f.root}),previous);
 });
+// Annotations are hints about a tool. They change neither how it is called nor what it returns.
+for(const [label,before,after] of [
+  ['added',undefined,{readOnlyHint:true}],
+  ['changed',{title:'Search',readOnlyHint:true},{title:'Find',readOnlyHint:false,destructiveHint:true}],
+  ['removed',{readOnlyHint:true},undefined],
+])test('v2 candidate with '+label+' annotations on an existing tool passes status and activation',async t=>{
+  const f=await v2Fixture(t);
+  const release=async(annotations,generation)=>{
+    f.configureMcp({tools:[{name:'fixture',inputSchema:{type:'object'},...(annotations?{annotations}:{})}]});
+    write(f.root,'mcp-server/src/index.ts','export const generation="'+generation+'";');
+    return f.prepare();
+  };
+  if(before)await compatible(f,(await release(before,'annotations-before')).releaseId);
+  const candidate=await release(after,'annotations-after');
+  const status=await runDeployment({repositoryRoot:f.root,home:f.home,procRoot:f.procRoot,argv:['--status',candidate.releaseId]});
+  assert.deepEqual(status.candidate,{releaseId:candidate.releaseId,activationMode:'compatible',mcpContractVerified:true});
+  assert.equal((await compatible(f,candidate.releaseId)).code,'DEPLOY_COMPATIBLE_ACTIVATED');
+  assert.equal(readActivation({repositoryRoot:f.root}).releaseId,candidate.releaseId);
+});
 test('MCP rich tool addition preserves existing invocation contracts',async t=>{
   const f=await fixture(t);
   f.configureMcp({tools:[

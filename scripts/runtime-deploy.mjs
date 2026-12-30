@@ -685,7 +685,7 @@ function mcpContract(value) {
   const tools=new Map();
   for(const tool of value.tools) {
     if(!validMcpTool(tool)||tools.has(tool.name)) fail('DEPLOY_VALIDATION_FAILED');
-    const contract=Object.fromEntries(Object.entries(tool).filter(([key])=>!['name','title','description','icons'].includes(key)));
+    const contract=Object.fromEntries(Object.entries(tool).filter(([key])=>!['name','title','description','icons','annotations'].includes(key)));
     tools.set(tool.name,JSON.stringify(normalize(contract)));
   }
   return {protocol:value.protocolVersion,capabilities:JSON.stringify(normalize(value.capabilities)),tools};
