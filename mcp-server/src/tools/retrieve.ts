@@ -8,6 +8,7 @@ import { type DatabaseName } from "../config.js";
 import { dbNameFromParent } from "../schema.js";
 import { callNotion } from "../notion/api.js";
 import { resolveProjectId } from "../notion/resolve-project.js";
+import { READ_ONLY } from "./annotations.js";
 
 const RETRIEVE_DBS: DatabaseName[] = ["decisionLog", "knowledgeBase", "references"];
 const SEARCH_PAGE_SIZE = 20;
@@ -61,6 +62,7 @@ export function registerRetrieve(server: McpServer) {
     "jhw_retrieve",
     "주제 키워드로 관련 결정·지식·문서를 본문 스니펫까지 조회 (on-demand 참고용)",
     RetrieveInput.shape,
+    READ_ONLY,
     async ({ topic, project, limit }) => {
       const lim = limit ?? 8;
       const notion = getNotionClient();
