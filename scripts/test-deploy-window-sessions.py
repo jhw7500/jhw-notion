@@ -20,6 +20,8 @@ import unittest
 DRIVER = Path(__file__).with_name("jhw-deploy.sh").read_text()
 HELPER = DRIVER.split("read -r -d '' HELPER <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
 STALE_FUNCTION = "find_stale_creating() {" + DRIVER.split("find_stale_creating() {", 1)[1].split("\n}", 1)[0] + "\n}"
+SHOW_BOARDS = "show_boards() {" + DRIVER.split("\nshow_boards() {", 1)[1].split("\n}", 1)[0] + "\n}"
+CONSUMER_STEP = "consumer_step() {" + DRIVER.split("\nconsumer_step() {", 1)[1].split("\n}", 1)[0] + "\n}"
 INSPECT_FUNCTION = "inspect_v2() {" + DRIVER.split("inspect_v2() {", 1)[1].split("\n}", 1)[0] + "\n}"
 
 
@@ -139,6 +141,70 @@ class DeploymentSessions(unittest.TestCase):
                         runner.kill()
         finally:
             os.close(slave)
+
+    def stop_prompt(self, child, state, check_only="0"):
+        """Runs the real consumer step up to the approval, which is declined, and returns what the operator sees."""
+        script = "\n".join((SHOW_BOARDS, CONSUMER_STEP, """
+helper() { if [ "$1" = signal ]; then cat >/dev/null; echo "[approval]"; return 3; fi; "$PYTHON" -c "$HELPER" "$@"; }
+installer_consumers() { printf '%s\\n' "$ROW"; }
+header() { :; }
+show() { printf '%s\\n' "$1"; }
+stop() { echo "$1"; exit "$2"; }
+consumer_step"""))
+        directory = self.checkout / "state"
+        directory.mkdir(exist_ok=True)
+        (directory / "boards.yaml").unlink(missing_ok=True)
+        if state is not None:
+            (directory / "boards.yaml").write_text(state if isinstance(state, str) else json.dumps({"version": 1, "boards": state}))
+        run = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=20, start_new_session=True,
+            env={**os.environ, "HELPER": HELPER, "PYTHON": sys.executable, "CHECK_ONLY": check_only, "TZ": "Asia/Seoul",
+                 "JHW_CONTROL_STATE_DIR": str(directory), "ROW": f"{child.pid}\tmanaged\t{self.start_time(child)}"},
+        )
+        self.assertEqual(run.returncode, 0 if check_only == "1" else 3, run.stderr)
+        self.assertIsNone(child.poll())
+        return run.stdout
+
+    def holder(self, child, **changes):
+        return {"pid": child.pid, "pid_start_time": self.start_time(child),
+                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                "purpose": "overnight soak", "granted_until": "2026-12-30T04:14:43.034Z", **changes}
+
+    def test_held_boards_are_shown_before_the_approval(self):
+        child = self.child()
+        held = {"wlan": {"holders": [self.holder(child)]}, "pim": {"holders": []}}
+        for check_only in ("0", "1"):
+            shown = self.stop_prompt(child, held, check_only)
+            self.assertIn("보드 wlan: overnight soak (예약 12-30 13:14까지)", shown)
+            self.assertIn(f"⚠ 종료 대상입니다(PID {child.pid})", shown)
+            self.assertNotIn("보드 pim", shown)
+            if check_only == "0":
+                self.assertLess(shown.index("⚠"), shown.index("[approval]"))
+
+    def test_only_the_recorded_process_is_called_a_target(self):
+        child, other = self.child(), self.child()
+        start = self.start_time(child)
+        for case, changes in (("pid-reused", {"pid_start_time": str(int(start) + 1)}), ("older-boot", {"boot_id": "older-boot"}),
+                              ("not-listed", {"pid": other.pid, "pid_start_time": self.start_time(other)})):
+            with self.subTest(case=case):
+                holder = self.holder(child, **changes)
+                shown = self.stop_prompt(child, {"wlan": {"holders": [holder]}})
+                self.assertIn(f"종료 대상에는 없습니다(PID {holder['pid']})", shown)
+                self.assertNotIn("⚠", shown)
+        untracked = self.holder(child, pid=None, pid_start_time=None, boot_id=None, purpose="night\x1b[2Jrun\nnext")
+        shown = self.stop_prompt(child, {"pim": {"holders": [untracked]}})
+        self.assertIn("보드 pim: night?[2Jrun?next", shown)
+        self.assertIn("프로세스가 적혀 있지 않습니다", shown)
+        self.assertNotIn("⚠", shown)
+
+    def test_missing_board_records_do_not_stop_the_deployment(self):
+        child = self.child()
+        for state, expected in (({"wlan": {"holders": []}}, "잡혀 있는 보드가 없습니다"), (None, "보드 예약 파일이 없습니다"),
+                                ("{broken", "보드 예약을 확인하지 못했습니다"), ({"wlan": {}}, "보드 예약을 확인하지 못했습니다")):
+            with self.subTest(state=state):
+                shown = self.stop_prompt(child, state)
+                self.assertIn(expected, shown)
+                self.assertIn("[approval]", shown)
 
     def test_owner_record_is_diagnostic_only(self):
         child = self.child()
