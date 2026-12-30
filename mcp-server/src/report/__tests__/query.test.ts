@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { queryReportItems } from "../query.js";
 import { createMockNotionClient } from "../../__tests__/helpers/mock-notion.js";
+import type { DatabaseName } from "../../config.js";
 
 function pageWithDate(id: string, date: string, report: string, title = "test") {
   return {
@@ -18,6 +19,49 @@ function pageWithDate(id: string, date: string, report: string, title = "test") 
     last_edited_time: `${date}T00:00:00.000Z`,
   };
 }
+
+// Notion은 연산자가 둘 이상인 date 조건을 거부한다. 범위의 양 끝은 각각 별도 조건이어야 한다 (#413).
+describe("queryReportItems — 서버에 보내는 조회 조건", () => {
+  async function filterFor(db: DatabaseName) {
+    const notion = createMockNotionClient();
+    notion.dataSources.query.mockResolvedValue({ results: [], next_cursor: null });
+    await queryReportItems(notion as any, {
+      start: "2026-12-23",
+      end: "2026-12-30",
+      reports: ["etc", "pim-app"],
+      dbs: [db],
+    });
+    expect(notion.dataSources.query).toHaveBeenCalledTimes(1);
+    return notion.dataSources.query.mock.calls[0][0].filter;
+  }
+  const byReport = {
+    or: [
+      { property: "report", select: { equals: "etc" } },
+      { property: "report", select: { equals: "pim-app" } },
+    ],
+  };
+
+  it.each([
+    ["projects", "start_date"],
+    ["decisionLog", "date"],
+    ["knowledgeBase", "date"],
+  ] as const)("%s: 시작일과 종료일을 연산자가 하나인 조건으로 나눠 보낸다", async (db, property) => {
+    expect(await filterFor(db)).toEqual({
+      and: [
+        { property, date: { on_or_after: "2026-12-23" } },
+        { property, date: { on_or_before: "2026-12-30" } },
+        byReport,
+      ],
+    });
+  });
+
+  it.each(["preferences", "references"] as const)(
+    "%s: 날짜 속성이 없으면 report 조건만 보낸다",
+    async (db) => {
+      expect(await filterFor(db)).toEqual(byReport);
+    }
+  );
+});
 
 describe("queryReportItems — memory-side date filter (regression for bug 2026-05-08)", () => {
   let notion: ReturnType<typeof createMockNotionClient>;

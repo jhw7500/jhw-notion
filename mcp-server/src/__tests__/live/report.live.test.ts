@@ -26,10 +26,8 @@ describe.skipIf(!guard.enabled)(
           data_source_id: config.dataSources.decisionLog,
           filter: {
             and: [
-              {
-                property: "date",
-                date: { on_or_after: FUTURE_START, on_or_before: FUTURE_END },
-              },
+              { property: "date", date: { on_or_after: FUTURE_START } },
+              { property: "date", date: { on_or_before: FUTURE_END } },
             ],
           },
           page_size: 100,
@@ -56,10 +54,8 @@ describe.skipIf(!guard.enabled)(
           data_source_id: config.dataSources.knowledgeBase,
           filter: {
             and: [
-              {
-                property: "date",
-                date: { on_or_after: PAST, on_or_before: PAST },
-              },
+              { property: "date", date: { on_or_after: PAST } },
+              { property: "date", date: { on_or_before: PAST } },
             ],
           },
           page_size: 100,

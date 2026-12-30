@@ -132,13 +132,14 @@ describe("queryReportItems", () => {
     expect(mockClient.dataSources.query).toHaveBeenCalledTimes(1);
     const call = mockClient.dataSources.query.mock.calls[0][0];
     expect(call.data_source_id).toBeDefined();
-    // filter는 and([date, or(report)])
+    // filter는 and([date 시작, date 끝, or(report)])
     const filter = call.filter;
     expect(filter.and).toBeDefined();
     expect(filter.and[0].property).toBe("date");
-    expect(filter.and[0].date.on_or_after).toBe("2026-04-01");
-    expect(filter.and[1].or[0].property).toBe("report");
-    expect(filter.and[1].or[0].select.equals).toBe("wlan-driver");
+    expect(filter.and[0].date).toEqual({ on_or_after: "2026-04-01" });
+    expect(filter.and[1].date).toEqual({ on_or_before: "2026-04-30" });
+    expect(filter.and[2].or[0].property).toBe("report");
+    expect(filter.and[2].or[0].select.equals).toBe("wlan-driver");
   });
 
   it("결과를 ReportItem 형태로 변환", async () => {
@@ -186,7 +187,7 @@ describe("queryReportItems", () => {
     });
 
     const call = mockClient.dataSources.query.mock.calls[0][0];
-    const reportOptions = call.filter.and[1].or.map(
+    const reportOptions = call.filter.and[2].or.map(
       (f: any) => f.select.equals
     );
     expect(reportOptions).not.toContain("none");
@@ -204,7 +205,7 @@ describe("queryReportItems", () => {
     });
 
     const call = mockClient.dataSources.query.mock.calls[0][0];
-    const reportOptions = call.filter.and[1].or.map(
+    const reportOptions = call.filter.and[2].or.map(
       (f: any) => f.select.equals
     );
     expect(reportOptions).toContain("none");
