@@ -19,7 +19,7 @@ import unittest
 
 DRIVER = Path(__file__).with_name("jhw-deploy.sh").read_text()
 HELPER = DRIVER.split("read -r -d '' HELPER <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-STALE_FUNCTION = "find_stale_creating() {" + DRIVER.split("find_stale_creating() {", 1)[1].split("\n}", 1)[0] + "\n}"
+STALE_FUNCTION = "find_interrupted() {" + DRIVER.split("find_interrupted() {", 1)[1].split("\n}", 1)[0] + "\n}"
 SHOW_BOARDS = "show_boards() {" + DRIVER.split("\nshow_boards() {", 1)[1].split("\n}", 1)[0] + "\n}"
 CONSUMER_STEP = "consumer_step() {" + DRIVER.split("\nconsumer_step() {", 1)[1].split("\n}", 1)[0] + "\n}"
 INSPECT_FUNCTION = "inspect_v2() {" + DRIVER.split("inspect_v2() {", 1)[1].split("\n}", 1)[0] + "\n}"
@@ -316,9 +316,26 @@ export function inspectSessionBindingsV2() {
                                   (recent, "생긴 지 10분이 지나지 않음")):
             self.assertIn(reason, rows["sessions/" + directory.name][1])
 
+    def test_interrupted_retirement_candidates(self):
+        def retired(index, *files):
+            directory = self.sessions / (".retired.s-" + str(index) * 32 + "." + "f" * 32)
+            directory.mkdir(mode=0o700)
+            for name in files:
+                (directory / name).touch(mode=0o600)
+            os.utime(directory, (time.time() - 1200,) * 2)
+            return directory
+
+        retired(1)
+        retired(2, "lease")
+        retired(3, "lease", "manifest.json")  # still complete, so the scan judges it
+        self.child(retired(4, "lease") / "lease")
+        os.utime(retired(5))
+        self.assertEqual([(row.split()[0], row.split()[1].split("-")[1][0]) for row in self.candidates()],
+                         [("ok", "1"), ("ok", "2"), ("no", "4"), ("no", "5")])
+
     def candidates(self, **env):
         return subprocess.check_output(
-            ["bash", "-c", STALE_FUNCTION + "\nfind_stale_creating"],
+            ["bash", "-c", STALE_FUNCTION + "\nfind_interrupted"],
             env={**os.environ, "A": str(self.checkout), **env}, text=True,
         ).splitlines()
 
@@ -346,7 +363,7 @@ export function inspectSessionBindingsV2() {
         tools.mkdir()
         (tools / "fuser").write_text(f"#!/bin/sh\ntouch '{self.checkout}/started'\nexec sleep 20\n")
         (tools / "fuser").chmod(0o755)
-        with subprocess.Popen(["bash", "-c", STALE_FUNCTION + "\nfind_stale_creating"], text=True, stdout=subprocess.PIPE,
+        with subprocess.Popen(["bash", "-c", STALE_FUNCTION + "\nfind_interrupted"], text=True, stdout=subprocess.PIPE,
                               env={**os.environ, "A": str(self.checkout), "PATH": f"{tools}:{os.environ['PATH']}"}) as search:
             while not (self.checkout / "started").exists():
                 self.assertIsNone(search.poll())
@@ -441,7 +458,8 @@ session_step
         root = self.sessions.parent
         dest = self.checkout / "evidence"
         dest.mkdir(mode=0o700)
-        for number, case in enumerate(("unchanged", "replaced", "lease-open", "manifest", "index-held", "invocation")):
+        for number, case in enumerate(("unchanged", "replaced", "lease-open", "manifest", "index-held", "invocation",
+                                       "retired", "retired-empty")):
             with self.subTest(case=case), ExitStack() as stack:
                 if case == "invocation":
                     group = "b-" + "1" * 64
@@ -451,11 +469,14 @@ session_step
                     indexes.mkdir()
                     (indexes / (group + ".lock")).touch(mode=0o600)
                     record = parent / (".creating.i-" + "1" * 32)
+                elif case.startswith("retired"):
+                    record = self.sessions / (".retired.s-" + str(number) * 32 + "." + "f" * 32)
                 else:
                     record = self.sessions / (".creating.s-" + str(number) * 32)
                 record.mkdir(mode=0o700)
                 lease = record / "lease"
-                lease.touch(mode=0o600)
+                if case != "retired-empty":
+                    lease.touch(mode=0o600)
                 old = time.time() - 1200
                 os.utime(record, (old, old))
                 command = [sys.executable, self.quarantine, root, record.relative_to(root)]
@@ -474,9 +495,9 @@ session_step
                     fcntl.flock(fd, fcntl.LOCK_EX)
                 moved = dest / record.relative_to(root)
                 result = subprocess.run(command + ["--move", token, dest], capture_output=True, text=True)
-                if case in ("unchanged", "invocation"):
+                if case in ("unchanged", "invocation", "retired", "retired-empty"):
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertTrue((moved / "lease").exists())
+                    self.assertEqual([item.name for item in moved.iterdir()], [] if case == "retired-empty" else ["lease"])
                     self.assertFalse(record.exists())
                 else:
                     self.assertNotEqual(result.returncode, 0)

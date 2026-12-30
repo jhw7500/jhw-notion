@@ -1,4 +1,4 @@
-"""Inspect and quarantine an interrupted runtime v2 registration under its writer lock."""
+"""Inspect and quarantine a runtime v2 record whose registration or retirement was interrupted, under its writer lock."""
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -32,10 +32,14 @@ def lock(stack, path, busy, wait=0):
             time.sleep(0.005)
 
 
+# Retirement renames the record, then removes manifest.json, lease and the directory in that order.
+PRIVATE = r"\.(?:creating\.{0}-[0-9a-f]{{32}}|retired\.{0}-[0-9a-f]{{32}}\.[0-9a-f]{{32}})"
+
+
 def inspect_or_move(root, relative, expected=None, destination=None):
-    if re.fullmatch(r"sessions/\.creating\.s-[0-9a-f]{32}", relative):
+    if re.fullmatch("sessions/" + PRIVATE.format("s"), relative):
         index = root / "session-index.lock"
-    elif re.fullmatch(r"invocations/b-[0-9a-f]{64}/\.creating\.i-[0-9a-f]{32}", relative):
+    elif re.fullmatch("invocations/b-[0-9a-f]{64}/" + PRIVATE.format("i"), relative):
         index = root / "invocation-index" / (relative.split("/")[1] + ".lock")
     else:
         raise ValueError("unexpected registration path")
