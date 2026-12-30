@@ -34,8 +34,8 @@ if sys.argv[1] == "--activate":
 if sys.argv[1] == "--refresh-bootstrap":
     sys.exit()
 if sys.argv[1] == "--activate-compatible":
-    # 실제 설치기처럼, 등록하다가 끊긴 기록(manifest.json 없음)이 하나라도 있으면 거부한다.
-    if any(not (d / "manifest.json").exists() for d in Path(".jhw-runtime/v2").glob("invocations/*/.creating.*")):
+    # 실제 설치기처럼, 등록하거나 지우다가 끊긴 기록(manifest.json 없음)이 하나라도 있으면 거부한다.
+    if any(not (d / "manifest.json").exists() for d in Path(".jhw-runtime/v2").glob("invocations/*/.[cr]*")):
         print(json.dumps(dict(error=dict(code="DEPLOY_SESSION_INVALID")), separators=(",", ":")))
         sys.exit(1)
     live.write_text(sys.argv[2])
@@ -91,7 +91,7 @@ cat > "$fixture/bin/node" <<'STUB'
 #!/bin/sh
 case "$*" in *inspectUnclassified*) exec "$REAL_NODE" "$@";; *runtime-store.mjs*) ;; *) exit 0;; esac
 if [ -n "${FIXTURE_SCAN:-}" ]; then echo "$FIXTURE_SCAN"; exit 0; fi
-for d in .jhw-runtime/v2/invocations/*/.creating.*; do
+for d in .jhw-runtime/v2/invocations/*/.[cr]*; do
   if [ -d "$d" ] && [ ! -e "$d/manifest.json" ]; then echo "ERR DEPLOY_SESSION_INVALID"; exit 0; fi
 done
 echo "OK 0"
@@ -194,10 +194,15 @@ FIXTURE_LINK_MODE=compatible FIXTURE_RESULT='{"error":{"code":"DEPLOY_SOURCE_CHA
 if grep -q '서버가 한가할 때' "$fixture/output"; then exit 1; fi
 echo '3개 게시 시간 초과 안내 분기 통과'
 
-# 등록하다가 끊긴 기록이 있으면 호환 배포도 활성화를 묻기 전에 격리를 묻는다. 기록 폴더와 격리 도구는 실제 것을 쓴다.
+# 등록하거나 지우다가 끊긴 기록이 있으면 호환 배포도 활성화를 묻기 전에 격리를 묻는다. 기록 폴더와 격리 도구는 실제 것을 쓴다.
 group="b-$(printf '1%.0s' {1..64})"
 records="$PWD/.jhw-runtime/v2/invocations/$group"
 interrupted() {
+  if [[ $1 == .retired.* ]]; then  # lease까지 지우고 폴더만 남은 기록
+    mkdir -m 700 "$records/$1"
+    touch -d "$2" "$records/$1"
+    return
+  fi
   mkdir -m 700 "$records/.creating.i-$1"
   install -m 600 /dev/null "$records/.creating.i-$1/lease"
   touch -d "$2" "$records/.creating.i-$1"
@@ -227,6 +232,12 @@ grep -q '1개 항목을 격리할까요' "$fixture/output"
 grep -q '^=== 배포 완료' "$fixture/output"
 [[ ! -e $records/.creating.i-$old_record ]]
 [[ -f $(echo "$HOME"/jhw-deploy-quarantine/*/invocations/"$group/.creating.i-$old_record/lease") ]]
+retired_record=".retired.i-$old_record.$new_record"
+run_compatible 0 'y\ny\n' "$retired_record" '20 minutes ago'
+grep -q '1개 항목을 격리할까요' "$fixture/output"
+grep -q '^=== 배포 완료' "$fixture/output"
+[[ ! -e $records/$retired_record ]]
+[[ -d $(echo "$HOME"/jhw-deploy-quarantine/*/invocations/"$group/$retired_record") ]]
 run_compatible 3 'n\n' "$old_record" '20 minutes ago'
 grep -q '^=== 배포 안 함' "$fixture/output"
 [[ -e $records/.creating.i-$old_record && ! -e $HOME/fixture-live ]]
@@ -241,7 +252,7 @@ FIXTURE_SCAN='ERR node' run_compatible 3 'y\n'
 grep -q '세션 검사가 실패합니다(ERR node)' "$fixture/output"
 [[ ! -e $HOME/fixture-live ]]
 rm -rf -- .jhw-runtime/v2
-echo '5개 호환 배포 격리 분기 통과'
+echo '6개 호환 배포 격리 분기 통과'
 
 # host wiring 전환을 가짜 설치기로 끝까지 실행한다. 설정은 임시 HOME에만 있고 소비자 목록은 비어 있다.
 # 스크립트는 Claude·Codex 세션 안에서 멈추므로 그 표시를 이 시험 실행에서만 뺀다.

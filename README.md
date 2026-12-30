@@ -348,11 +348,12 @@ parent pair와 bootstrap 세대 lease를 사용하므로 기존 root는 전환 �
   `DEPLOY_INVENTORY_UNCERTAIN`으로 거부한다. 작업 폴더가 지워졌거나 읽을 수 없으면 상대 경로가 어디를 가리키는지
   알 수 없으므로 런타임 파일과 이름만 같아도 거부한다. 명령줄도 읽을 수 없는 프로세스는 확인하지 못한다.
 
-등록하다가 끊긴 호출 기록(`manifest.json`이 없는 `.creating.*`)이 있으면 설치기는 `DEPLOY_SESSION_INVALID`로
-거부한다. `~/jhw-deploy.sh`는 활성화를 묻기 전에 같은 검사를 하고, 그런 기록이 있으면 목록을 보여 준 뒤 y/n 승인을
-받아 `~/jhw-deploy-quarantine/`으로 옮기고 계속한다. 세션은 연 채로 두면 된다. 기록은 지우지 않으며 되돌리는 명령을
-로그에 남긴다. 생긴 지 10분이 지나지 않았거나 사용 중인 프로세스가 있는 기록은 옮기지 않는다. 그런 기록이 하나라도
-있으면 이유를 표시하고 live를 유지한 채 끝나므로, 이유가 풀린 뒤 배포 명령을 다시 실행한다.
+등록하거나 지우다가 끊긴 호출 기록(`manifest.json`이 없는 `.creating.*`·`.retired.*`)이 있으면 설치기는
+`DEPLOY_SESSION_INVALID`로 거부한다. `~/jhw-deploy.sh`는 활성화를 묻기 전에 같은 검사를 하고, 그런 기록이 있으면
+목록을 보여 준 뒤 y/n 승인을 받아 `~/jhw-deploy-quarantine/`으로 옮기고 계속한다. 세션은 연 채로 두면 된다.
+기록은 지우지 않으며 되돌리는 명령을 로그에 남긴다. 생긴 지 10분이 지나지 않았거나 사용 중인 프로세스가 있는 기록은
+옮기지 않는다. 그런 기록이 하나라도 있으면 이유를 표시하고 live를 유지한 채 끝나므로, 이유가 풀린 뒤 배포 명령을
+다시 실행한다.
 
 정지 배포, `--prune`, 전담 서비스 UID로 쓰는 관리형 모드는 기존처럼 살아 있는 일반 호출이 있으면 거부한다.
 관리형 모드에서는 설치기 구현만 다른 후보도 `DEPLOY_COMPATIBILITY_MISMATCH`로 거부한다. 실행 중인 호출이나
@@ -415,7 +416,7 @@ shared fingerprint와 bootstrap을 확인해 확실한 미게시/게시 상태�
 - 위 정리 경로에는 전제가 있다. 생성이나 retire 도중 끊겨 버려졌음을 증명하지 못한 잔여물
   (`.creating.*`·`.retired.*`)이 어느 v2 namespace에든 하나라도 남아 있으면 `--prune`
   (`--apply` 포함)과 `--activate-compatible`이 `DEPLOY_SESSION_INVALID`로 거부되고, entry
-  회수도 그 항목을 지우지 않는다. `manifest.json`이 없는 `.creating.*`는 `~/jhw-deploy.sh`가
+  회수도 그 항목을 지우지 않는다. `manifest.json`이 없고 비었거나 `lease`만 있는 항목은 `~/jhw-deploy.sh`가
   배포할 때 y/n 승인을 받아 `~/jhw-deploy-quarantine/`으로 옮긴다(위 「일반 세션을 연 채 배포하기」).
   그 밖의 잔여물을 정리하는 지원 명령은 없으므로 항목을 지우지 말고 보존한 채 수동으로 검토한다.
 

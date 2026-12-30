@@ -13,7 +13,7 @@
 #     --note TEXT       완료 줄 뒤에 붙일 안내(예: 이어 갈 세션의 resume 명령)
 #   CHECK_ONLY=1 ~/jhw-deploy.sh ...   목록과 gate만 보여 주고 checkout·프로세스·컨테이너·release를 바꾸지 않는다
 #
-# 단계: 0 사전 확인(+checkout 이동·prepare) → 1 consumer 목록·y/n 종료 → 2 v2 세션 검사·잔여물 격리
+# 단계: 0 사전 확인(+checkout 이동·prepare) → 1 consumer 목록·y/n 종료 → 2 v2 세션 검사·끊긴 기록 격리
 #       → 3 healthcheck 컨테이너 정지(y/n) → 4 status gate → 5 활성화(y/n)·검증. 호환 배포는 0 → 2 → 5만 한다.
 # 끝나면 멈춘 서비스를 다시 시작하고, 마지막 줄(===)에 다른 세션을 재개해도 되는지 적는다.
 # 반영한 함정은 Claude memory의 deploy-quiescence-traps.md·deploy-script-yn-terminate.md에 있다.
@@ -64,7 +64,7 @@ print(os.path.join(directory, name))
 PYLOG
 ) || exit 1
 exec {log_fd}>>"$LOG" || exit 1
-QDIR="$HOME/jhw-deploy-quarantine/$STAMP"  # 중단된 등록 잔여물을 지우지 않고 옮겨 두는 곳
+QDIR="$HOME/jhw-deploy-quarantine/$STAMP"  # 등록하거나 지우다가 끊긴 기록을 지우지 않고 옮겨 두는 곳
 TMP=$(mktemp -d) || exit 1
 # tee -i: Ctrl-C에 tee가 같이 죽으면 restore의 출력이 끊긴 파이프에 막혀 재시작이 중간에 멈춘다.
 exec > >(tee -ia "/proc/self/fd/$log_fd") 2>&1
@@ -459,11 +459,11 @@ try { const r = s.inspectSessionBindingsV2({ repositoryRoot: process.argv[2], yi
   console.log("OK", r.filter(x => x.kind === "invocation" && x.parentBinding === null).length); }
 catch (e) { console.log("ERR", e.code || "unknown"); }' "$A/scripts/runtime-store.mjs" "$A" "$MODE" 2>/dev/null || echo "ERR node"
 }
-# 등록 도중 끊긴 .creating 항목(manifest.json 없음)을 "ok <경로> <증거>"나 "no <경로> <옮길 수 없는 이유>"로 출력한다.
-# ok는 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없는 항목이다.
-find_stale_creating() {
+# 등록하다가 끊긴 .creating 항목과 지우다가 끊긴 .retired 항목(둘 다 manifest.json 없음)을 "ok <경로> <증거>"나
+# "no <경로> <옮길 수 없는 이유>"로 출력한다. ok는 비었거나 lease만 있고, 10분 넘게 지났고, lease를 연 프로세스가 없는 항목이다.
+find_interrupted() {
   local root="$A/.jhw-runtime/v2" d rel evidence
-  for d in "$root"/invocations/b-*/.creating.* "$root"/sessions/.creating.*; do
+  for d in "$root"/{invocations/b-*,sessions}/.{creating,retired}.*; do
     [ -d "$d" ] && [ ! -e "$d/manifest.json" ] || continue
     rel=${d#"$root"/}
     if evidence=$(python3 "$A/scripts/deploy-quarantine.py" "$root" "$rel" 2>&1); then
@@ -764,13 +764,13 @@ session_step() {
       held=$((held + 1))
       echo "  옮길 수 없는 잔여물: $rel ($evidence)"
     fi
-  done < <(find_stale_creating)
+  done < <(find_interrupted)
   if (( ${#STALE[@]} + held == 0 )); then
-    stop "세션 검사가 DEPLOY_SESSION_INVALID인데 격리할 잔여물(manifest 없는 .creating 항목)을 찾지 못했습니다. 이 출력을 작업 세션에 붙여 주세요." 3
+    stop "세션 검사가 DEPLOY_SESSION_INVALID인데 격리할 잔여물(manifest.json이 없는 .creating·.retired 항목)을 찾지 못했습니다. 이 출력을 작업 세션에 붙여 주세요." 3
   fi
   if [ "$CHECK_ONLY" = 1 ]; then echo "  [CHECK_ONLY] 옮기지 않습니다."; return 0; fi
   (( held == 0 )) || stop "옮길 수 없는 잔여물이 있으면 세션 검사를 통과하지 못하므로 아무것도 옮기지 않았습니다. 위 이유가 풀린 뒤 다시 실행하세요." 3
-  echo "  등록 도중 끊긴 기록이라 세션 검사가 실패합니다(--prune도 같은 이유로 실패). 지우지 않고 ${QDIR/#$HOME/~} 로 옮깁니다."
+  echo "  등록하거나 지우다가 끊긴 기록이라 세션 검사가 실패합니다(--prune도 같은 이유로 실패). 지우지 않고 ${QDIR/#$HOME/~} 로 옮깁니다."
   ask "위 ${#STALE[@]}개 항목을 격리할까요?" || stop "격리하지 않았습니다." 3
   mkdir -p -- "$(dirname "$QDIR")" || stop "격리 경로를 만들 수 없습니다." 1
   quarantine=$(mktemp -d -- "$QDIR.XXXXXXXX") || stop "격리 디렉터리를 만들 수 없습니다." 1
@@ -790,7 +790,7 @@ IR=""
 for pass in 1 2; do
   echo; echo "=== 1. 살아 있는 consumer 확인$( (( pass == 2 )) && echo ' (다시)')"
   consumer_step
-  echo; echo "=== 2. 중단된 등록 잔여물 확인 (v2 세션 검사)"
+  echo; echo "=== 2. 끊긴 기록 확인 (v2 세션 검사)"
   session_step
   case "$IR" in
     "OK 0"|SKIP) break ;;
@@ -864,7 +864,7 @@ if [ "$MODE" = stopped ]; then
 else
   echo "  호환 배포: 기존 세션과 서비스를 유지합니다. 설치기가 게시 전에 소비자와 계약을 검증합니다."
   # 설치기도 같은 검사로 거부하지만 어떤 기록 때문인지는 알려 주지 않으므로, 활성화를 묻기 전에 확인한다.
-  echo; echo "=== 2. 중단된 등록 잔여물 확인 (v2 세션 검사)"
+  echo; echo "=== 2. 끊긴 기록 확인 (v2 세션 검사)"
   session_step
   case "$IR" in
     OK\ *|SKIP) ;;
