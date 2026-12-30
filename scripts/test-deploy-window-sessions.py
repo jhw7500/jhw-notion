@@ -142,7 +142,7 @@ class DeploymentSessions(unittest.TestCase):
         finally:
             os.close(slave)
 
-    def stop_prompt(self, child, state, check_only="0"):
+    def stop_prompt(self, child, state, check_only="0", config=None):
         """Runs the real consumer step up to the approval, which is declined, and returns what the operator sees."""
         script = "\n".join((SHOW_BOARDS, CONSUMER_STEP, """
 helper() { if [ "$1" = signal ]; then cat >/dev/null; echo "[approval]"; return 3; fi; "$PYTHON" -c "$HELPER" "$@"; }
@@ -156,11 +156,15 @@ consumer_step"""))
         (directory / "boards.yaml").unlink(missing_ok=True)
         if state is not None:
             (directory / "boards.yaml").write_text(state if isinstance(state, str) else json.dumps({"version": 1, "boards": state}))
-        run = subprocess.run(
-            ["bash", "-c", script], capture_output=True, text=True, timeout=20, start_new_session=True,
-            env={**os.environ, "HELPER": HELPER, "PYTHON": sys.executable, "CHECK_ONLY": check_only, "TZ": "Asia/Seoul",
-                 "JHW_CONTROL_STATE_DIR": str(directory), "ROW": f"{child.pid}\tmanaged\t{self.start_time(child)}"},
-        )
+        environment = {**os.environ, "HOME": str(self.checkout / "home"), "HELPER": HELPER, "PYTHON": sys.executable,
+                       "CHECK_ONLY": check_only, "TZ": "Asia/Seoul", "JHW_CONTROL_STATE_DIR": str(directory),
+                       "ROW": f"{child.pid}\tmanaged\t{self.start_time(child)}"}
+        if config is not None:
+            del environment["JHW_CONTROL_STATE_DIR"]
+            file = self.checkout / "home/.config/jhw-control/control.env"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(config.format(state=directory))
+        run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20, start_new_session=True, env=environment)
         self.assertEqual(run.returncode, 0 if check_only == "1" else 3, run.stderr)
         self.assertIsNone(child.poll())
         return run.stdout
@@ -182,20 +186,42 @@ consumer_step"""))
                 self.assertLess(shown.index("⚠"), shown.index("[approval]"))
 
     def test_only_the_recorded_process_is_called_a_target(self):
-        child, other = self.child(), self.child()
-        start = self.start_time(child)
-        for case, changes in (("pid-reused", {"pid_start_time": str(int(start) + 1)}), ("older-boot", {"boot_id": "older-boot"}),
-                              ("not-listed", {"pid": other.pid, "pid_start_time": self.start_time(other)})):
+        child, other, ended = self.child(), self.child(), self.child()
+        start, finished = self.start_time(child), "이미 끝났고 예약 기록만 남아 있습니다"
+        gone = {"pid": ended.pid, "pid_start_time": self.start_time(ended)}
+        ended.terminate()
+        ended.wait()
+        for case, changes, expected in (
+                ("pid-reused", {"pid_start_time": str(int(start) + 1)}, finished),
+                ("older-boot", {"boot_id": "older-boot"}, finished), ("ended", gone, finished),
+                ("not-listed", {"pid": other.pid, "pid_start_time": self.start_time(other)}, "종료 대상에는 없습니다")):
             with self.subTest(case=case):
                 holder = self.holder(child, **changes)
                 shown = self.stop_prompt(child, {"wlan": {"holders": [holder]}})
-                self.assertIn(f"종료 대상에는 없습니다(PID {holder['pid']})", shown)
+                self.assertIn(expected, shown)
+                self.assertIn(f"(PID {holder['pid']})", shown)
                 self.assertNotIn("⚠", shown)
         untracked = self.holder(child, pid=None, pid_start_time=None, boot_id=None, purpose="night\x1b[2Jrun\nnext")
         shown = self.stop_prompt(child, {"pim": {"holders": [untracked]}})
         self.assertIn("보드 pim: night?[2Jrun?next", shown)
         self.assertIn("프로세스가 적혀 있지 않습니다", shown)
         self.assertNotIn("⚠", shown)
+
+    def test_board_records_are_read_where_the_board_commands_keep_them(self):
+        child = self.child()
+        held, unknown = {"wlan": {"holders": [self.holder(child)]}}, "보드 예약을 확인하지 못했습니다"
+        for config, expected in (("JHW_BUILD_HOST=fixture\nJHW_CONTROL_STATE_DIR={state}\n", "보드 wlan: overnight soak"),
+                                 ("# JHW_CONTROL_STATE_DIR=/old\r\nexport JHW_CONTROL_STATE_DIR={state}\r\n", "보드 wlan: overnight soak"),
+                                 ("JHW_BUILD_HOST=fixture\n", unknown), ("JHW_CONTROL_STATE_DIR=relative\n", unknown),
+                                 ("JHW_CONTROL_STATE_DIR={state}\nJHW_CONTROL_STATE_DIR=/other\n", unknown)):
+            with self.subTest(config=config):
+                self.assertIn(expected, self.stop_prompt(child, held, config=config))
+        (self.checkout / "home/.config/jhw-control/control.env").unlink()
+        default = self.checkout / "home/.local/state/jhw-control/boards.yaml"
+        environment = {key: value for key, value in os.environ.items() if key != "JHW_CONTROL_STATE_DIR"}
+        shown = subprocess.run([sys.executable, "-c", HELPER, "boards"], input="", capture_output=True, text=True, check=True,
+                               env={**environment, "HOME": str(self.checkout / "home")}).stdout
+        self.assertEqual(shown, f"  보드 예약 파일이 없습니다: {default}\n")
 
     def test_missing_board_records_do_not_stop_the_deployment(self):
         child = self.child()

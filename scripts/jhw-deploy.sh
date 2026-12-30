@@ -86,7 +86,7 @@ trap 'exit 141' PIPE  # tee가 죽은 뒤 쓰기로 받는 SIGPIPE도 restore를
 
 # ---- Python helper: 소비자·진단 목록 / pidfd 신호 / 생존 확인 -------------------------------
 read -r -d '' HELPER <<'PY'
-import glob, json, os, signal, subprocess, sys
+import glob, json, os, re, signal, subprocess, sys
 from contextlib import ExitStack
 from datetime import datetime
 
@@ -201,10 +201,26 @@ def signal_window(sig, repo, observer, rows):
                 continue
         return 0
 
+def board_state():
+    # 보드 명령과 같은 폴더를 본다: 환경 변수, control.env의 좌표, 기본 위치 순서. 값이 하나로 정해지지 않으면 실패한다.
+    home, directory = os.environ["HOME"], os.environ.get("JHW_CONTROL_STATE_DIR")
+    if not directory:
+        try:
+            with open(home + "/.config/jhw-control/control.env", encoding="utf-8") as stream:
+                [directory] = re.findall(r"^[ \t]*(?:export[ \t]+)?JHW_CONTROL_STATE_DIR[ \t]*=(.*)$", stream.read(), re.M)
+        except FileNotFoundError:
+            directory = home + "/.local/state/jhw-control"
+    if not os.path.isabs(directory):
+        raise ValueError("state directory")
+    return directory + "/boards.yaml"
+
 def board_lines(path, rows):
     # 예약 파일은 읽기만 한다. jhw-control이 이름 바꾸기로 통째로 갈아 끼우므로 잠그지 않아도 된다.
-    with open(path, encoding="utf-8") as stream:
-        boards = json.load(stream)["boards"]
+    try:
+        with open(path, encoding="utf-8") as stream:
+            boards = json.load(stream)["boards"]
+    except FileNotFoundError:
+        return [f"  보드 예약 파일이 없습니다: {path}"]
     with open("/proc/sys/kernel/random/boot_id") as stream:
         boot = stream.read().strip()
     targets = {(pid, start) for pid, start, _ in rows}
@@ -217,7 +233,9 @@ def board_lines(path, rows):
             pid = holder["pid"]
             if pid is None:
                 lines.append("    예약에 프로세스가 적혀 있지 않습니다. 시험을 돌리는 창이 닫히면 시험이 끊길 수 있습니다.")
-            elif holder["boot_id"] == boot and (pid, holder["pid_start_time"]) in targets:
+            elif holder["boot_id"] != boot or proc_stat(pid)[1] != holder["pid_start_time"]:
+                lines.append(f"    예약한 프로세스(PID {pid})는 이미 끝났고 예약 기록만 남아 있습니다.")
+            elif (pid, holder["pid_start_time"]) in targets:
                 lines.append(f"    ⚠ 종료 대상입니다(PID {pid}). 승인하면 시험이 중간에 끊기고 보드가 시험하던 상태로 남을 수 있습니다.")
             else:
                 lines.append(f"    종료 대상에는 없습니다(PID {pid}).")
@@ -236,7 +254,7 @@ else:
             if proc_stat(pid)[1] == start:
                 print(f"{pid}\t{start}\t{category}")
     elif mode == "boards":
-        print("\n".join(board_lines(sys.argv[2], rows)))
+        print("\n".join(board_lines(board_state(), rows)))
     elif mode == "signal":
         sys.exit(signal_window({"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}[sys.argv[2]],
                                sys.argv[3], sys.argv[4], rows))
@@ -336,11 +354,9 @@ show_unclassified() {
 }
 # 종료 목록에는 PID와 종류만 나와 보드 시험인지 알 수 없다. 승인을 묻기 전에 잡혀 있는 보드를 따로 보여 준다.
 show_boards() {
-  local state="${JHW_CONTROL_STATE_DIR:-$HOME/.local/state/jhw-control}/boards.yaml"
   echo "  --- 보드 예약"
-  [ -e "$state" ] || { echo "  보드 예약 파일이 없습니다: $state"; return 0; }
-  printf '%s\n' "$1" | helper boards "$state" 2>/dev/null ||
-    echo "  보드 예약을 확인하지 못했습니다($state). 보드 시험이 도는지 직접 확인하세요."
+  printf '%s\n' "$1" | helper boards 2>/dev/null ||
+    echo "  보드 예약을 확인하지 못했습니다. 보드 시험이 도는지 직접 확인하세요."
 }
 show() { printf '%s\n' "$1" | awk -F'\t' '{printf "  %-8s %s\n", $1, $3}'; }
 header() { printf '  %-8s %s\n' PID 종류; }
