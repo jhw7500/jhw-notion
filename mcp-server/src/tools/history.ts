@@ -4,6 +4,7 @@ import { getNotionClient } from "../notion-client.js";
 import { callNotion, queryDataSource } from "../notion/api.js";
 import { normalizePageId } from "../notion/page-id.js";
 import { getDatabaseId, getDataSourceId } from "../schema.js";
+import { READ_ONLY } from "./annotations.js";
 
 const HistoryInput = z.object({
   project: z.string().describe("프로젝트명 (검색 키워드)"),
@@ -62,6 +63,7 @@ export function registerHistory(server: McpServer) {
     "jhw_history",
     "특정 프로젝트의 시간순 활동 타임라인 조회",
     HistoryInput.shape,
+    READ_ONLY,
     async ({ project }) => {
       const notion = getNotionClient();
       const trimmedProject = project.trim();
@@ -116,6 +118,7 @@ export function registerHistory(server: McpServer) {
     "jhw_history_by_id",
     "Projects DB 페이지 ID로 시간순 활동 타임라인 조회",
     HistoryByIdInput.shape,
+    READ_ONLY,
     async ({ project_id }) => {
       const notion = getNotionClient();
       let normalizedId: string;

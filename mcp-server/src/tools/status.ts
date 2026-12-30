@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
 import { NOTION_CONFIG, DatabaseName } from "../config.js";
 import { queryDataSource } from "../notion/api.js";
+import { READ_ONLY } from "./annotations.js";
 
 const StatusInput = z.object({
   db: z
@@ -16,6 +17,7 @@ export function registerStatus(server: McpServer) {
     "jhw_status",
     "Notion AI Workspace 현황 조회 (DB별 레코드 수, 최근 항목)",
     StatusInput.shape,
+    READ_ONLY,
     async ({ db }) => {
       const notion = getNotionClient();
       const dbsToQuery: DatabaseName[] = db

@@ -13,6 +13,7 @@ import {
   formatMarkdown,
 } from "../report/format.js";
 import { ReportCache } from "../cache/report-cache.js";
+import { READ_ONLY } from "./annotations.js";
 
 const cache = new ReportCache<any>(5 * 60 * 1000);
 
@@ -75,6 +76,7 @@ export function registerReportPreview(server: McpServer) {
     "jhw_report_preview",
     "주간/월간 업무 보고서 미리보기 — 5개 DB의 report 필드 기반 + redmine markdown",
     PreviewInput.shape,
+    READ_ONLY,
     async (args) => {
       const period = resolvePeriod(args);
       const cacheKey = JSON.stringify({

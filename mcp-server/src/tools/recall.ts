@@ -6,6 +6,7 @@ import { getNotionClient } from "../notion-client.js";
 import { defaultPageCache } from "../cache/page-cache.js";
 import { callNotion } from "../notion/api.js";
 import { dbNameFromParent } from "../schema.js";
+import { READ_ONLY } from "./annotations.js";
 
 const RecallInput = z.object({
   query: z.string().describe("검색 키워드"),
@@ -29,6 +30,7 @@ export function registerRecall(server: McpServer) {
     "jhw_recall",
     "로컬 페이지 캐시 우선 회상 (P1-1) — 미스 시 Notion 검색 fallback + 자동 캐시",
     RecallInput.shape,
+    READ_ONLY,
     async ({ query, limit, notionFallback }) => {
       const lim = limit ?? 10;
       const localResults = defaultPageCache.search(query, lim);

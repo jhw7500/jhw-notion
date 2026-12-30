@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getNotionClient } from "../notion-client.js";
 import { callNotion } from "../notion/api.js";
 import { normalizePageId } from "../notion/page-id.js";
+import { READ_ONLY } from "./annotations.js";
 
 const DEFAULT_MAX_CHARACTERS = 100_000;
 const MAX_BLOCKS = 10_000;
@@ -273,6 +274,7 @@ export function registerFetch(server: McpServer) {
     "jhw_fetch",
     "Notion 페이지의 전체 본문을 구조가 보존된 Markdown으로 읽기 전용 조회",
     FetchInput.shape,
+    READ_ONLY,
     async ({ pageId, maxCharacters }) => {
       const normalizedPageId = normalizePageId(pageId);
       const notion = getNotionClient();
