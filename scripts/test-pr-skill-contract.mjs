@@ -12,6 +12,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { readSkillWithGuides } from "./test-support/skill-text.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1610,7 +1611,15 @@ async function runSections(names) {
 }
 
 async function main() {
-  const skillText = await readFile(canonicalPr, "utf8");
+  const skillText = readSkillWithGuides(canonicalPr);
+  // The reader opens one guide per step, so the merge guide and the table must lead to the Codex rules in pr-rounds.md (#422).
+  const mergeGuide = await readFile(join(dirname(canonicalPr), "guides", "pr-merge.md"), "utf8");
+  assert.match(mergeGuide, /`Codex is not CLEAN at merge time`[^\n]*`pr-rounds\.md`/, "a Codex refusal at merge time must lead to its rule");
+  const body = await readFile(canonicalPr, "utf8");
+  assert.match(body, /^\| [^|\n]*App[^|\n]*`TIMEOUT`[^|\n]*`FAILED`[^|\n]* \| `pr-rounds\.md` \|$/m,
+    "an App without a usable answer must lead to the rule that asks for the same request again");
+  assert.match(body, /^\| [^|\n]*`JHW_PR_UNAVAILABLE_APPS`[^|\n]* \| `pr-review-request\.md` \|$/m, "an App left out of the plan must lead to what its reason means");
+  assert.match(body, /^\| [^|\n]*`workflow_event_contract_unsupported`[^|\n]* \| `pr-mentions\.md` \|$/m, "a workflow left out for its events must lead to that rule");
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {

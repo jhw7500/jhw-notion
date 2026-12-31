@@ -61,6 +61,45 @@ test('generated helper references execute the correct canonical runner and survi
   });
 });
 
+test('each guide is linked only from the skill it is named after, and a stale guide link is drift', async () => {
+  await fixture(async (root, generate) => {
+    const guides = join(root, 'skills/claude/guides');
+    await mkdir(guides);
+    await writeFile(join(guides, 'pr-merge.md'), 'merge guide');
+    await writeFile(join(guides, 'task-merge.md'), 'task guide');
+    assert.notEqual((await generate('--check')).exit, 0, 'a guide without its reference is drift');
+    assert.equal((await generate()).exit, 0);
+    assert.equal((await generate('--check')).exit, 0);
+    for (const [command, name] of [['pr', 'pr-merge.md'], ['task', 'task-merge.md']]) {
+      assert.equal(await readlink(join(root, `skills/codex/jhw-${command}/references`, name)), `../../../claude/guides/${name}`);
+    }
+    await assert.rejects(lstat(join(root, 'skills/codex/jhw-pr/references/task-merge.md')), { code: 'ENOENT' });
+    await rm(join(guides, 'pr-merge.md'));
+    const stale = await generate('--check');
+    assert.notEqual(stale.exit, 0, 'a reference to a removed guide is drift');
+    assert.match(stale.stderr, /jhw-pr\/references\/pr-merge\.md/);
+    assert.equal((await generate()).exit, 0);
+    await assert.rejects(lstat(join(root, 'skills/codex/jhw-pr/references/pr-merge.md')), { code: 'ENOENT' });
+  });
+});
+
+test('a guide that no skill would link, or that is not a plain file, stops generation', async () => {
+  for (const [name, make] of [
+    ['prmerge.md', (path) => writeFile(path, 'no owner')],
+    ['pr-notes.txt', (path) => writeFile(path, 'not Markdown')],
+    ['pr-merge.md', (path) => symlink('/etc/hostname', path)],
+    ['pr-run.md', (path) => writeFile(path, 'executable', { mode: 0o755 })],
+  ]) {
+    await fixture(async (root, generate) => {
+      await mkdir(join(root, 'skills/claude/guides'));
+      await make(join(root, 'skills/claude/guides', name));
+      const result = await generate();
+      assert.notEqual(result.exit, 0, `${name} must stop generation`);
+      assert.match(result.stderr, new RegExp(name.replace('.', '\\.')), `${name}: the error must name the file`);
+    });
+  }
+});
+
 test('canonical runner must exist and have executable trusted file mode', async () => {
   await fixture(async (root, generate) => {
     const runner = join(root, 'skills/claude/scripts/task-finish.sh');

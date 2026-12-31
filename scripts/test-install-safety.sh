@@ -2884,6 +2884,19 @@ try {
     assert.equal(loaded.stdout, 'jhw_pr_merge_reviewed_head\nship_codex_signal_status\n', 'installed PR contracts must load from ' + prDir);
     console.log('installed PR contracts loaded from ' + prDir);
   }
+  for (const [body, guides] of [
+    ['.claude/commands/jhw/pr.md', '.claude/commands/jhw/guides'], ['.claude/commands/jhw/task.md', '.claude/commands/jhw/guides'],
+    ['.gemini/commands/jhw/pr.md', '.gemini/commands/jhw/guides'], ['.gemini/commands/jhw/task.md', '.gemini/commands/jhw/guides'],
+    ['.config/opencode/skills/jhw/pr.md', '.config/opencode/skills/jhw/guides'], ['.config/opencode/skills/jhw/task.md', '.config/opencode/skills/jhw/guides'],
+    ['.codex/skills/jhw-pr/references/pr.md', '.codex/skills/jhw-pr/references'], ['.codex/skills/jhw-task/references/task.md', '.codex/skills/jhw-task/references'],
+  ]) {
+    const text = fs.readFileSync(path.join(home, body), 'utf8');
+    assert.ok(text.includes('`$HOME/' + guides + '`'), body + ' must name ' + guides);
+    const names = [...new Set([...text.matchAll(/`((?:pr|task)-[a-z0-9-]+\.md)`/g)].map(match => match[1]))];
+    assert.ok(names.length > 0, body + ' must name its guides');
+    for (const name of names) assert.match(fs.readFileSync(path.join(home, guides, name), 'utf8'), /^---\ndescription: /, guides + '/' + name);
+    console.log('installed guides read from ' + guides + ' (' + names.length + ' named by ' + path.basename(body) + ')');
+  }
   assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse),
     Array.from({ length: 4 }, () => ['task', 'finish', '--task', 'fixture-task', '--claim', 'fixture-claim',
       '--status', 'handoff', '--validation', 'literal $(not-executed)', '--validation', 'second validation']));

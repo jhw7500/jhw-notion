@@ -22,7 +22,8 @@ Notion AI Workspace를 Claude Code·Codex·Gemini CLI·OpenCode에서 쓰게 하
 - `mcp-server/` — TypeScript MCP 서버. `src/tools/`의 `jhw_*` 도구(파일당 하나, `server.ts`에서 등록),
   `src/control/`의 Project Control CLI(`jhw-control`, Guard hook adapter), `src/config.ts`의 DB·report 설정.
 - `skills/claude/*.md` — `/jhw:*` 스킬의 **유일한 정본**. `skills/codex/jhw-*/`는 여기서 생성되는
-  산출물이다(`scripts/sync-codex-skills.mjs`).
+  산출물이다(`scripts/sync-codex-skills.mjs`). 긴 스킬(`pr`·`task`)의 단계별 규칙은 본문이 읽게 하는
+  `skills/claude/guides/<cmd>-*.md`에 있다.
 - `scripts/` — 배포 런타임(`runtime-deploy.mjs`·`runtime-entry.mjs`·`runtime-safety.mjs`·
   `runtime-store.mjs`·`install-wiring.sh`·`install-config.mjs`)과 그 테스트, 스킬 계약 테스트.
 - `install.sh` — Node 22 이상을 확인한 뒤 `scripts/runtime-deploy.mjs`로 넘기는 래퍼다.
@@ -78,9 +79,14 @@ node scripts/sync-codex-skills.mjs --check    # skills/codex 드리프트 검사
   같은 커밋에 넣는다. 스킬 문서 안의 경로는 `$HOME` 기준으로 쓴다. `skills/claude/`에는 스킬이 아닌
   `.md`를 두지 않는다 — 디렉터리 전체가 Claude·Gemini·OpenCode 명령으로 배포된다. 명령을 추가·폐기하면
   `skills/COMMANDS.md` 인벤토리 표도 고친다(pr·issue·commit 계약 테스트가 그 행을 검사한다).
+- 긴 스킬의 안내 파일 — Claude Code는 대화를 압축한 뒤 스킬 본문을 일정 길이까지만 다시 넣는다. 그래서 `pr.md`·
+  `task.md`는 27,000자 이하로 두고, 차례와 승인·보안·머지 조건만 본문에 남긴다. 나머지는
+  `skills/claude/guides/<cmd>-<이름>.md`에 두고 본문 표에 읽을 단계를 적는다. 안내 파일의 머리말에는
+  `user-invocable: false`와 `disable-model-invocation: true`를 넣어 명령 목록에 나오지 않게 한다
+  (`test-claude-command-dir-contract.mjs`가 길이·머리말·짝을 검사한다).
 - `ControlError` reason — 운영자 조치는 코드로 구분하고, 같은 코드 안에서 조치가 갈릴 때만
   `details.reason`을 싣는다. reason 추가는 `src/control/schemas.ts`의 `ERROR_REASONS` 등록과
-  `skills/claude/task.md` 결과 해석 기재가 한 세트다(테스트가 소스 → 어휘 → 문서 포함을 강제한다).
+  `skills/claude/guides/task-results.md` 기재가 한 세트다(테스트가 소스 → 어휘 → 문서 포함을 강제한다).
 - 배포 worker 상태 키(`runtime-deploy.mjs`의 `KEYS`)·phase — 새 키·phase는 그 키를 모르는 이전
   retained release 라이브러리와 섞여도 동작해야 한다(혼합 버전 테스트가 있다).
 - 첫 활성화 plan과 wire·rollback — 소유·잔여물 판정은 같은 함수를 공유한다. 한쪽에만 조건을 넣지 않는다.
@@ -175,9 +181,9 @@ driver가 모르는 응답 형식이나 동작을 추가하면 먼저 driver 갱
 | 설치·배포 절차, 결과 코드, DB 스키마, 도구·스킬 목록 | `README.md` |
 | 아키텍처 | `DESIGN.md` |
 | Project Control Phase 1A 운영 | `docs/project-control/phase1a-runbook.md` |
-| Task/Claim 명령과 결과 해석 | `skills/claude/task.md` |
+| Task/Claim 명령과 결과 해석 | `skills/claude/task.md`, `skills/claude/guides/task-*.md` |
 | `/jhw:*` 명령 인벤토리 (canonical·deprecated alias) | `skills/COMMANDS.md` |
-| 커밋·PR 증거 형식과 PR 흐름 | `skills/claude/commit.md`, `skills/claude/pr.md` |
+| 커밋·PR 증거 형식과 PR 흐름 | `skills/claude/commit.md`, `skills/claude/pr.md`, `skills/claude/guides/pr-*.md` |
 | 과거 설계·계획 (이력) | `docs/superpowers/specs/`, `docs/superpowers/plans/`, `PLAN.md` |
 
 `docs/superpowers/`와 `PLAN.md`는 당시 기록이다. 현재 동작은 위의 다른 문서와 코드·테스트로 판단한다.

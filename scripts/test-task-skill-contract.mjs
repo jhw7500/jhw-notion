@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { namedGuides, readSkillWithGuides } from "./test-support/skill-text.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -755,7 +756,7 @@ function assertStaticStartContract(label, markdown) {
 
 function assertCoordinateLessResumeContract(label, markdown) {
   const discovery = markdown.match(
-    /## 좌표 없는 Task\/Handoff 수신 발견\n([\s\S]*?)\n## 새 Task 시작/,
+    /## 좌표 없는 Task\/Handoff 수신 발견\n([\s\S]*?)\n## checkout과 Issue로 기존 formal Task 발견/,
   )?.[1];
   assert.ok(discovery, label + ": coordinate-less discovery must remain available");
   assert.match(discovery, /인자 없는[^\n]*\/jhw:task resume/,
@@ -812,7 +813,7 @@ function assertCoordinateLessResumeContract(label, markdown) {
     label + ": the measured recover cost explains why only the selected issue is checked");
 
   const resume = markdown.match(
-    /## 기존 Task 재개\n([\s\S]*?)\n### checkout과 Issue로 기존 formal Task 발견/,
+    /## 기존 Task 재개\n([\s\S]*?)\n## 종료/,
   )?.[1];
   assert.ok(resume, label + ": explicit Task resume route must remain available");
   assert.match(resume, /Task ID[^\n]*기존 재개/);
@@ -1228,7 +1229,7 @@ async function assertFinishConsumerContract(label, markdown) {
 }
 
 async function assertRepeatableTemporaryInputs(taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   const cases = [
     {
       name: "direct Temporary start forwards every done and scope",
@@ -1260,7 +1261,7 @@ async function assertRepeatableTemporaryInputs(taskPath) {
 }
 
 async function assertInvalidRepeatableTemporaryInputs(taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   const cases = [
     { name: "zero done count", envOverrides: { JHW_DONE_COUNT: "0" } },
     { name: "non-decimal scope count", envOverrides: { JHW_SCOPE_COUNT: "3x" } },
@@ -1377,7 +1378,7 @@ async function assertConversationWindowContract(label, markdown) {
 }
 
 async function assertConsumerContract(label, taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   assertIssue274TaskGuidance(label, markdown);
   assertCoordinateLessResumeContract(label, markdown);
   assertStaticRecoveryDiscoveryContract(label, markdown);
@@ -1425,8 +1426,30 @@ async function assertConsumerContract(label, taskPath) {
   }, `${label}: executable reporting recipe must project exactly four fields and discard producer extras`);
 }
 
+// The other checks read the body and the guides as one text. A reader has only the body open, plus the guide its table names,
+// so these rules must be in the text that is open when they apply (#422).
+async function assertGuideRoutes() {
+  const body = await readFile(canonicalTask, "utf8");
+  const guide = (name) => readFile(join(dirname(canonicalTask), "guides", name), "utf8");
+  const codes = (text) => [...text.matchAll(/`([A-Z]+(?:_[A-Z]+)+)`/g)].map((match) => match[1])
+    .filter((code) => !/^(JHW_|REPOSITORY_PATH$|O_)/.test(code));
+  const afterFailure = new Set(codes(body + await guide("task-results.md")));
+  for (const name of namedGuides("task", body)) {
+    for (const code of codes(await guide(name))) {
+      assert.ok(afterFailure.has(code), `${name}: neither the body nor task-results.md leads to the rule for ${code}`);
+    }
+  }
+  const resume = body.match(/## 기존 Task 재개\n([\s\S]*?)\n## /)?.[1] ?? "";
+  for (const rule of ["성공 결과에 `latest_handoff`가 있을 때만", "`TASK_COMPLETED`는 live GitHub Issue가 닫혔음을 뜻한다", "`WORKTREE_CLEANUP_REQUIRED`", 'jhw-control-host" task status --task <tsk-id>']) {
+    assert.ok(resume.includes(rule), `task.md: a resume with a Task ID must reach ${rule} without another file`);
+  }
+  assert.match(body, /^\| [^|\n]*`journal_warning`[^|\n]* \| `task-results\.md` \|$/m, "a journal_warning arrives with exit 0 and must lead to its rule");
+  assert.match(body, /^\| [^|\n]*`TASK_CONTRACT_MISMATCH`[^|\n]* \| `task-discover\.md` \|$/m, "a refused formal start must lead to the read-only discovery");
+}
+
 async function main() {
-  const task = await readFile(canonicalTask, "utf8");
+  await assertGuideRoutes();
+  const task = readSkillWithGuides(canonicalTask);
   const missing = await runSwitchWorkflow(task, {
     status: "handoff", target: "formal", missingFinishRunner: true,
   });
