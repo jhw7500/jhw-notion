@@ -1,5 +1,6 @@
 <!-- /jhw:* 명령(skills/claude/*.md)의 공개 인벤토리. skills/claude/ 디렉터리는 통째로 명령으로 배포되므로
-     이 파일은 그 밖에 둔다. pr·issue·commit 계약 테스트가 표의 행을 검사한다. -->
+     이 파일은 그 밖에 둔다. skills/claude/guides/의 파일은 명령이 아니라 pr·task 본문이 단계별로 읽게 하는 안내다.
+     pr·issue·commit 계약 테스트가 표의 행을 검사한다. -->
 
 # skills/claude 명령 인벤토리
 

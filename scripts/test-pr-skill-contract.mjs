@@ -12,6 +12,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { readSkillWithGuides } from "./test-support/skill-text.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1610,7 +1611,7 @@ async function runSections(names) {
 }
 
 async function main() {
-  const skillText = await readFile(canonicalPr, "utf8");
+  const skillText = readSkillWithGuides(canonicalPr);
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {

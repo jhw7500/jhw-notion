@@ -867,7 +867,11 @@ Claude·Gemini·OpenCode는 설치된 `jhw/scripts/`, Codex는 각 스킬의 `re
 추가하지 않는다. helper는 release의 hash·mode 검증 대상이며, helper가 없는 이전 retained
 release의 검증·rollback 계약도 유지한다.
 
-helper 참조 생성은 `node --test scripts/test-skill-runner-references.mjs`로,
+PR·Task 스킬의 단계별 규칙은 `skills/claude/guides/`에 있고, 본문의 표가 어느 단계에서 어느 파일을
+먼저 읽을지 정한다. Claude·Gemini·OpenCode는 설치된 `jhw/guides/`, Codex는 각 스킬의 `references/`에서
+읽는다. 파일이 없으면 멈추고 배포 누락으로 보고한다.
+
+helper와 안내 파일의 참조 생성은 `node --test scripts/test-skill-runner-references.mjs`로,
 실제 실행 계약은 Issue·Task·PR 스킬 계약 테스트로 검증한다.
 
 PR 리뷰 정책 예시:
@@ -989,7 +993,7 @@ roots 밖이어야 한다. manifest·bundle은 `0600`, private backup parent는 
 선언된 일반 mode를 보존하고 setuid·setgid·sticky를 거부한다. 상태 temp write/fsync/close 뒤에도
 backup과 정확한 pending state를 재확인해 drift가 있으면 게시를 중단한다. branch와 외부 backup은
 보존하며 active successor·snapshot drift·불완전 backup은 거부한다. 실제 정리는 별도 승인 후
-`jhw-control-host`로 실행한다. [Task 절차](skills/claude/task.md)의 exact generation 절차를 따른다.
+`jhw-control-host`로 실행한다. [Task 정리 절차](skills/claude/guides/task-recovery.md)의 exact generation 절차를 따른다.
 같은 부모 FD는 공유하며 manifest의 4096개 입력 상한과 별개로 현재 FD 한도에 필요한 파일·부모·
 임시 I/O 여유가 들어가는지 intent/Git 제거 전에 확인한다. 부족하면 `scope_unsupported`로
 중단하며 OS 한도를 자동 변경하지 않는다. 검사는 동시 FD 사용에 대한 원자적 예약이 아니다.

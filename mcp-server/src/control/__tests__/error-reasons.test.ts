@@ -6,7 +6,12 @@ import { ERROR_REASONS, ErrorReasonSchema } from "../schemas.js";
 import { assertNoAbsoluteHostPaths } from "../sensitive-data.js";
 
 const controlDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const repositoryRoot = dirname(dirname(dirname(controlDir)));
+const skillDir = join(dirname(dirname(dirname(controlDir))), "skills", "claude");
+// The operator reads the body and, for each step, one of its guide files.
+const taskSkill = () => [
+  join(skillDir, "task.md"),
+  ...readdirSync(join(skillDir, "guides")).filter((name) => name.startsWith("task-")).map((name) => join(skillDir, "guides", name)),
+].map((path) => readFileSync(path, "utf8")).join("\n");
 
 // The seven parse-level causes share one operator action — the committed
 // Handoff artifact is corrupt — so the skill doc covers them with a single
@@ -23,7 +28,7 @@ const GIT_STATE_PARSE_FAMILY = [
 
 describe("error reason vocabulary", () => {
   it("documents both claim-free and Claim-bound ALLOW decisions", () => {
-    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const doc = taskSkill();
 
     expect(doc).toContain(
       "`ALLOW`: Guard가 exact native local `Read`로 검증한 repository file read이거나, 현재 Claim·authority·Work Contract가 정확한 작업을 허용한다. Plan 2에서는 shell command text만으로 claim-free status 권한을 주지 않는다.",
@@ -51,7 +56,7 @@ describe("error reason vocabulary", () => {
 
   it("binds the Guard state-lock source literal to vocabulary and operator documentation", () => {
     const source = readFileSync(join(controlDir, "guard-state.ts"), "utf8");
-    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const doc = taskSkill();
 
     expect(source).toContain('contendedReason: "guard_state_lock"');
     expect(ERROR_REASONS).toContain("guard_state_lock");
@@ -60,7 +65,7 @@ describe("error reason vocabulary", () => {
 
   it("binds Registry contention to vocabulary and operator documentation", () => {
     const source = readFileSync(join(controlDir, "process.ts"), "utf8");
-    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const doc = taskSkill();
 
     expect(source).toContain('contendedReason: "registry_state_lock"');
     expect(ERROR_REASONS).toContain("registry_state_lock");
@@ -70,9 +75,7 @@ describe("error reason vocabulary", () => {
   it("documents every registered reason where the operator is told to read it", () => {
     // The operator docs are the skill files; every axis must be named in at
     // least one of them, not necessarily in task.md specifically.
-    const doc = ["task.md", "board.md"]
-      .map((name) => readFileSync(join(repositoryRoot, "skills", "claude", name), "utf8"))
-      .join("\n");
+    const doc = [taskSkill(), readFileSync(join(skillDir, "board.md"), "utf8")].join("\n");
 
     expect(doc).toContain("git-state 파스 계열");
     for (const family of GIT_STATE_PARSE_FAMILY) expect(ERROR_REASONS).toContain(family);
@@ -83,7 +86,7 @@ describe("error reason vocabulary", () => {
   });
 
   it("accepts a refused-field reason only for the known fields and positions, and documents each field", () => {
-    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const doc = taskSkill();
     const scalar = ["outcome", "source_task_revision", "progress", "failures", "next_step", "related_adr_and_evidence"];
 
     for (const field of scalar) {
@@ -103,7 +106,7 @@ describe("error reason vocabulary", () => {
   });
 
   it("gives path examples in the operator doc that the real check judges the same way", () => {
-    const doc = readFileSync(join(repositoryRoot, "skills", "claude", "task.md"), "utf8");
+    const doc = taskSkill();
     const line = doc.split("\n").find((entry) => entry.startsWith("- `SENSITIVE_DATA_REJECTED`는 ")) ?? "";
     const refused = ["/tmp/x.log", "/dev/null", "/usr/bin/git", "~/.claude/a", "/resume", "skills/*/SKILL.md", "https://github.com/a?next=/b"];
     const accepted = ["docs/a.md", "src/*.ts", "https://github.com/a/b", "/jhw:save"];

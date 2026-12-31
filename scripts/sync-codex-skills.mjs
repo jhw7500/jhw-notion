@@ -9,9 +9,11 @@
 //
 // 각 스킬은 SKILL.md(생성물) + references/<cmd>.md(정본 심링크)로 구성한다.
 // references를 심링크로 두면 정본을 고치는 순간 반영되므로 본문이 낡을 수 없다.
+// 본문이 단계별로 읽게 하는 skills/claude/guides/<cmd>-*.md도 같은 references에 심링크로 둔다.
 // 정본은 언제나 skills/claude/*.md — 생성물을 직접 수정하지 말 것.
 
 import {
+  existsSync,
   readFileSync,
   writeFileSync,
   readdirSync,
@@ -144,6 +146,18 @@ if (sources.length === 0) {
   process.exit(1);
 }
 
+// guides/<cmd>-<이름>.md는 이름 앞의 스킬 하나에만 속한다. 어느 스킬도 링크하지 않을 파일이 조용히 남지 않게 막는다.
+const GUIDE_DIR = join(SRC_DIR, "guides");
+const guideReferences = new Map();
+for (const name of existsSync(GUIDE_DIR) ? readdirSync(GUIDE_DIR).sort() : []) {
+  const source = lstatSync(join(GUIDE_DIR, name));
+  const owner = sources.map((file) => file.replace(/\.md$/, "")).find((cmd) => name.startsWith(`${cmd}-`));
+  if (!source.isFile() || (source.mode & 0o111) !== 0 || !name.endsWith(".md") || owner === undefined) {
+    throw new Error(`${join(GUIDE_DIR, name)}: 안내 파일은 이름이 <스킬>-로 시작하는, 실행 비트 없는 일반 .md 파일이어야 합니다`);
+  }
+  guideReferences.set(owner, [...(guideReferences.get(owner) ?? []), name]);
+}
+
 const drifted = [];
 const expected = new Set();
 
@@ -180,14 +194,20 @@ for (const file of sources) {
     if (!source.isFile() || (source.mode & 0o7777) !== 0o755) {
       throw new Error(`${sourcePath}: 실행 계약은 mode 0755의 일반 파일이어야 합니다`);
     }
-    const runnerPath = join(dir, "references", runner);
-    const target = join("..", "..", "..", "claude", "scripts", runner);
-    if (symlinkTargetOf(runnerPath) !== target) {
-      drifted.push(`jhw-${cmd}/references/${runner}`);
+  }
+
+  for (const [folder, name] of [
+    ...(RUNNER_REFERENCES[cmd] ?? []).map((runner) => ["scripts", runner]),
+    ...(guideReferences.get(cmd) ?? []).map((guide) => ["guides", guide]),
+  ]) {
+    const referencePath = join(dir, "references", name);
+    const target = join("..", "..", "..", "claude", folder, name);
+    if (symlinkTargetOf(referencePath) !== target) {
+      drifted.push(`jhw-${cmd}/references/${name}`);
       if (!checkOnly) {
         mkdirSync(join(dir, "references"), { recursive: true });
-        rmSync(runnerPath, { force: true, recursive: true });
-        symlinkSync(target, runnerPath);
+        rmSync(referencePath, { force: true, recursive: true });
+        symlinkSync(target, referencePath);
       }
     }
   }
@@ -216,7 +236,7 @@ for (const name of expected) {
   const cmd = name.slice("jhw-".length);
   const dir = join(OUT_DIR, name);
   const allowed = new Set(["SKILL.md", "references"]);
-  const allowedReferences = new Set([`${cmd}.md`, ...(RUNNER_REFERENCES[cmd] ?? [])]);
+  const allowedReferences = new Set([`${cmd}.md`, ...(RUNNER_REFERENCES[cmd] ?? []), ...(guideReferences.get(cmd) ?? [])]);
 
   for (const entry of readdirSafe(dir)) {
     if (!allowed.has(entry)) orphans.push(`${name}/${entry}`);

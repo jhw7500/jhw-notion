@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { readSkillWithGuides } from "./test-support/skill-text.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -755,7 +756,7 @@ function assertStaticStartContract(label, markdown) {
 
 function assertCoordinateLessResumeContract(label, markdown) {
   const discovery = markdown.match(
-    /## 좌표 없는 Task\/Handoff 수신 발견\n([\s\S]*?)\n## 새 Task 시작/,
+    /## 좌표 없는 Task\/Handoff 수신 발견\n([\s\S]*?)\n## checkout과 Issue로 기존 formal Task 발견/,
   )?.[1];
   assert.ok(discovery, label + ": coordinate-less discovery must remain available");
   assert.match(discovery, /인자 없는[^\n]*\/jhw:task resume/,
@@ -812,7 +813,7 @@ function assertCoordinateLessResumeContract(label, markdown) {
     label + ": the measured recover cost explains why only the selected issue is checked");
 
   const resume = markdown.match(
-    /## 기존 Task 재개\n([\s\S]*?)\n### checkout과 Issue로 기존 formal Task 발견/,
+    /## 기존 Task 재개\n([\s\S]*?)\n## 종료/,
   )?.[1];
   assert.ok(resume, label + ": explicit Task resume route must remain available");
   assert.match(resume, /Task ID[^\n]*기존 재개/);
@@ -1228,7 +1229,7 @@ async function assertFinishConsumerContract(label, markdown) {
 }
 
 async function assertRepeatableTemporaryInputs(taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   const cases = [
     {
       name: "direct Temporary start forwards every done and scope",
@@ -1260,7 +1261,7 @@ async function assertRepeatableTemporaryInputs(taskPath) {
 }
 
 async function assertInvalidRepeatableTemporaryInputs(taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   const cases = [
     { name: "zero done count", envOverrides: { JHW_DONE_COUNT: "0" } },
     { name: "non-decimal scope count", envOverrides: { JHW_SCOPE_COUNT: "3x" } },
@@ -1377,7 +1378,7 @@ async function assertConversationWindowContract(label, markdown) {
 }
 
 async function assertConsumerContract(label, taskPath) {
-  const markdown = await readFile(taskPath, "utf8");
+  const markdown = readSkillWithGuides(taskPath);
   assertIssue274TaskGuidance(label, markdown);
   assertCoordinateLessResumeContract(label, markdown);
   assertStaticRecoveryDiscoveryContract(label, markdown);
@@ -1426,7 +1427,7 @@ async function assertConsumerContract(label, taskPath) {
 }
 
 async function main() {
-  const task = await readFile(canonicalTask, "utf8");
+  const task = readSkillWithGuides(canonicalTask);
   const missing = await runSwitchWorkflow(task, {
     status: "handoff", target: "formal", missingFinishRunner: true,
   });
