@@ -54,12 +54,14 @@ const view = { ...state.world }; for (const [at, change] of Object.entries(state
 if (state.after && fs.readFileSync(dir + '/log', 'utf8').includes(state.after[0])) Object.assign(view, state.after[1]);
 const option = name => { const i = argv.indexOf(name); return i < 0 ? undefined : argv[i + 1]; };
 const log = extra => fs.appendFileSync(dir + '/log', JSON.stringify({ argv, tick, ...extra }) + '\\n');
+// A plain process.stdout.write loses the rest of a long answer when the pipe is small, which happens on a busy host.
+const say = text => fs.writeFileSync(1, text);
 const give = value => {
   const query = option('--jq') ?? option('-q');
-  if (query === undefined) { process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value)); process.exit(0); }
+  if (query === undefined) { say(typeof value === 'string' ? value : JSON.stringify(value)); process.exit(0); }
   const r = spawnSync(${JSON.stringify(real.jq)}, ['-r', query], { input: JSON.stringify(value), encoding: 'utf8' });
   if (r.status !== 0) { process.stderr.write(r.stderr); log({ unknown: 'jq' }); process.exit(1); }
-  process.stdout.write(r.stdout); process.exit(0);
+  say(r.stdout); process.exit(0);
 };
 const what = argv.join(' ');
 if ((view.fail || []).some(part => what.includes(part))) { log({ failed: true }); process.stderr.write('gh: Bad gateway (HTTP 502)\\n'); process.exit(1); }
@@ -298,6 +300,55 @@ describe('pr-review-request.sh', { concurrency: 6 }, () => {
       3: { fail: [], reactions: { 9001: [reaction('+1', START + 5)] }, runs: [run(500, 9002, 'completed', 'success')], comments: [answer(9100, 500)] } } });
     assert.match(r.stdout, /^codex CLEAN .*\nclaude ANSWERED /, r.stderr);
     assert.deepEqual(r.recorded.map(({ status }) => status), ['CLEAN']);
+  });
+
+  for (const [name, input, stdout] of [
+    ['the Claude run', { reviewers: 'claude', world: { fail: ['claude.yml/runs'] } }, `claude FAILED reason=lookup_failed ${requestUrl(9001)}`],
+    ['the Claude answer', { reviewers: 'claude', world: { runs: [run(500, 9001, 'completed', 'success')] }, after: ['claude.yml/runs', { fail: ['issues/42/comments'] }] },
+      `claude FAILED reason=lookup_failed run=${RUN(500)} ${requestUrl(9001)}`],
+    ['the Codex signals', { reviewers: 'codex', world: { fail: ['pulls/42/reviews'] } }, `codex FAILED reason=signal_lookup_failed ${requestUrl(9001)}`],
+  ]) it(`does not call it silence when ${name} could not be read until the end`, async () => {
+    const r = await ask({ ...input, args: ['--timeout', '5'] });
+    assert.equal(r.stdout, `${stdout}\n`, r.stderr);
+    assert.equal(r.code, 5);
+    assert.deepEqual(r.recorded, []);
+  });
+
+  it('records the Codex answer that it read, even when the next lookup fails', async () => {
+    const r = await ask({ reviewers: 'codex', world: { reactions: { 9001: [reaction('+1', START + 5)] } },
+      after: ['issues/comments/9001/reactions', { fail: ['pulls/42/reviews'] }] });
+    assert.match(r.stdout, /^codex CLEAN /, r.stderr);
+    assert.deepEqual(r.recorded.map(({ status }) => status), ['CLEAN']);
+  });
+
+  it('tries again when the Codex answer could not be recorded, but not forever', async () => {
+    const signal = { reactions: { 9001: [reaction('+1', START + 5)] } };
+    const once = await ask({ reviewers: 'codex', later: { 1: { ...signal, fail: ['-X POST'] }, 2: { fail: [] } } });
+    assert.match(once.stdout, /^codex CLEAN /, once.stderr);
+    assert.deepEqual(once.recorded.map(({ status }) => status), ['CLEAN']);
+    const never = await ask({ reviewers: 'codex', later: { 1: { ...signal, fail: ['-X POST'] } } });
+    assert.equal(never.stdout, `codex FAILED reason=result_record_failed ${requestUrl(9001)}\n`, never.stderr);
+    assert.equal(never.code, 1);
+    assert.equal(never.seconds, 60);
+  });
+
+  it('asks nobody when the PR is merged during the checks, and stops waiting when it is merged later', async () => {
+    const checks = await ask({ reviewers: 'codex,claude', after: ['contents/.github/workflows/claude.yml', { state: 'MERGED' }] });
+    assert.equal(checks.code, 2, checks.stderr);
+    assert.match(checks.stderr, /^STOP pr_not_open: /m);
+    assert.deepEqual(checks.asked, []);
+    const waiting = await ask({ reviewers: 'claude', later: { 2: { state: 'MERGED' } } });
+    assert.equal(waiting.code, 2, waiting.stderr);
+    assert.match(waiting.stderr, /^STOP pr_not_open: /m);
+    assert.equal(waiting.seconds, 40);
+  });
+
+  it('says how to go on when a Codex request for another head is still open', async () => {
+    const r = await ask({ reviewers: 'codex,claude', world: { comments: [codexRequest(800, START - 120, '7'.repeat(40)).comment] } });
+    assert.equal(r.code, 4, r.stderr);
+    assert.match(r.stderr, /^an earlier Codex request .* older than 20 minutes.*--reviewers claude/m);
+    assert.match(r.stderr, /^STOP app_review_pending: /m);
+    assert.deepEqual(r.asked, []);
   });
 
   it('gives up when the PR stays unreadable', async () => {
