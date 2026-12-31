@@ -8,6 +8,16 @@ disable-model-invocation: true
 
 ## 결과 해석
 
+다음 코드의 규칙은 다른 파일에 있다. 그 파일을 읽고 따른다.
+
+| 코드 | 규칙이 있는 곳 |
+|---|---|
+| formal start의 `TASK_CONTRACT_MISMATCH`(이미 등록된 Task가 있고 보낸 계약이 저장된 계약과 다름), `TASK_NOT_FOUND` | `task-discover.md` |
+| `TASK_CONTRACT_MISMATCH`, `TASK_CONTRACT_REQUIRED`, `TASK_CONTRACT_ACTIVE`, `RESOURCE_AUTHORITY_MISMATCH`, `RESOURCE_AUTHORITY_UNSUPPORTED`, `PARENT_ROLE_DEMOTION_BLOCKED` | `task-create.md`의 「Work Contract 구성과 migration」 |
+| `TASK_COMPLETED`, `WORKTREE_CLEANUP_REQUIRED` | `task.md`의 「기존 Task 재개」. 정리는 `task-recovery.md` |
+| `WORKTREE_CREATE_PENDING` | `task-recovery.md` |
+| `GUARD_PROTOCOL_MISMATCH` | `task-guard.md` |
+
 - `CHECKOUT_REMOTE_MISMATCH`: checkout의 `origin`이 Repository Record나 `repository register`에 준 `--slug`와 다르거나, `origin`의 fetch 주소와 push 주소가 서로 다른 저장소를 가리킨다. `git remote get-url --all origin`과 `git remote get-url --push --all origin`이 의도한 저장소 하나를 가리키는지, `--repo-path`와 `--slug`가 의도한 값인지 확인한다. 주소를 바꾸기 전에 사용자에게 확인한다. Issue URL의 저장소가 다르면 `ISSUE_REPOSITORY_MISMATCH`가 난다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `removed_checkout_present`: `worktree_ref`의 removed tombstone 경로에 checkout이 다시 생긴 상태다. 해당 ref의 실제 사용 여부를 확인하고 격리·정리한다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_target_invalid`: `worktree_ref`가 가리키는 path 또는 repository identity가 없거나 안전한 디렉터리가 아니다. 해당 mapping target을 복구한다.

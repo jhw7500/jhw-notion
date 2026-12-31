@@ -35,10 +35,10 @@ Codex 사용량 한도 응답은 자동 제외하지 않고 `FAILED`로 머지�
 |---|---|
 | 리뷰 신호를 모으거나 리뷰어를 판정할 때(동작 순서 3~5) | `pr-review-verdict.md` |
 | 리뷰어의 run이나 state가 실패했거나, 리뷰어를 판정에서 빼자는 말이 나왔을 때 | `pr-review-failures.md` |
-| 라운드 값을 정하거나 App 리뷰를 요청할 때, 예산 승인이 필요할 때, `--auto-fix`로 재푸시할 때 | `pr-rounds.md` |
+| 라운드 값을 정하거나 App 리뷰를 요청할 때, App의 결과가 `TIMEOUT`이나 `FAILED`일 때, 예산 승인이 필요할 때, `--auto-fix`로 재푸시할 때 | `pr-rounds.md` |
 | 머지 함수를 부르기 전, 또는 그 함수가 거부했을 때(동작 순서 7) | `pr-merge.md` |
-| 이미 열린 PR에서 고른 리뷰어에게만 요청할 때 | `pr-review-request.md` |
-| 댓글로 리뷰어를 직접 부르거나 자동 라운드가 소진됐을 때 | `pr-mentions.md` |
+| 이미 열린 PR에서 고른 리뷰어에게만 요청할 때, 또는 리뷰 계획에서 빠진 App의 사유(`JHW_PR_UNAVAILABLE_APPS`)를 보고할 때 | `pr-review-request.md` |
+| 댓글로 리뷰어를 직접 부르거나, 자동 라운드가 소진됐거나, workflow가 `workflow_event_contract_unsupported`로 빠졌을 때 | `pr-mentions.md` |
 
 | 도구 | 안내 파일 디렉터리 |
 |---|---|

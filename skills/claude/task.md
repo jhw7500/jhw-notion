@@ -13,11 +13,11 @@ argument-hint: "(start | child-start | contract | completion-ready | promote | h
 
 | 이 단계에서 | 먼저 읽을 파일 |
 |---|---|
-| Task ID 없이 재개할 때: Issue만 있거나, `HANDOFF*.md`·"태스크 받아서"·인자 없는 resume | `task-discover.md` |
+| Task ID 없이 재개할 때(Issue만 있거나, `HANDOFF*.md`·"태스크 받아서"·인자 없는 resume), 또는 formal start가 `TASK_CONTRACT_MISMATCH`·`TASK_ALREADY_CLAIMED`로 끝났을 때 | `task-discover.md` |
 | Temporary·child Task를 시작하거나, Work Contract를 바꾸거나, Handoff 조회·promotion을 할 때 | `task-create.md` |
 | 현재 Task를 끝내고 다른 Task로 넘어갈 때(switch) | `task-switch.md` |
 | 끝나지 않은 Claim을 확인·종료·인수할 때, 끝난 Task의 남은 작업본을 정리할 때 | `task-recovery.md` |
-| 명령이 0이 아닌 코드로 끝났거나 `reason`·`cleanup_error`를 받았을 때 | `task-results.md` |
+| 명령이 0이 아닌 코드로 끝났거나 `reason`·`cleanup_error`·`journal_warning`을 받았을 때 | `task-results.md` |
 | Guard 진단 명령이나 관찰 모드를 다룰 때 | `task-guard.md` |
 
 | 도구 | 안내 파일 디렉터리 |
@@ -141,6 +141,20 @@ node -e '
   --origin-adapter '<claude|codex|gemini|opencode>' --session '<session-id>'
 ```
 <!-- task-start-contract: resume:end -->
+
+formal Task 재개 중 `TASK_COMPLETED`는 live GitHub Issue가 닫혔음을 뜻한다. checkout 기반 discovery(`task-discover.md`)로 최신 released Claim과 cleanup 상태를 확인한다.
+
+성공 결과에 `latest_handoff`가 있을 때만 그것을 재개 context로 보여준다. `latest_handoff`가 없고(강제종료 등) 사용자가 컨텍스트 복구를 요청하면 repo root의 `HANDOFF.<세션>.md`를 보조 context로 읽을 수 있다 — Task 좌표·상태·증거는 command 결과만 정본이다. `TASK_COMPLETED`, `WORKTREE_CLEANUP_REQUIRED`, source/Project/repository mismatch이면 멈춘다. cleanup이 필요하면 `task-recovery.md`의 exact released-generation 절차를 먼저 승인받는다.
+
+기존 `task start --task ...`에는 registration/contract flag(`--project`, `--repo-id`, Issue/temporary 필드, `--role`, `--grant`, `--depends`)를 섞지 않는다. CLI는 이를 무시하지 않고 `INVALID_CLI_ARGUMENT`로 거부한다.
+
+활성 Claim 확인만 요청받았으면:
+
+```bash
+"$HOME/.local/bin/jhw-control-host" task status --task <tsk-id> [--claim <active-claim-id>]
+```
+
+owner(host/branch/worktree), dirty/ahead/behind와 current Claim을 보여준다. 다른 owner이면 작업하지 않는다.
 
 ## 종료
 

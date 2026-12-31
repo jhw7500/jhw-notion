@@ -47,17 +47,3 @@ disable-model-invocation: true
 - `TASK_ALREADY_CLAIMED`: 반환된 exact Claim 좌표를 recovery status로 확인하고 자동 takeover하지 않는다.
 
 `active`에서 session ID, absolute path, Project/Repository 내부 좌표, Work Contract, token, raw message와 다른 result field를 표시하지 않는다. `inactive`에서 `handoff.available: true`인 경우에만 반환된 bounded latest Handoff를 재개 context로 사용한다. discovery가 nonzero이면 stable `error.code`만 보고 멈추며 registration fallback이나 자동 retry를 하지 않는다.
-
-formal Task 재개 중 `TASK_COMPLETED`는 live GitHub Issue가 닫혔음을 뜻한다. checkout 기반 discovery로 최신 released Claim과 cleanup 상태를 확인한다.
-
-성공 결과에 `latest_handoff`가 있을 때만 그것을 재개 context로 보여준다. `latest_handoff`가 없고(강제종료 등) 사용자가 컨텍스트 복구를 요청하면 repo root의 `HANDOFF.<세션>.md`를 보조 context로 읽을 수 있다 — Task 좌표·상태·증거는 command 결과만 정본이다. `TASK_COMPLETED`, `WORKTREE_CLEANUP_REQUIRED`, source/Project/repository mismatch이면 멈춘다. cleanup이 필요하면 `task-recovery.md`의 exact released-generation 절차를 먼저 승인받는다.
-
-기존 `task start --task ...`에는 registration/contract flag(`--project`, `--repo-id`, Issue/temporary 필드, `--role`, `--grant`, `--depends`)를 섞지 않는다. CLI는 이를 무시하지 않고 `INVALID_CLI_ARGUMENT`로 거부한다.
-
-활성 Claim 확인만 요청받았으면:
-
-```bash
-"$HOME/.local/bin/jhw-control-host" task status --task <tsk-id> [--claim <active-claim-id>]
-```
-
-owner(host/branch/worktree), dirty/ahead/behind와 current Claim을 보여준다. 다른 owner이면 작업하지 않는다.
