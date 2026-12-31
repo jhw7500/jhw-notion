@@ -328,8 +328,66 @@ describe('pr-review-request.sh', { concurrency: 6 }, () => {
     assert.deepEqual(once.recorded.map(({ status }) => status), ['CLEAN']);
     const never = await ask({ reviewers: 'codex', later: { 1: { ...signal, fail: ['-X POST'] } } });
     assert.equal(never.stdout, `codex FAILED reason=result_record_failed ${requestUrl(9001)}\n`, never.stderr);
-    assert.equal(never.code, 1);
+    assert.equal(never.code, 5, 'the reviewer did answer');
     assert.equal(never.seconds, 60);
+  });
+
+  const clean = { reactions: { 9001: [reaction('+1', START + 5)] } };
+  const finished = { runs: [run(500, 9001, 'completed', 'success')] };
+  const refusal = { comments: [{ id: 9500, user: { login: BOT, type: 'Bot' }, created_at: iso(START + 5), html_url: 'https://github.com/example/repo/pull/42#issuecomment-9500',
+    body: 'You have reached your Codex usage limits for code reviews.' }] };
+  for (const [name, input, code, stdout] of [
+    ['a Codex answer read in the last look but not recorded', { reviewers: 'codex', later: { 3: { ...clean, fail: ['-X POST'] } } }, 5,
+      `codex FAILED reason=result_record_failed ${requestUrl(9001)}`],
+    ['a Codex answer not recorded and then unreadable', { reviewers: 'codex', later: { 2: { ...clean, fail: ['-X POST'] }, 3: { fail: ['pulls/42/reviews'] } } }, 5,
+      `codex FAILED reason=result_record_failed ${requestUrl(9001)}`],
+    ['a Codex refusal read in the last look but not recorded', { reviewers: 'codex', later: { 3: { ...refusal, fail: ['-X POST'] } } }, 1,
+      `codex FAILED reason=reviewer_response_failed ${requestUrl(9001)}`],
+    ['a silent Codex whose timeout could not be recorded', { reviewers: 'codex', later: { 1: { fail: ['-X POST'] } } }, 1, `codex TIMEOUT ${requestUrl(9001)}`],
+    ['a withdrawn Codex answer that was not recorded', { reviewers: 'codex', later: { 1: { ...clean, fail: ['-X POST'] }, 3: { reactions: {} } } }, 1,
+      `codex TIMEOUT ${requestUrl(9001)}`],
+    ['a Claude run that ended without an answer', { reviewers: 'claude', later: { 3: finished } }, 1,
+      `claude FAILED reason=answer_missing run=${RUN(500)} ${requestUrl(9001)}`],
+    ['a Claude run that was started again', { reviewers: 'claude', later: { 2: finished, 3: { runs: [run(500, 9001, 'in_progress', null)] } } }, 1,
+      `claude TIMEOUT run=${RUN(500)} ${requestUrl(9001)}`],
+  ]) it(`says at the time limit what it knows about ${name}`, async () => {
+    const r = await ask({ ...input, args: ['--timeout', '1'] });
+    assert.equal(r.stdout, `${stdout}\n`, r.stderr);
+    assert.equal(r.code, code);
+    assert.equal(r.seconds, 60);
+  });
+
+  it('reports a Codex refusal as itself when it cannot be recorded, also after a recorded timeout', async () => {
+    const never = await ask({ reviewers: 'codex', later: { 1: { ...refusal, fail: ['-X POST'] } } });
+    const silent = await ask({ reviewers: 'codex', args: ['--timeout', '1'] });
+    assert.deepEqual(silent.recorded.map(({ status }) => status), ['TIMEOUT'], silent.stderr);
+    const again = await ask({ reviewers: 'codex', posted: silent.posted, world: refusal });
+    for (const r of [never, again]) {
+      assert.equal(r.stdout, `codex FAILED reason=reviewer_response_failed ${requestUrl(9001)}\n`, r.stderr);
+      assert.equal(r.code, 1);
+    }
+  });
+
+  const both = { reviewers: 'codex,claude' };
+  const claudeAnswer = { runs: [run(500, 9002, 'completed', 'success')], comments: [answer(9100, 500)] };
+  for (const [name, later, stdout] of [
+    ['only Codex has answered', { 1: clean, 2: { state: 'MERGED' } }, `codex CLEAN blocking=0 ${requestUrl(9001)}\n`],
+    ['only Claude has answered', { 1: claudeAnswer, 2: { state: 'CLOSED' } }, `claude ANSWERED answer=https://github.com/example/repo/pull/42#issuecomment-9100 ${requestUrl(9002)}\n`],
+    ['a Codex answer is not recorded yet', { 1: { ...clean, fail: ['-X POST'] }, 2: { state: 'MERGED' } }, `codex FAILED reason=result_record_failed ${requestUrl(9001)}\n`],
+    ['a Codex answer was withdrawn before it was recorded', { 1: { ...clean, fail: ['-X POST'] }, 2: { reactions: {} }, 3: { state: 'MERGED' } }, ''],
+    ['nobody has answered', { 2: { state: 'MERGED' } }, ''],
+  ]) it(`prints what it has read when the PR is closed while ${name}`, async () => {
+    const r = await ask({ ...both, later });
+    assert.equal(r.stdout, stdout, r.stderr);
+    assert.match(r.stderr, /^STOP pr_not_open: /m);
+    assert.equal(r.code, 2);
+    assert.equal(r.seconds, 20 * Math.max(...Object.keys(later)));
+  });
+
+  it('reports a finished wait as usual when the PR is merged right after the last answer', async () => {
+    const r = await ask({ ...both, later: { 1: { ...clean, ...claudeAnswer } }, after: ['app-review-result-state:', { state: 'MERGED' }] });
+    assert.match(r.stdout, /^codex CLEAN .*\nclaude ANSWERED /, r.stderr);
+    assert.equal(r.code, 0);
   });
 
   it('asks nobody when the PR is merged during the checks, and stops waiting when it is merged later', async () => {
