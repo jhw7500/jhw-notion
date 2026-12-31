@@ -35,7 +35,7 @@ const EXCLUDED = new Set(["AGENTS.md"]);
 const REF_TARGET = (cmd) => join("..", "..", "..", "claude", `${cmd}.md`);
 const RUNNER_REFERENCES = {
   issue: ["issue-contract.sh"],
-  pr: ["pr-review-mode.sh", "pr-round-contract.sh", "pr-round-execute.sh"],
+  pr: ["pr-review-mode.sh", "pr-review-request.sh", "pr-round-contract.sh", "pr-round-execute.sh"],
   task: ["task-finish.sh"],
 };
 

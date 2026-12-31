@@ -2510,6 +2510,25 @@ async function main() {
       ].join("\n"),
     );
     assert.match(enabledWithoutCanary.stdout, /gemini-code-assist\tcanary_unavailable/);
+    // A check that did not work must not read as "this App is not here".
+    const uncheckedApps = await run(baseState({ failEndpoints: ["issues/comments?"] }), [
+      "jhw_pr_prepare_review_plan request",
+      "printf 'eligible=%s\\n%s\\n' \"$JHW_PR_ELIGIBLE_APPS\" \"$JHW_PR_UNAVAILABLE_APPS\"",
+      "found=\"$(jhw_pr_discover_app_reviewers)\"; printf 'discover=%s found=%s\\n' \"$?\" \"$found\"",
+      `jhw_pr_request_app_review gemini-code-assist ${currentHead} || true`,
+    ].join("\n"));
+    assert.equal(uncheckedApps.stdout,
+      "eligible=\ncodex\tcanary_check_failed\ngemini-code-assist\tcanary_check_failed\ndiscover=1 found=\n");
+    assert.match(uncheckedApps.stderr, /^codex: canary_check_failed\ngemini-code-assist: canary_check_failed$/m);
+    assert.match(uncheckedApps.stderr, /TRIGGER_FAILED: canary_check_failed/);
+    assert.equal(uncheckedApps.log.filter((args) => args.includes("POST")).length, 0);
+    const absentApps = await run(baseState({ appComments: [], appPullComments: [], appRequestComments: [], appReviews: [], appPrReactions: [] }), [
+      "jhw_pr_prepare_review_plan request",
+      "printf '%s\\n' \"$JHW_PR_UNAVAILABLE_APPS\"",
+      "found=\"$(jhw_pr_discover_app_reviewers)\"; printf 'discover=%s found=%s\\n' \"$?\" \"$found\"",
+    ].join("\n"));
+    assert.equal(absentApps.stdout, "codex\tcanary_unavailable\ngemini-code-assist\tcanary_unavailable\ndiscover=0 found=\n");
+    assert.doesNotMatch(absentApps.stderr, /canary_check_failed/);
     const directEnabledWithoutCanary = await runResult(
       baseState({
         appComments: [{

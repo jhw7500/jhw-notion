@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const commandDir = join(repoRoot, "skills", "claude");
 const entries = readdirSync(commandDir).sort();
-const runnerNames = ["issue-contract.sh", "pr-review-mode.sh", "pr-round-contract.sh", "pr-round-execute.sh", "task-finish.sh"];
+const runnerNames = ["issue-contract.sh", "pr-review-mode.sh", "pr-review-request.sh", "pr-round-contract.sh", "pr-round-execute.sh", "task-finish.sh"];
 let skillCount = 0;
 
 assert.ok(entries.length > 0, "skills/claude must contain skill documents");

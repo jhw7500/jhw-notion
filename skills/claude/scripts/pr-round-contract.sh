@@ -532,8 +532,13 @@ jhw_pr_request_app_review() {
         jhw_pr_app_request_failed policy_disabled
         return
       fi
-      if ! jhw_pr_repo_has_app_canary gemini-code-assist >/dev/null; then
+      if jhw_pr_repo_has_app_canary gemini-code-assist >/dev/null; then
+        :
+      elif (( $? == 3 )); then
         jhw_pr_app_request_failed canary_unavailable
+        return
+      else
+        jhw_pr_app_request_failed canary_check_failed
         return
       fi
       command='/gemini review'

@@ -1061,15 +1061,19 @@ jhw_pr_repo_has_app_canary() {
   jhw_pr_select_app_canary "$reviewer" graphql <<<"$review_raw"
 }
 
+# jhw_pr_repo_has_app_canary returns 3 when it found no evidence. Any other failure means that the check itself did not work.
 jhw_pr_discover_app_reviewers() {
-  local app_actor
-  if app_actor="$(jhw_pr_repo_has_app_canary codex)"; then
-    printf 'codex\n'
-  fi
-  if jhw_pr_gemini_code_assist_enabled &&
-    app_actor="$(jhw_pr_repo_has_app_canary gemini-code-assist)"; then
-    printf 'gemini-code-assist\n'
-  fi
+  local name failed=0
+  for name in codex gemini-code-assist; do
+    [[ "$name" == codex ]] || jhw_pr_gemini_code_assist_enabled || continue
+    if jhw_pr_repo_has_app_canary "$name" >/dev/null; then
+      printf '%s\n' "$name"
+    elif (( $? != 3 )); then
+      echo "$name: canary_check_failed" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
 }
 
 jhw_pr_workflow_enabled() {
@@ -1362,6 +1366,8 @@ jhw_pr_prepare_review_plan() {
         JHW_PR_CODEX_APP_ACTOR="$app_actor"
       fi
       continue
+    elif (( $? != 3 )); then
+      reason=canary_check_failed
     fi
     [[ -z "$JHW_PR_UNAVAILABLE_APPS" ]] || JHW_PR_UNAVAILABLE_APPS+=$'\n'
     JHW_PR_UNAVAILABLE_APPS+="$name"$'\t'"$reason"
