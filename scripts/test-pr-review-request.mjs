@@ -334,11 +334,15 @@ describe('pr-review-request.sh', { concurrency: 6 }, () => {
 
   const clean = { reactions: { 9001: [reaction('+1', START + 5)] } };
   const finished = { runs: [run(500, 9001, 'completed', 'success')] };
+  const refusal = { comments: [{ id: 9500, user: { login: BOT, type: 'Bot' }, created_at: iso(START + 5), html_url: 'https://github.com/example/repo/pull/42#issuecomment-9500',
+    body: 'You have reached your Codex usage limits for code reviews.' }] };
   for (const [name, input, code, stdout] of [
     ['a Codex answer read in the last look but not recorded', { reviewers: 'codex', later: { 3: { ...clean, fail: ['-X POST'] } } }, 5,
       `codex FAILED reason=result_record_failed ${requestUrl(9001)}`],
     ['a Codex answer not recorded and then unreadable', { reviewers: 'codex', later: { 2: { ...clean, fail: ['-X POST'] }, 3: { fail: ['pulls/42/reviews'] } } }, 5,
       `codex FAILED reason=result_record_failed ${requestUrl(9001)}`],
+    ['a Codex refusal read in the last look but not recorded', { reviewers: 'codex', later: { 3: { ...refusal, fail: ['-X POST'] } } }, 1,
+      `codex FAILED reason=reviewer_response_failed ${requestUrl(9001)}`],
     ['a silent Codex whose timeout could not be recorded', { reviewers: 'codex', later: { 1: { fail: ['-X POST'] } } }, 1, `codex TIMEOUT ${requestUrl(9001)}`],
     ['a withdrawn Codex answer that was not recorded', { reviewers: 'codex', later: { 1: { ...clean, fail: ['-X POST'] }, 3: { reactions: {} } } }, 1,
       `codex TIMEOUT ${requestUrl(9001)}`],
@@ -351,6 +355,17 @@ describe('pr-review-request.sh', { concurrency: 6 }, () => {
     assert.equal(r.stdout, `${stdout}\n`, r.stderr);
     assert.equal(r.code, code);
     assert.equal(r.seconds, 60);
+  });
+
+  it('reports a Codex refusal as itself when it cannot be recorded, also after a recorded timeout', async () => {
+    const never = await ask({ reviewers: 'codex', later: { 1: { ...refusal, fail: ['-X POST'] } } });
+    const silent = await ask({ reviewers: 'codex', args: ['--timeout', '1'] });
+    assert.deepEqual(silent.recorded.map(({ status }) => status), ['TIMEOUT'], silent.stderr);
+    const again = await ask({ reviewers: 'codex', posted: silent.posted, world: refusal });
+    for (const r of [never, again]) {
+      assert.equal(r.stdout, `codex FAILED reason=reviewer_response_failed ${requestUrl(9001)}\n`, r.stderr);
+      assert.equal(r.code, 1);
+    }
   });
 
   const both = { reviewers: 'codex,claude' };
