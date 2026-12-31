@@ -4,8 +4,10 @@
 #   bash pr-review-request.sh --repo <owner/repo> --pr <number> --reviewers codex,claude [--timeout <minutes>]
 #     [--approve-app-review <reviewer>:<token>] [--override-app-review <reviewer>:<token> --override-reason <reason>]
 # Exit codes: 0 every reviewer answered (read the answers; this is not an approval), 1 a reviewer did not answer,
-# 2 wrong arguments, PR or checkout, 3 the PR moved while waiting, 4 the App review budget stopped the request,
-# 5 a tool or a GitHub lookup failed (a line with the reason lookup_failed: it failed until the end of the wait).
+# 2 wrong arguments, PR or checkout (if the PR is closed while waiting, what was already read is printed first),
+# 3 the PR moved while waiting, 4 the App review budget stopped the request, 5 a tool or a GitHub call failed
+# (lookup_failed on a line: it failed until the end of the wait; result_record_failed: Codex answered, but the
+# answer could not be recorded on the PR).
 set -u
 
 stop() {
@@ -189,16 +191,19 @@ now() { date +%s; }
 wait_started="$(now)"
 deadline=$(( wait_started + timeout * 60 ))
 
-# *_unread is 1 while the last look could not read GitHub, so that the end of the wait is not reported as silence.
+# What the last looks found, so that the end of the wait is not reported as silence: *_unread is 1 when GitHub could
+# not be read, codex_unsaved is 1 when Codex answered but that is not recorded yet, and claude_silent counts the looks
+# at a finished run without an answer.
 look_at_codex() {
   _ship_codex_signal_status
   codex_unread=0
   case "$SHIP_CODEX_REVIEW_STATUS:${SHIP_CODEX_REVIEW_REASON:-}" in
-    PENDING:*|FAILED:review_scope_changed) return ;;
+    PENDING:*|FAILED:review_scope_changed) codex_unsaved=0 codex_unrecorded=0; return ;;
     # A failed lookup says nothing about the reviewer, so it is never recorded on the PR.
     FAILED:signal_lookup_failed) codex_unread=1; return ;;
     # A request that is being reused can be older than the timeout; this run still waits its own full time.
-    TIMEOUT:*) (( $(now) >= deadline )) || return ;;
+    TIMEOUT:*) codex_unsaved=0 codex_unrecorded=0; (( $(now) >= deadline )) || return ;;
+    *) codex_unsaved=1 ;;
   esac
   _ship_codex_record_signal || (( ++codex_unrecorded >= 3 )) || return
   want_codex="$SHIP_CODEX_REVIEW_STATUS"
@@ -219,7 +224,7 @@ look_at_claude() {
   IFS=$'\t' read -r id status conclusion url extra <<<"$(LC_ALL=C sort -n <<<"$raw" | tail -n 1)"
   [[ "$id" =~ ^[1-9][0-9]*$ && -n "$url" && -z "$extra" ]] || return
   claude_link="run=$url"
-  [[ "$status" == completed ]] || { claude_unread=0; return; }
+  [[ "$status" == completed ]] || { claude_unread=0 claude_silent=0; return; }
   [[ "$conclusion" == success ]] || { want_claude=FAILED; claude_reason="workflow_$conclusion"; return; }
   answer="$(gh api "repos/$REPO_NWO/issues/$PR/comments?per_page=100" --paginate \
     --jq ".[] | select(.user.type == \"Bot\" and .id > $claude_id and ((.body // \"\") | contains(\"($url)\"))) | [(if (.body | startswith(\"**Claude encountered an error\")) then \"error\" else \"answer\" end), .html_url] | @tsv" 2>/dev/null)" || return
@@ -237,26 +242,31 @@ look_at_claude() {
   fi
 }
 
-claude_link='' claude_silent=0 claude_unread=0 codex_unread=0 codex_unrecorded=0 unreadable=0
+# Give every reviewer that is still pending what the last looks found, or the status ${1} when they found nothing.
+end_wait() {
+  if [[ "$want_codex" == pending ]]; then
+    want_codex="${1}"
+    (( codex_unread == 0 )) || { want_codex=FAILED; codex_reason=signal_lookup_failed; }
+    (( codex_unsaved == 0 )) || { want_codex=FAILED; codex_reason=result_record_failed; }
+  fi
+  if [[ "$want_claude" == pending ]]; then
+    want_claude="${1}"
+    (( claude_silent == 0 )) || { want_claude=FAILED; claude_reason=answer_missing; }
+    (( claude_unread == 0 )) || { want_claude=FAILED; claude_reason=lookup_failed; }
+  fi
+}
+
+claude_link='' claude_silent=0 claude_unread=0 codex_unread=0 codex_unsaved=0 codex_unrecorded=0 unreadable=0 closed=0
 while :; do
   # The loop ends only on a look at the PR that came after the last answer was read.
   if read_scope; then
     unreadable=0
     stop_if_moved
     [[ "$want_codex" == pending || "$want_claude" == pending ]] || break
-    stop_if_not_open
+    [[ "$scope_state" == OPEN ]] || { closed=1; end_wait pending; break; }
     [[ "$want_codex" != pending ]] || look_at_codex
     [[ "$want_claude" != pending ]] || look_at_claude
-    if (( $(now) >= deadline )); then
-      if [[ "$want_codex" == pending ]]; then
-        want_codex=TIMEOUT
-        (( codex_unread == 0 )) || { want_codex=FAILED; codex_reason=signal_lookup_failed; }
-      fi
-      if [[ "$want_claude" == pending ]]; then
-        want_claude=TIMEOUT
-        (( claude_unread == 0 )) || { want_claude=FAILED; claude_reason=lookup_failed; }
-      fi
-    fi
+    (( $(now) < deadline )) || end_wait TIMEOUT
     [[ "$want_codex" == pending || "$want_claude" == pending ]] || continue
   else
     (( ++unreadable < 10 )) || stop 5 pr_lookup_failed "PR #$PR could not be read ten times in a row; run this again to go on waiting"
@@ -273,16 +283,17 @@ report() {
   printf '%s\n' "$line"
   case "${2}:${3}" in
     CLEAN:*|FEEDBACK:*|ANSWERED:*) ;;
-    *lookup_failed) result=5 ;;
+    *lookup_failed|*:result_record_failed) result=5 ;;
     *) (( result == 5 )) || result=1 ;;
   esac
 }
-if [[ -n "$want_codex" ]]; then
+if [[ -n "$want_codex" && "$want_codex" != pending ]]; then
   detail=''
   [[ "$want_codex" != CLEAN && "$want_codex" != FEEDBACK ]] || detail="blocking=${SHIP_CODEX_BLOCKING_COUNT:-0}"
   report codex "$want_codex" "$codex_reason" "$detail" "$codex_id"
 fi
-if [[ -n "$want_claude" ]]; then
+if [[ -n "$want_claude" && "$want_claude" != pending ]]; then
   report claude "$want_claude" "$claude_reason" "$claude_link" "$claude_id"
 fi
+(( closed == 0 )) || stop_if_not_open
 exit "$result"
