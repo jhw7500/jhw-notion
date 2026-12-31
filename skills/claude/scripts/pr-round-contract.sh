@@ -532,8 +532,13 @@ jhw_pr_request_app_review() {
         jhw_pr_app_request_failed policy_disabled
         return
       fi
-      if ! jhw_pr_repo_has_app_canary gemini-code-assist >/dev/null; then
+      if jhw_pr_repo_has_app_canary gemini-code-assist >/dev/null; then
+        :
+      elif (( $? == 3 )); then
         jhw_pr_app_request_failed canary_unavailable
+        return
+      else
+        jhw_pr_app_request_failed canary_check_failed
         return
       fi
       command='/gemini review'
@@ -1674,8 +1679,15 @@ _ship_codex_signal_status() {
 }
 
 ship_codex_signal_status() {
-  local signal_rc reason
+  local signal_rc
   _ship_codex_signal_status && signal_rc=0 || signal_rc=$?
+  _ship_codex_record_signal || return 1
+  return "$signal_rc"
+}
+
+# Record the status that _ship_codex_signal_status just read, without reading it again.
+_ship_codex_record_signal() {
+  local reason
   case "${SHIP_CODEX_REVIEW_STATUS:-}" in
     CLEAN|FEEDBACK|FAILED|TIMEOUT)
       if [[ "${SHIP_CODEX_REVIEW_STATUS:-}" == FEEDBACK && -n "${SHIP_CODEX_FINDING_BODIES:-}" ]]; then
@@ -1697,7 +1709,6 @@ ship_codex_signal_status() {
         }
       ;;
   esac
-  return "$signal_rc"
 }
 
 ship_signal_dirs_match() {

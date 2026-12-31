@@ -22,7 +22,7 @@ async function fixture(run) {
       await writeFile(join(root, `skills/claude/${command}.md`), `---\ndescription: ${command} contract\n---\n`);
     }
     for (const [name, text] of [['issue-contract.sh', 'issue-runner'], ['task-finish.sh', 'task-runner'],
-      ['pr-review-mode.sh', 'pr-mode'], ['pr-round-contract.sh', 'pr-round'], ['pr-round-execute.sh', 'pr-execute']]) {
+      ['pr-review-mode.sh', 'pr-mode'], ['pr-review-request.sh', 'pr-request'], ['pr-round-contract.sh', 'pr-round'], ['pr-round-execute.sh', 'pr-execute']]) {
       await writeFile(join(root, 'skills/claude/scripts', name), `#!/bin/bash\nprintf '%s\\n' '${text}' "$@"\n`, { mode: 0o755 });
       await chmod(join(root, 'skills/claude/scripts', name), 0o755);
     }
@@ -42,6 +42,7 @@ test('generated helper references execute the correct canonical runner and survi
       ['issue', 'issue-contract.sh', 'issue-runner'],
       ['task', 'task-finish.sh', 'task-runner'],
       ['pr', 'pr-review-mode.sh', 'pr-mode'],
+      ['pr', 'pr-review-request.sh', 'pr-request'],
       ['pr', 'pr-round-contract.sh', 'pr-round'],
       ['pr', 'pr-round-execute.sh', 'pr-execute'],
     ]) {

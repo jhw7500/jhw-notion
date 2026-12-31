@@ -229,7 +229,7 @@ test('generated skill .omx state is rejected and its private stage is removed', 
 });
 
 test('skill runner bytes and modes are manifest-bound without requiring them in retained releases', async t => {
-  const runners = [['issue', 'issue-contract.sh'], ['task', 'task-finish.sh'], ['pr', 'pr-review-mode.sh'],
+  const runners = [['issue', 'issue-contract.sh'], ['task', 'task-finish.sh'], ['pr', 'pr-review-mode.sh'], ['pr', 'pr-review-request.sh'],
     ['pr', 'pr-round-contract.sh'], ['pr', 'pr-round-execute.sh']];
   const root = fixture(t);
   const retained = await prepare(root);

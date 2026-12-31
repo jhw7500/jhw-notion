@@ -3836,6 +3836,7 @@ run_skill_contracts() {
   node "$REPO_ROOT/scripts/test-review-skill-contract.mjs"
   node "$REPO_ROOT/scripts/test-task-skill-contract.mjs"
   node "$REPO_ROOT/scripts/test-load-skill-contract.mjs"
+  node --test "$REPO_ROOT/scripts/test-pr-review-request.mjs"
   node "$REPO_ROOT/scripts/test-skill-alias-contract.mjs"
   node "$REPO_ROOT/scripts/test-claude-command-dir-contract.mjs"
 }
