@@ -318,15 +318,12 @@ describe("control process boundary", () => {
     pending.finally(() => { settled = true; }).catch(() => undefined);
 
     try {
-      for (let turn = 0; turn < 10_000 && descendantPid === undefined; turn += 1) {
-        try {
-          descendantPid = Number.parseInt(await readFile(marker, "utf8"), 10);
-        } catch (cause) {
-          if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-      }
-      expect(Number.isSafeInteger(descendantPid)).toBe(true);
+      // The marker exists before its content does, so an empty read means "not yet".
+      descendantPid = await vi.waitFor(async () => {
+        const pid = Number.parseInt(await readFile(marker, "utf8"), 10);
+        expect(Number.isSafeInteger(pid)).toBe(true);
+        return pid;
+      }, { timeout: 10_000, interval: 10 });
       controller.abort();
       for (let turn = 0; turn < 10_000 && !settled; turn += 1) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -340,6 +337,8 @@ describe("control process boundary", () => {
       expect(settledBeforeCleanup).toBe(true);
       expect(error).toMatchObject({ code: "COMMAND_ABORTED" });
     } finally {
+      // A failure above must not leave the process tree running.
+      controller.abort();
       if (descendantPid) {
         try { process.kill(descendantPid, "SIGKILL"); } catch { /* already stopped */ }
       }
