@@ -997,7 +997,9 @@ export class MutationLock implements MutationLockPort {
           if ((info.mode & 0o777) !== 0o600) {
             throw new ControlError("UNSAFE_STATE_PATH", "Host lock mode is not private");
           }
-        } else {
+        } else if ((info.mode & 0o7777) !== 0o600) {
+          // Only when needed: chmod moves ctime even for the same mode, and another process may
+          // already hold a strict snapshot of a lock this one has just created.
           await lockFile.chmod(0o600);
         }
         if (this.#options.strictCurrentUserPrivateState) {
