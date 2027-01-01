@@ -1530,7 +1530,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
 
   it("11. completed release records history but refuses unsafe dirty cleanup", async () => {
     const fixture = await makeGateFixture();
-    const graph = graphFor(fixture, fixture.cloneA);
+    const graph = graphFor(fixture, fixture.cloneA, { now: () => new Date("2026-08-13T00:00:00.000Z") });
     const dependencies = cliDependencies(graph);
     const started = await runCli(temporaryStartArgs("control:dirty", fixture.sourceRepo, "codex-dirty"), dependencies);
     const { task, claim } = JSON.parse(started.stdout).result;
@@ -2776,7 +2776,7 @@ describe("Phase 1A deterministic adversarial gate", () => {
 
   it("27. journal gaps preserve Project registration and Task finish success coordinates without duplicate pressure", async () => {
     const fixture = await makeGateFixture();
-    const graph = graphFor(fixture, fixture.cloneA);
+    const graph = graphFor(fixture, fixture.cloneA, { now: () => new Date("2026-08-13T00:00:00.000Z") });
     const projectLinks = new Map<string, { project_id: string; project_item_id: string; source_node_id: string }>();
     let projectCreates = 0;
     const failingJournal = { append: async () => { throw new Error("injected measurement outage"); } };
