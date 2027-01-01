@@ -11,18 +11,21 @@ import {
   defaultNotionAuthorityGuard,
   type NotionAuthorityGuard,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 const CloseInput = z.object({
   project: z.string().describe("프로젝트명 (검색 키워드)"),
   achievement: z.string().optional().describe("달성한 것"),
   lessons: z.string().optional().describe("배운 점"),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerClose(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_close",
-    "프로젝트 종료 — 상태 완료 + 회고 추가 + Knowledge Base 학습사항",
-    CloseInput.shape,
+    {
+      description: "프로젝트 종료 — 상태 완료 + 회고 추가 + Knowledge Base 학습사항",
+      inputSchema: CloseInput,
+    },
     async ({ project, achievement, lessons }) => {
       try {
         await authority.assertNotionWriteAllowed("projects", "jhw_close");

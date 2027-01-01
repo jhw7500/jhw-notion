@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, fsync, openSync, readSync } from "node
 import { open, rename, stat, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import { ControlError } from "./errors.js";
 import { openSecureStateDirectory, type SecureStateDirectory } from "./journal.js";

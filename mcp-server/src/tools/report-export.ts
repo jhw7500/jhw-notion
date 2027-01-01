@@ -24,6 +24,7 @@ import {
   defaultNotionAuthorityGuard,
   type NotionAuthorityGuard,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 const ExportInput = z.object({
   period: z.enum(["week", "month", "custom"]),
@@ -55,8 +56,9 @@ const ExportInput = z.object({
         .describe("기본 knowledgeBase"),
       title: z.string().optional(),
     })
+    .meta(CLOSED_INPUT)
     .optional(),
-});
+}).meta(CLOSED_INPUT);
 
 function buildCacheKey(args: any, period: { start: string; end: string }) {
   return JSON.stringify({
@@ -69,10 +71,12 @@ function buildCacheKey(args: any, period: { start: string; end: string }) {
 }
 
 export function registerReportExport(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_report_export",
-    "보고서를 markdown/redmine/json으로 출력 + 선택적으로 KB/decisionLog에 자동 저장",
-    ExportInput.shape,
+    {
+      description: "보고서를 markdown/redmine/json으로 출력 + 선택적으로 KB/decisionLog에 자동 저장",
+      inputSchema: ExportInput,
+    },
     async (args) => {
       const period = resolvePeriod(args);
       const cacheKey = buildCacheKey(args, period);

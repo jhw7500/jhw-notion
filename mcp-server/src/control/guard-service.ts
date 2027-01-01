@@ -3,7 +3,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import {
   ClaimIdSchema,

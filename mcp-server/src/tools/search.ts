@@ -4,7 +4,7 @@ import { getNotionClient } from "../notion-client.js";
 import { dbNameFromParent } from "../schema.js";
 import { NOTION_CONFIG, type DatabaseName } from "../config.js";
 import { callNotion } from "../notion/api.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 // z.enum은 non-empty string tuple을 요구 — config의 DB 이름에서 파생(신규 DB 추가 시 자동 반영).
 const DB_NAMES = Object.keys(NOTION_CONFIG.databases) as [DatabaseName, ...DatabaseName[]];
@@ -28,7 +28,7 @@ const SearchInput = z.object({
     .max(50)
     .optional()
     .describe("반환 개수 (기본 10)"),
-});
+}).meta(CLOSED_INPUT);
 
 // Notion search의 page_size 최대치. db 한정 시 한 페이지에 최대한 담아 필터 후 수집한다.
 const DB_SCOPED_PAGE_SIZE = 100;
@@ -80,11 +80,13 @@ function isSearchIncomplete(response: any): boolean {
 }
 
 export function registerSearch(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_search",
-    "Notion AI Workspace 키워드 검색 — db 지정 시 해당 DB로 한정(페이지네이션 후 서버측 필터). searchIncomplete:true면 결과가 있어도 '매칭 없음'의 근거로 쓰지 말 것",
-    SearchInput.shape,
-    READ_ONLY,
+    {
+      description: "Notion AI Workspace 키워드 검색 — db 지정 시 해당 DB로 한정(페이지네이션 후 서버측 필터). searchIncomplete:true면 결과가 있어도 '매칭 없음'의 근거로 쓰지 말 것",
+      inputSchema: SearchInput,
+      annotations: READ_ONLY,
+    },
     async ({ query, db, limit }) => {
       const notion = getNotionClient();
       const lim = limit ?? 10;

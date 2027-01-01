@@ -2,7 +2,7 @@ import type { ControlConfig } from "./config.js";
 import { ControlError } from "./errors.js";
 import type { MutationLockPort, ProcessResult, ProcessRunOptions } from "./process.js";
 import type { PreflightResult } from "./schemas.js";
-import { z } from "zod";
+import { z } from "zod/v3";
 import { githubSlugFromRemote } from "./github-source.js";
 import { createSensitiveDataPolicy, type SensitiveDataPolicy } from "./sensitive-data.js";
 import { realpath } from "node:fs/promises";

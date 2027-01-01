@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, ty
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from "node:path";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import { ControlError } from "./errors.js";
 import { githubSlugFromRemote } from "./github-source.js";

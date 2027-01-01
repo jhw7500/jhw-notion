@@ -5,7 +5,7 @@ import { lstat, open, stat, type FileHandle } from "node:fs/promises";
 import { parse, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import type { ControlConfig } from "./config.js";
 import { ControlError } from "./errors.js";

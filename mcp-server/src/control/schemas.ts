@@ -1,4 +1,5 @@
-import { z } from "zod";
+// 훅은 도구를 부를 때마다 새로 시작한다. zod 4는 시작이 더 느려 src/control은 같은 패키지의 zod/v3를 쓴다 (#432).
+import { z } from "zod/v3";
 
 import {
   ClaimIdSchema,

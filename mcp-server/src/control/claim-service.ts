@@ -1,7 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { z, type ZodType } from "zod";
+import { z, type ZodType } from "zod/v3";
 
 import { Catalog } from "./catalog.js";
 import type { ControlConfig } from "./config.js";

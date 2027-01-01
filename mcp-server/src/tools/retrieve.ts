@@ -8,7 +8,7 @@ import { type DatabaseName } from "../config.js";
 import { dbNameFromParent } from "../schema.js";
 import { callNotion } from "../notion/api.js";
 import { resolveProjectId } from "../notion/resolve-project.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const RETRIEVE_DBS: DatabaseName[] = ["decisionLog", "knowledgeBase", "references"];
 const SEARCH_PAGE_SIZE = 20;
@@ -22,7 +22,7 @@ const RetrieveInput = z.object({
     .optional()
     .describe("프로젝트명/URL/UUID — 있으면 해당 프로젝트 기록을 상위로"),
   limit: z.number().int().min(1).max(15).optional().describe("결과 개수 (기본 8)"),
-});
+}).meta(CLOSED_INPUT);
 
 const rt = (p: any): string => p?.rich_text?.map((t: any) => t.plain_text).join("") ?? "";
 const sel = (p: any): string => p?.select?.name ?? "";
@@ -58,11 +58,13 @@ function inProjectFactory(projectId: string | null): (page: any) => boolean {
 }
 
 export function registerRetrieve(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_retrieve",
-    "주제 키워드로 관련 결정·지식·문서를 본문 스니펫까지 조회 (on-demand 참고용)",
-    RetrieveInput.shape,
-    READ_ONLY,
+    {
+      description: "주제 키워드로 관련 결정·지식·문서를 본문 스니펫까지 조회 (on-demand 참고용)",
+      inputSchema: RetrieveInput,
+      annotations: READ_ONLY,
+    },
     async ({ topic, project, limit }) => {
       const lim = limit ?? 8;
       const notion = getNotionClient();

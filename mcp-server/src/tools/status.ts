@@ -3,21 +3,23 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
 import { NOTION_CONFIG, DatabaseName } from "../config.js";
 import { queryDataSource } from "../notion/api.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const StatusInput = z.object({
   db: z
     .enum(["projects", "preferences", "decisionLog", "knowledgeBase", "references"])
     .optional()
     .describe("특정 DB만 조회 (생략 시 전체)"),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerStatus(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_status",
-    "Notion AI Workspace 현황 조회 (DB별 레코드 수, 최근 항목)",
-    StatusInput.shape,
-    READ_ONLY,
+    {
+      description: "Notion AI Workspace 현황 조회 (DB별 레코드 수, 최근 항목)",
+      inputSchema: StatusInput,
+      annotations: READ_ONLY,
+    },
     async ({ db }) => {
       const notion = getNotionClient();
       const dbsToQuery: DatabaseName[] = db

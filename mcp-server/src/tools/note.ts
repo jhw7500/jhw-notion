@@ -14,6 +14,7 @@ import {
   defaultNotionAuthorityGuard,
   type NotionAuthorityGuard,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 // KB DB의 category select 옵션 (8종)
 const KB_CATEGORIES = [
@@ -50,13 +51,15 @@ const NoteInput = z.object({
     .boolean()
     .optional()
     .describe("미등록 태그를 어휘 가드 drop 대신 KB tags에 자동 등록(--force-tag). 기본 false."),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerNote(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_note",
-    "Knowledge Base DB에 기술 지식이나 발견 사항을 메모 (DB 항목으로 저장)",
-    NoteInput.shape,
+    {
+      description: "Knowledge Base DB에 기술 지식이나 발견 사항을 메모 (DB 항목으로 저장)",
+      inputSchema: NoteInput,
+    },
     async ({ title, content, summary, category, tags, project, report, allowNewTags }) => {
       try {
         await authority.assertNotionWriteAllowed("knowledgeBase", "jhw_note");

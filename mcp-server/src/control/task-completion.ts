@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import { ControlError } from "./errors.js";
 import { OffsetDateTimeSchema, type ChildTask, type FormalTask } from "./schemas.js";

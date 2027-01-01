@@ -13,6 +13,7 @@ import {
   type NotionAuthorityGuard,
   type NotionWriteTarget,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 const AppendInput = z.object({
   pageId: z
@@ -26,13 +27,15 @@ const AppendInput = z.object({
     .max(200, "heading은 200자 이내여야 합니다.")
     .optional()
     .describe("본문 앞에 추가할 heading_3 제목 (예: 2026-07-16 보강)"),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerAppend(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_append",
-    "기존 Notion 페이지 끝에 heading과 본문 블록을 추가 (properties 유지)",
-    AppendInput.shape,
+    {
+      description: "기존 Notion 페이지 끝에 heading과 본문 블록을 추가 (properties 유지)",
+      inputSchema: AppendInput,
+    },
     async ({ pageId, content, heading }) => {
       if (!content.trim()) {
         throw new Error("append할 content가 비어 있습니다.");
