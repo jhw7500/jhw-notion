@@ -20,7 +20,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Writable } from "node:stream";
 import { TextDecoder } from "node:util";
 import { Client } from "@notionhq/client";
-import { z, type ZodType } from "zod";
+import { z, type ZodType } from "zod/v3";
 
 import { spawn, type StdioOptions } from "node:child_process";
 import { constants as osConstants, tmpdir } from "node:os";

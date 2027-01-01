@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import {
   CanonicalOperationSchema,

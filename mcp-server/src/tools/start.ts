@@ -11,6 +11,7 @@ import {
   defaultNotionAuthorityGuard,
   type NotionAuthorityGuard,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 const StartInput = z.object({
   name: z.string().describe("프로젝트명"),
@@ -21,13 +22,15 @@ const StartInput = z.object({
     .boolean()
     .optional()
     .describe("미등록 tech_stack 값을 drop 대신 자동 등록(--force-tag). 기본 false."),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerStart(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_start",
-    "새 프로젝트 시작 — Projects DB 등록 + Decision Log 기록 + 페이지 템플릿",
-    StartInput.shape,
+    {
+      description: "새 프로젝트 시작 — Projects DB 등록 + Decision Log 기록 + 페이지 템플릿",
+      inputSchema: StartInput,
+    },
     async ({ name, repo, stack, description, allowNewTags }) => {
       try {
         await authority.assertNotionWriteAllowed("projects", "jhw_start");

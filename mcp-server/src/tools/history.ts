@@ -4,17 +4,17 @@ import { getNotionClient } from "../notion-client.js";
 import { callNotion, queryDataSource } from "../notion/api.js";
 import { normalizePageId } from "../notion/page-id.js";
 import { getDatabaseId, getDataSourceId } from "../schema.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const HistoryInput = z.object({
   project: z.string().describe("프로젝트명 (검색 키워드)"),
-});
+}).meta(CLOSED_INPUT);
 
 const HistoryByIdInput = z.object({
   project_id: z
     .string()
     .describe("Projects DB 페이지 URL 또는 UUID"),
-});
+}).meta(CLOSED_INPUT);
 
 function sameId(left: unknown, right: string): boolean {
   return (
@@ -59,11 +59,13 @@ function textContent(text: string) {
 }
 
 export function registerHistory(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_history",
-    "특정 프로젝트의 시간순 활동 타임라인 조회",
-    HistoryInput.shape,
-    READ_ONLY,
+    {
+      description: "특정 프로젝트의 시간순 활동 타임라인 조회",
+      inputSchema: HistoryInput,
+      annotations: READ_ONLY,
+    },
     async ({ project }) => {
       const notion = getNotionClient();
       const trimmedProject = project.trim();
@@ -114,11 +116,13 @@ export function registerHistory(server: McpServer) {
     }
   );
 
-  server.tool(
+  server.registerTool(
     "jhw_history_by_id",
-    "Projects DB 페이지 ID로 시간순 활동 타임라인 조회",
-    HistoryByIdInput.shape,
-    READ_ONLY,
+    {
+      description: "Projects DB 페이지 ID로 시간순 활동 타임라인 조회",
+      inputSchema: HistoryByIdInput,
+      annotations: READ_ONLY,
+    },
     async ({ project_id }) => {
       const notion = getNotionClient();
       let normalizedId: string;

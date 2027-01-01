@@ -15,6 +15,7 @@ import {
   defaultNotionAuthorityGuard,
   type NotionAuthorityGuard,
 } from "../notion/authority-guard.js";
+import { CLOSED_INPUT } from "./annotations.js";
 
 const RecordInput = z.object({
   db: z
@@ -81,6 +82,7 @@ const RecordInput = z.object({
           "성과 플래그 — 제출용 강조 체크 (projects/decisionLog). impact와 함께 설정 권장 (성과만 켜고 임팩트가 비면 🏆 성과 뷰에 설명 없는 항목이 남음)."
         ),
     })
+    .meta(CLOSED_INPUT)
     .optional()
     .describe("추가 프로퍼티"),
   allowNewTags: z
@@ -91,7 +93,7 @@ const RecordInput = z.object({
     .boolean()
     .optional()
     .describe("content가 비었을 때만 해당 db 특성에 맞는 구조 가이드형 본문 스캐폴드를 주입. 기본 false. content가 있으면 무시(입력 본문 우선)."),
-});
+}).meta(CLOSED_INPUT);
 
 // 공통 resolver로 위임. 외부 호환을 위해 named export 유지.
 export const resolveProjectRelationId = resolveProjectId;
@@ -119,10 +121,12 @@ async function buildNotionProperties(
 }
 
 export function registerRecord(server: McpServer, authority: NotionAuthorityGuard = defaultNotionAuthorityGuard) {
-  server.tool(
+  server.registerTool(
     "jhw_record",
-    "Notion AI Workspace DB에 레코드 생성",
-    RecordInput.shape,
+    {
+      description: "Notion AI Workspace DB에 레코드 생성",
+      inputSchema: RecordInput,
+    },
     async ({ db, title, content, properties, allowNewTags, scaffold }) => {
       const notion = getNotionClient();
       const dbId = NOTION_CONFIG.databases[db as DatabaseName];

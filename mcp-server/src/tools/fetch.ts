@@ -4,7 +4,7 @@ import { z } from "zod";
 import { getNotionClient } from "../notion-client.js";
 import { callNotion } from "../notion/api.js";
 import { normalizePageId } from "../notion/page-id.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const DEFAULT_MAX_CHARACTERS = 100_000;
 const MAX_BLOCKS = 10_000;
@@ -45,7 +45,7 @@ const FetchInput = z.object({
     .max(200_000)
     .optional()
     .describe("반환할 본문 최대 문자 수 (기본 100000)"),
-});
+}).meta(CLOSED_INPUT);
 
 function richText(value: unknown): string {
   if (!Array.isArray(value)) return "";
@@ -270,11 +270,13 @@ async function fetchChildren(
 }
 
 export function registerFetch(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_fetch",
-    "Notion 페이지의 전체 본문을 구조가 보존된 Markdown으로 읽기 전용 조회",
-    FetchInput.shape,
-    READ_ONLY,
+    {
+      description: "Notion 페이지의 전체 본문을 구조가 보존된 Markdown으로 읽기 전용 조회",
+      inputSchema: FetchInput,
+      annotations: READ_ONLY,
+    },
     async ({ pageId, maxCharacters }) => {
       const normalizedPageId = normalizePageId(pageId);
       const notion = getNotionClient();

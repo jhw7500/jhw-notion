@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 
-import { z, type ZodType } from "zod";
+import { z, type ZodType } from "zod/v3";
 
 import { RegistryRecordStore, type HeldRegistryDirectories } from "./codec.js";
 import type { ControlConfig } from "./config.js";

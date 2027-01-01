@@ -3,18 +3,20 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getNotionClient } from "../notion-client.js";
 import { callNotion, queryDataSource } from "../notion/api.js";
 import { sortProjectsByExact } from "../notion/resolve-project.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const ContextInput = z.object({
   project: z.string().describe("프로젝트명 (검색 키워드)"),
-});
+}).meta(CLOSED_INPUT);
 
 export function registerContext(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_context",
-    "특정 프로젝트의 정보, 관련 결정, 페이지 본문을 한 번에 로드",
-    ContextInput.shape,
-    READ_ONLY,
+    {
+      description: "특정 프로젝트의 정보, 관련 결정, 페이지 본문을 한 번에 로드",
+      inputSchema: ContextInput,
+      annotations: READ_ONLY,
+    },
     async ({ project }) => {
       const notion = getNotionClient();
 

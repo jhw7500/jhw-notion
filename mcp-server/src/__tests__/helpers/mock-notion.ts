@@ -68,9 +68,8 @@ export function createMockServer(): { server: any; capturedTools: Map<string, Ca
   const capturedTools = new Map<string, CapturedTool>();
 
   const server = {
-    // 실제 server.tool처럼 schema와 handler 사이에 도구 주석을 받을 수 있다.
-    tool: vi.fn((name: string, description: string, schema: any, ...rest: any[]) => {
-      capturedTools.set(name, { name, description, schema, handler: rest.at(-1) });
+    registerTool: vi.fn((name: string, { description, inputSchema }: any, handler: any) => {
+      capturedTools.set(name, { name, description, schema: inputSchema.shape, handler });
     }),
   };
 

@@ -3,7 +3,7 @@ import type { FileHandle } from "node:fs/promises";
 import { resolve } from "node:path";
 import { TextDecoder } from "node:util";
 
-import type { z } from "zod";
+import type { z } from "zod/v3";
 
 import { ControlError } from "./errors.js";
 import {

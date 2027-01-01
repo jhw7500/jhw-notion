@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { resolve } from "node:path";
 import { TextDecoder } from "node:util";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import {
   GuardAdapterSchema,

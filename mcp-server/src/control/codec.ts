@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readdir, rename, unlink, type FileHandle } from "node:fs/promises";
 import { isAbsolute, normalize, parse, relative, resolve, sep } from "node:path";
-import type { ZodType } from "zod";
+import type { ZodType } from "zod/v3";
 
 import { ControlError } from "./errors.js";
 import type { SensitiveDataPolicy } from "./sensitive-data.js";

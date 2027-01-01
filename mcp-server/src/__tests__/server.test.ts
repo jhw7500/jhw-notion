@@ -120,6 +120,36 @@ describe("server", () => {
   });
 
   // 표시가 없는 도구는 Claude Code가 한 번에 하나씩만 실행한다. 새 도구는 어느 쪽인지 여기에 적는다.
+  it("입력 규격의 모든 객체가 모르는 필드를 막는다고 표시하고, 실제로는 버린다", async () => {
+    vi.mocked(getNotionClient).mockReturnValue({
+      search: vi.fn(async () => ({ results: [], has_more: false, next_cursor: null })),
+    } as any);
+    const { createServer } = await import("../server.js");
+    const server = createServer();
+    const client = new Client({ name: "server-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const unmarked = (path: string, schema: any): string[] => [
+      ...(schema.type === "object" && schema.additionalProperties !== false ? [path] : []),
+      ...Object.entries(schema.properties ?? {}).flatMap(([key, value]) =>
+        unmarked(`${path}.${key}`, value)
+      ),
+    ];
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.flatMap((tool) => unmarked(tool.name, tool.inputSchema))).toEqual([]);
+      const answer = await client.callTool({
+        name: "jhw_search",
+        arguments: { query: "a", unknown: true },
+      });
+      expect(answer.isError).toBeFalsy();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("조회 도구에만 readOnlyHint를 붙인다", async () => {
     const { createServer } = await import("../server.js");
     const server = createServer();

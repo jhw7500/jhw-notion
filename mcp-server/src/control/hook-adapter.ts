@@ -2,7 +2,7 @@
 import { fileURLToPath } from "node:url";
 import type { Readable, Writable } from "node:stream";
 
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import { Catalog } from "./catalog.js";
 import { ClaimService } from "./claim-service.js";

@@ -13,7 +13,7 @@ import {
   formatMarkdown,
 } from "../report/format.js";
 import { ReportCache } from "../cache/report-cache.js";
-import { READ_ONLY } from "./annotations.js";
+import { CLOSED_INPUT, READ_ONLY } from "./annotations.js";
 
 const cache = new ReportCache<any>(5 * 60 * 1000);
 
@@ -44,7 +44,7 @@ const PreviewInput = z.object({
     .describe("기본: report"),
   includeNone: z.boolean().optional().describe("none 항목 포함 (기본 false)"),
   useCache: z.boolean().optional().describe("기본 true"),
-});
+}).meta(CLOSED_INPUT);
 
 export function resolvePeriod(p: {
   period: "week" | "month" | "custom";
@@ -72,11 +72,13 @@ export function resolvePeriod(p: {
 }
 
 export function registerReportPreview(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "jhw_report_preview",
-    "주간/월간 업무 보고서 미리보기 — 5개 DB의 report 필드 기반 + redmine markdown",
-    PreviewInput.shape,
-    READ_ONLY,
+    {
+      description: "주간/월간 업무 보고서 미리보기 — 5개 DB의 report 필드 기반 + redmine markdown",
+      inputSchema: PreviewInput,
+      annotations: READ_ONLY,
+    },
     async (args) => {
       const period = resolvePeriod(args);
       const cacheKey = JSON.stringify({
