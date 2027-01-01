@@ -58,6 +58,27 @@ jhw_pr_mode_wait_plan() {
   printf '%s\n' required-checks target-if-requested verify-current-head verify-mergeability
 }
 
+# GitHub refuses this lookup when the plan has no rulesets for a private repository, so no rule can apply there (#436).
+# Only that exact answer reads as no rules; every other failure stays a failure.
+jhw_pr_effective_branch_rules() {
+  local encoded_base="${1}" rules
+  if rules="$(LC_ALL=C gh api \
+    "repos/$REPO_NWO/rules/branches/$encoded_base?per_page=100" --paginate --slurp)"; then
+    printf '%s\n' "$rules"
+    return 0
+  fi
+  node -e '
+    const fs = require("node:fs");
+    let pages;
+    try { pages = JSON.parse(fs.readFileSync(0, "utf8")); } catch { process.exit(1); }
+    const answer = Array.isArray(pages) && pages.length === 1 ? pages[0] : null;
+    process.exit(answer?.status === "403" && answer.message ===
+      "Upgrade to GitHub Pro or make this repository public to enable this feature." ? 0 : 1);
+  ' <<<"$rules" || return 1
+  printf 'rulesets: not available for %s on its GitHub plan, so no rule applies\n' "$REPO_NWO" >&2
+  printf '[[]]\n'
+}
+
 jhw_pr_base_has_no_required_checks() {
   local base_ref="${1}" encoded_base branch_json classic_empty effective_json effective_empty
   [[ "$REPO_NWO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 2
@@ -89,8 +110,7 @@ jhw_pr_base_has_no_required_checks() {
   else
     return 1
   fi
-  if effective_json="$(LC_ALL=C gh api \
-    "repos/$REPO_NWO/rules/branches/$encoded_base?per_page=100" --paginate --slurp)"; then
+  if effective_json="$(jhw_pr_effective_branch_rules "$encoded_base")"; then
     :
   else
     return 1
@@ -138,8 +158,7 @@ jhw_pr_base_allows_atomic_direct_merge() {
     process.stdout.write(branch.protected ? "false" : "true");
   ' <<<"$branch_json")" || return 1
   [[ "$classic_clear" == true ]] || { printf 'false\n'; return; }
-  effective_json="$(LC_ALL=C gh api \
-    "repos/$REPO_NWO/rules/branches/$encoded_base?per_page=100" --paginate --slurp)" || return 1
+  effective_json="$(jhw_pr_effective_branch_rules "$encoded_base")" || return 1
   rules_clear="$(node -e '
     const fs = require("node:fs");
     const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
