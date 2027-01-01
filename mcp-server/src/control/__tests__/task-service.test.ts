@@ -2593,7 +2593,7 @@ describe("TaskService", () => {
         return { process_exists: false, worktree_mapped: false, dirty: false, ahead: 0 };
       },
     };
-    const actualClaims = new ClaimService(config, registry, catalog, inspection);
+    const actualClaims = new ClaimService(config, registry, catalog, inspection, () => new Date("2026-08-13T00:00:00.000Z"));
     let capturedClaimId = "";
     const claims = {
       claimTask: async (...args: Parameters<ClaimService["claimTask"]>) => {
