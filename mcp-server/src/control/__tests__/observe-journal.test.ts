@@ -112,6 +112,102 @@ describe("ObserveJournal", () => {
     expect(await readFile(poisoned.path)).toEqual(prefix);
   });
 
+  it("accepts a second writer that read a new lock before its creator finished preparing it", async () => {
+    const { stateDir, path } = await fixture();
+    await mkdir(stateDir, { mode: 0o700 });
+    const lockName = "guard-observe-journal.lock";
+    const signal = (): { promise: Promise<void>; resolve: () => void } => {
+      let resolve!: () => void;
+      return { promise: new Promise<void>((done) => { resolve = done; }), resolve };
+    };
+    const [created, observed, prepared] = [signal(), signal(), signal()];
+    // Creates the lock, then waits until the second writer has read its metadata. The delay
+    // keeps a later metadata change out of the timestamp tick that the second writer saw.
+    const creator = new ObserveJournal(stateDir, RowSchema, {
+      afterDirectoryOpen(directory) {
+        const openFile = directory.openFile.bind(directory);
+        directory.openFile = async (name, flags, mode) => {
+          const file = await openFile(name, flags, mode);
+          if (name !== lockName || mode === undefined) return file;
+          const stat = file.stat.bind(file) as (options?: { bigint?: boolean }) => Promise<unknown>;
+          Object.defineProperty(file, "stat", {
+            configurable: true,
+            value: async (options?: { bigint?: boolean }) => {
+              if (!options?.bigint) {
+                created.resolve();
+                await observed.promise;
+                await new Promise((resolve) => setTimeout(resolve, 20));
+              }
+              const info = await stat(options);
+              if (options?.bigint) prepared.resolve();
+              return info;
+            },
+          });
+          return file;
+        };
+      },
+    });
+    // Reads the metadata, takes the lock, and compares only after the creator prepared the file.
+    let reads = 0;
+    const second = new ObserveJournal(stateDir, RowSchema, {
+      afterDirectoryOpen(directory) {
+        const openFile = directory.openFile.bind(directory);
+        directory.openFile = async (name, flags, mode) => {
+          const existing = name === lockName && mode === undefined;
+          if (existing && reads++ > 0) await prepared.promise;
+          const file = await openFile(name, flags, mode);
+          if (!existing || reads > 1) return file;
+          const stat = file.stat.bind(file) as (options?: { bigint?: boolean }) => Promise<unknown>;
+          Object.defineProperty(file, "stat", {
+            configurable: true,
+            value: async (options?: { bigint?: boolean }) => {
+              const info = await stat(options);
+              if (options?.bigint) observed.resolve();
+              return info;
+            },
+          });
+          return file;
+        };
+      },
+    });
+
+    await Promise.all([
+      creator.append({ sequence: 1 }),
+      created.promise.then(() => second.append({ sequence: 2 })),
+    ]);
+
+    expect(reads).toBeGreaterThan(1);
+    const rows = (await readFile(path, "utf8")).trimEnd().split("\n")
+      .map((line) => RowSchema.parse(JSON.parse(line)));
+    expect(rows.map((row) => row.sequence).sort()).toEqual([1, 2]);
+    expect((await lstat(join(stateDir, lockName))).mode & 0o7777).toBe(0o600);
+  });
+
+  it("makes a new lock private when its creation mode came out different", async () => {
+    const { stateDir, path } = await fixture();
+    const lockName = "guard-observe-journal.lock";
+    let created = 0;
+    const journal = new ObserveJournal(stateDir, RowSchema, {
+      afterDirectoryOpen(directory) {
+        const openFile = directory.openFile.bind(directory);
+        directory.openFile = async (name, flags, mode) => {
+          const file = await openFile(name, flags, mode);
+          if (name === lockName && mode !== undefined) {
+            created++;
+            await file.chmod(0o400);
+          }
+          return file;
+        };
+      },
+    });
+
+    await journal.append({ sequence: 1 });
+
+    expect(created).toBe(1);
+    expect((await lstat(join(stateDir, lockName))).mode & 0o7777).toBe(0o600);
+    expect(await readFile(path, "utf8")).toBe('{"sequence":1}\n');
+  });
+
   it("detects a path replacement after sync while preserving both inode contents", async () => {
     const { stateDir, path } = await fixture();
     const retained = `${path}.retained`;
