@@ -328,6 +328,7 @@ describe("ObserveJournal", () => {
         `guard-observe-journal.v1${old}.bak`,
         `guard-observe-journal.v1${old.slice(0, 17)}.jsonl`,
         "guard-observe-journal.v1.archived.jsonl",
+        `guard-observe-journal.v1.copy${old}`,
       ];
       for (const name of [expired, `guard-observe-journal.v1${old}`, ...kept]) {
         await writeFile(join(stateDir, name), "{}\n", { mode: 0o600 });

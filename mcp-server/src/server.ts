@@ -15,11 +15,27 @@ import { registerRetrieve } from "./tools/retrieve.js";
 import { registerAppend } from "./tools/append.js";
 import { registerFetch } from "./tools/fetch.js";
 
+/**
+ * SDK는 크기 한도를 넘는 메시지를 받으면 오류를 알린 직후 답 없이 연결을 닫는다. 그 이유를 stderr에 남긴다.
+ * 연결을 닫지 않는 오류에는 받은 내용이 들어 있을 수 있어 남기지 않는다.
+ */
+function logClosingError({ server }: McpServer): void {
+  let latest: Error | undefined;
+  server.onerror = (error) => {
+    latest = error;
+    queueMicrotask(() => (latest = undefined));
+  };
+  server.onclose = () => {
+    if (latest) console.error("MCP 연결을 닫습니다:", latest.message);
+  };
+}
+
 export function createServer(): McpServer {
   const server = new McpServer({
     name: "jhw-notion",
     version: "1.0.0",
   });
+  logClosingError(server);
 
   registerSearch(server);
   registerStatus(server);
