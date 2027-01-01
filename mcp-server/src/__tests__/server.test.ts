@@ -1,6 +1,8 @@
+import { PassThrough } from "node:stream";
 import { describe, it, expect, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { NOTION_CONFIG } from "../config.js";
 import { getNotionClient } from "../notion-client.js";
 
@@ -75,6 +77,45 @@ describe("server", () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it("크기 한도를 넘는 메시지로 연결이 닫히면 내용 없이 이유만 stderr에 남긴다", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { createServer } = await import("../server.js");
+      const server = createServer();
+      const stdin = new PassThrough();
+      await server.connect(new StdioServerTransport(stdin, new PassThrough()));
+
+      // 읽을 수 없는 줄은 연결을 닫지 않으므로 남기지 않는다.
+      stdin.write("private text\n");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(logged).not.toHaveBeenCalled();
+
+      stdin.write(Buffer.alloc(10 * 1024 * 1024 + 1, "private text"));
+      await vi.waitFor(() => expect(logged).toHaveBeenCalled());
+      expect(logged.mock.calls).toEqual([
+        ["MCP 연결을 닫습니다:", "ReadBuffer exceeded maximum size of 10485760 bytes"],
+      ]);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("연결이 정상으로 닫히면 stderr에 아무것도 남기지 않는다", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { createServer } = await import("../server.js");
+      const server = createServer();
+      const stdin = new PassThrough();
+      await server.connect(new StdioServerTransport(stdin, new PassThrough()));
+      stdin.write("private text\n");
+      await new Promise((resolve) => setImmediate(resolve));
+      await server.close();
+      expect(logged).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
     }
   });
 

@@ -574,6 +574,7 @@ describe("GuardJournal", () => {
         `guard-session-end.v1${old}`,
         "guard-session-end.v1.jsonl",
         "guard-journal.moved.jsonl",
+        `guard-journal.copy${old}`,
       ];
       const { stateDir, path } = await planted(FULL_JOURNAL_BYTES, [expired, `guard-journal${old}`, ...kept]);
       const journal = new GuardJournal(stateDir);

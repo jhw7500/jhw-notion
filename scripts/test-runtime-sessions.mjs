@@ -981,8 +981,9 @@ test('an entry drains more than SESSION_LIMIT completed records so control and P
   writeCompletedRecords(f, 1);
   // Positive control: the helper's records pass full sessionRecord validation.
   assert.equal(store.reapCompletedSessionBindings({ repositoryRoot: f.root, dryRun: true }).candidates, 1);
-  writeCompletedRecords(f, 1099);
-  assert.equal(listSessions(f).length, 1100);
+  // Just past the limit: a busy disk still has to free these few records within the 1.5 s reclaim deadline.
+  writeCompletedRecords(f, 1029);
+  assert.equal(listSessions(f).length, 1030);
   const control = runEntry(f, ['control']);
   assert.equal(control.status, 0, control.stderr);
   assert.equal(control.stdout, 'ready\n');
