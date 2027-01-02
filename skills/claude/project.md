@@ -42,7 +42,7 @@ argument-hint: "(--start | --close | --trial) [프로젝트명]"
 
 Project가 사용할 Repository Record가 없으면 operator가 승인한 `repo-...`, canonical `<owner>/<name>`, exact absolute checkout root를 확인한 뒤 별도 명시적 단계로 실행한다.
 
-설치된 host contract가 v6이면 secure-store credential을 주입하는 host 경로를 사용한다.
+설치된 host contract(`"$HOME/.local/bin/jhw-control-host" --contract`의 `version`)가 v6 이상이면 secure-store credential을 주입하는 host 경로를 사용한다.
 
 ```bash
 "$HOME/.local/bin/jhw-control-host" repository register \
@@ -53,7 +53,7 @@ Project가 사용할 Repository Record가 없으면 operator가 승인한 `repo-
 host contract v5에는 `repository register`가 없다. 이 경우 일반 AI/TUI shell에서 direct
 `jhw-control`로 우회하지 않는다. 별도로 provision된 Repository operator shell이 이미 있는
 환경에서는 그 shell의 기존 direct `jhw-control repository register ...` 절차를 유지할 수
-있다. 그렇지 않으면 v6 host launcher를 설치한 뒤 위 명령을 실행한다.
+있다. 그렇지 않으면 v6 이상의 host launcher를 설치한 뒤 위 명령을 실행한다.
 
 이 명령이 checkout root/origin, GitHub repository, node ID를 검증한다. public repository는 기본 거부(`REPOSITORY_NOT_PRIVATE`)이며, operator가 명시적으로 승인한 경우에만 `--allow-public true`(정확한 리터럴)로 opt-in한다 — opt-in은 Record에 영속되어 이후 task start 재검증에도 적용되며, 재등록마다 다시 선언한다. 저장소가 여전히 public이면 플래그 없는 재등록은 `REPOSITORY_NOT_PRIVATE`로 실패하고 Record의 opt-in은 유지된다(public 상태에서는 opt-out 경로가 없다). private으로 되돌린 뒤 플래그 없이 재등록하면 opt-in이 소거되고 결과의 `allow_public`이 `false`가 된다. 추가 노출은 push되는 task 브랜치명과 formal Issue 내용뿐이며 Registry·GitHub Project는 여전히 private 필수다. 실패하면 Project 등록을 진행하지 않는다. 다른 node 충돌, ambiguous origin, opt-in 없는 public repository에서 새 ID나 파일 편집으로 우회하지 않으며, operator 명시 승인 없이 `--allow-public`을 붙이지 않는다.
 
@@ -69,17 +69,23 @@ host contract v5에는 `repository register`가 없다. 이 경우 일반 AI/TUI
 - Next Action: `task:<canonical-tsk-id>` 또는 `wait:<short-condition>`
 - Last Reviewed: valid `YYYY-MM-DD`
 
+Status가 `active`이면 `wait:`는 Health가 `blocked`일 때만, `task:`는 `blocked`가 아닐 때만 쓸 수 있다. 길이는 title 256자, `wait:` 뒤 160자까지다. launcher는 title·objective·Next Action·`repo_id`를 두 번 적은 크기도 4096바이트로 제한하므로, objective는 제목이 짧고 저장소가 하나여도 한글 650자쯤이 한도다.
+
 Task ID가 없으면 `wait:`를 사용하거나 질문한다. ID를 생성하지 않는다. 수정이 생기면 제안 전체를 갱신한 뒤 최종안에 대해 사용자 승인 한 번을 받는다.
 
 ### 3. 승인 payload 실행
 
+host contract v7부터 launcher가 `project register`를 지원한다.
+
 ```bash
-jhw-control project register \
+"$HOME/.local/bin/jhw-control-host" project register \
   --project <prj-id> --title <title> --objective <objective> \
   --repo-id <repo-id> [--repo-id <repo-id> ...] \
   --status <status> --priority <priority> --health <health> \
   --next-action <task:tsk-id-or-wait:condition> --last-reviewed <YYYY-MM-DD>
 ```
+
+v5·v6에서는 1단계와 같이 direct `jhw-control`로 우회하지 않는다. provision된 operator shell이 없으면 v7 launcher를 설치한 뒤 실행한다. launcher는 2단계의 허용 값·Status와 Next Action의 조합·길이에 맞지 않으면 `INVALID_ARGUMENT`(exit `2`)로 먼저 거부하며 어느 값인지는 알려 주지 않으므로, 2단계의 조건을 하나씩 다시 확인한다. `OS_CREDENTIAL_STORE_LOCKED`이면 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한 뒤 같은 payload로 다시 실행한다.
 
 Project Record는 비공개 Project의 canonical DraftIssue다. Registry Issue를 만들거나 source node ID로 결합하지 않는다.
 
@@ -96,6 +102,8 @@ exit `0`에 `journal_warning.code=JOURNAL_WRITE_FAILED`가 있어도 registratio
 ### 4. 등록된 Project의 운영 필드 갱신
 
 이미 등록된 Project의 다섯 운영 필드만 바뀌는 경우에는 재등록하지 않고 update를 쓴다. 바꿀 필드만 플래그로 준다.
+
+launcher는 v7까지 `project update`를 지원하지 않아 `INVALID_ARGUMENT`로 거부한다. 일반 AI/TUI shell에서 direct `jhw-control`로 우회하지 않는다. 아래 명령은 별도로 provision된 operator shell에서만 실행하고, 그런 shell이 없으면 갱신하지 않은 채 바꿀 필드와 아래 명령을 `사용자 수행 단계`로 보고한다.
 
 ```bash
 jhw-control project update \

@@ -98,8 +98,15 @@ caller는 성공·실패 모두에서 자신이 이번 실행을 위해 만든 p
 `EXIT` cleanup한다. 사용자가 제공한 원본 파일은 삭제·chmod·덮어쓰기하지 않는다.
 선택한 adapter 경로에 파일이 없거나 읽을 수 없으면 Markdown 코드로 fallback하지 않고 중단한다.
 실행기는 현재 인증 환경을 그대로 사용하며 token 값을 읽거나 출력하거나 자동으로 unset하지 않는다.
-기존 `gh auth login` 인증을 `GITHUB_TOKEN`이 가리는 경우에만 운영자가 명시적으로
-`env -u GITHUB_TOKEN bash <adapter-path> ...`를 선택할 수 있다.
+`gh`가 `HTTP 401`로 끝나거나 볼 수 있던 비공개 저장소가 `HTTP 404`이면 같은 명령을 되풀이하지 않고
+`gh auth status --hostname github.com`에서 실패한 로그인의 괄호를 본다(토큰 값은 가려져 나온다).
+
+- `(GITHUB_TOKEN)`·`(GH_TOKEN)`: 환경 변수의 토큰이 거부됐다. 기존 `gh auth login` 인증은 정상인데 이 변수가
+  가리는 경우에만 운영자가 명시적으로 `env -u GITHUB_TOKEN bash <adapter-path> ...`를 선택할 수 있다.
+  거부된 변수가 `GH_TOKEN`이면 그 이름을 쓴다.
+- `(keyring)`: 저장된 로그인이 거부됐다. 사용자가 자기 터미널에서 `gh auth login`을 실행한다.
+- `(default)`: 자격증명 저장소가 잠겼거나 닿지 않아 로그인을 읽지 못했다. `gh`는 재로그인을 권하지만,
+  먼저 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한다.
 
 
 ## bounded review wait 계약

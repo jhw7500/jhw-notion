@@ -532,6 +532,10 @@ if (argv[0] === "pr" && argv[1] === "view") {
       String(state.isCrossRepository),
     ].join("\t") + "\n");
   }
+  else if (query.includes(".headRefName") && query.includes(".isCrossRepository") && query.includes("@tsv")) {
+    if (state.failHeadRefLookup) process.exit(1);
+    process.stdout.write(state.prHeadRefName + "\t" + String(state.isCrossRepository) + "\n");
+  }
   else if (query === ".number") process.stdout.write(String(state.prNumber) + "\n");
   else if (query === ".headRefOid" && (state.failHeadReads ?? 0) > 0) {
     state.failHeadReads -= 1;
@@ -1170,8 +1174,14 @@ if (argv[0] === "push") {
     state.failHeadReads = state.failHeadReadsAfterPush;
     delete state.failHeadReadsAfterPush;
   }
+  // Only a push to the PR's own branch moves the PR; a bare HEAD goes to the local branch's name.
+  const refspec = argv[argv.length - 1];
+  const pushedBranch = refspec.startsWith("HEAD:refs/heads/") ? refspec.slice("HEAD:refs/heads/".length)
+    : state.localBranch || state.prHeadRefName;
+  state.pushedBranches = [...(state.pushedBranches || []), pushedBranch];
   state.remoteBranchHead = state.localHead;
-  if (state.prExists && state.pushUpdatesPrHead !== false) state.prHead = state.localHead;
+  if (state.prExists && state.pushUpdatesPrHead !== false && !state.isCrossRepository &&
+      pushedBranch === state.prHeadRefName) state.prHead = state.localHead;
   if (state.runOnPush) {
     const nextRun = Array.isArray(state.runOnPush) ? state.runOnPush.shift() : state.runOnPush;
     if (nextRun) state.runs.push(nextRun);
@@ -1626,6 +1636,10 @@ async function main() {
     "an App without a usable answer must lead to the rule that asks for the same request again");
   assert.match(body, /^\| [^|\n]*`JHW_PR_UNAVAILABLE_APPS`[^|\n]* \| `pr-review-request\.md` \|$/m, "an App left out of the plan must lead to what its reason means");
   assert.match(body, /^\| [^|\n]*`workflow_event_contract_unsupported`[^|\n]* \| `pr-mentions\.md` \|$/m, "a workflow left out for its events must lead to that rule");
+  // #440: each failed login shows its own source, and a locked store must not lead to a new login.
+  assert.match(body, /gh auth status --hostname github\.com[\s\S]*?`\(GITHUB_TOKEN\)`[\s\S]*?env -u GITHUB_TOKEN[\s\S]*?`\(keyring\)`[\s\S]*?gh auth login[\s\S]*?`\(default\)`[\s\S]*?jhw-control-host" unlock/);
+  // #440: the pinned validator takes only an Issue here, so a PR without one must be settled before it is made.
+  assert.match(body, /`Related issue`[^\n]*`#번호`나 Issue URL[^\n]*`없음`[^\n]*`Unknown:`[^\n]*`Not applicable:`[^\n]*거부[^\n]*`Refs #번호`[^\n]*Issue 등록을 제안/);
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {
@@ -3504,6 +3518,40 @@ async function main() {
     requireBefore(existingPr.log, addSkip, isGitPush, "skip policy must be applied before synchronize push");
     assert.deepEqual(existingPr.state.prLabels, ["review:skip"]);
     assert.equal(existingPr.state.prHead, currentHead);
+
+    // #440: a Task that continues an open PR has a branch name of its own. The helper must still move the PR, and only
+    // after the labels and the run floor, so that the push starts no review that the mode excludes.
+    for (const [mode, before, after] of [
+      ["skip", ["review:request"], ["review:skip"]],
+      ["request", ["review:skip"], ["review:request"]],
+      ["auto", ["review:skip"], []],
+    ]) {
+      const followUp = await run(
+        baseState({ prLabels: before, localBranch: "task/0123456789ab-follow-up" }),
+        `jhw_pr_apply_existing_pr_policy ${mode} ${currentHead}`,
+      );
+      assert.equal(followUp.state.prHead, currentHead, `${mode}: the commit must reach the PR`);
+      assert.deepEqual(followUp.state.pushedBranches, [followUp.state.prHeadRefName],
+        `${mode}: the push must not make another remote branch`);
+      assert.deepEqual(followUp.state.prLabels, after);
+      assert.equal(followUp.log.filter(isGitPush).some((args) => args.some((arg) => /force|^\+/.test(arg))), false);
+      requireBefore(followUp.log, (args) => isGh(args, "pr", "edit") && args.includes("--remove-label"), isGitPush,
+        `${mode}: the old label must go before the push`);
+      if (mode !== "skip") requireBefore(followUp.log, isWorkflowFloorLookup, isGitPush, `${mode}: the run floor must precede the push`);
+    }
+    const forkPr = await runResult(
+      baseState({ isCrossRepository: true, prHeadRefName: "main", localBranch: "task/0123456789ab-follow-up" }),
+      `jhw_pr_apply_existing_pr_policy skip ${currentHead}`,
+    );
+    assert.notEqual(forkPr.code, 0);
+    assert.deepEqual(forkPr.state.pushedBranches, ["task/0123456789ab-follow-up"],
+      "a fork's branch name must never choose a branch of origin");
+    const unknownHeadRef = await runResult(
+      baseState({ failHeadRefLookup: true }),
+      `jhw_pr_apply_existing_pr_policy skip ${currentHead}`,
+    );
+    assert.equal(unknownHeadRef.code, 1);
+    assert.deepEqual(mutationCalls(unknownHeadRef.log), [], "an unknown PR branch must stop before labels and push");
 
     const existingReviewFloor = await run(
       baseState({ prLabels: ["review:skip"] }),
