@@ -173,7 +173,7 @@ if [[ "$want_codex" == pending ]]; then
     case "$JHW_PR_APP_REQUEST_STATUS" in
       APPROVAL_REQUIRED|STOP_RECOMMENDED) printf 'to ask once more: --approve-app-review codex:%s\n' "$JHW_PR_APP_APPROVAL_TOKEN" >&2 ;;
       OVERRIDE_REQUIRED) printf 'to ask once more: --override-app-review codex:%s --override-reason <reason>\n' "$JHW_PR_APP_OVERRIDE_TOKEN" >&2 ;;
-      PENDING) printf 'an earlier Codex request for another head or base is still open; run this again when that request is older than %s minutes (--timeout), or ask only --reviewers claude now\n' "$timeout" >&2 ;;
+      PENDING) printf 'an earlier Codex request for another head or base has no answer yet; run this again when Codex has answered it or when it is older than %s minutes (--timeout), or ask only --reviewers claude now\n' "$timeout" >&2 ;;
     esac
     stop 4 "$JHW_PR_APP_REQUEST_REASON" "Codex was not asked and no other reviewer was asked"
   fi

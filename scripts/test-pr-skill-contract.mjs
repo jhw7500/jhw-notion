@@ -1706,8 +1706,10 @@ async function main() {
     "the merge gate must re-read review surfaces after the verdict");
   assert.match(prText, /닫기 키워드가 가리키는 Issue[\s\S]*새 완료 조건/,
     "the merge gate must re-read closing-issue scope changes");
-  assert.match(prText, /복제한 접착 스크립트[\s\S]*옛 repository·PR·head·base 좌표/,
-    "copied round glue must be checked for stale coordinates");
+  assert.match(prText, /복제한 접착 스크립트[\s\S]*옛 repository·PR·head·base 좌표와 라운드 번호, 라운드 상태 파일 이름이 남았는지/,
+    "copied round glue must be checked for stale coordinates and for the round that it was written for");
+  assert.match(prText, /답이 없으면 `PENDING\/app_review_pending`으로 멈추고[\s\S]*`earlier_answer_unread`[\s\S]*`earlier_answer_unrecorded`/,
+    "the guide must say what happens to an earlier Codex request without a recorded result");
   assert.match(prText, /git push --atomic/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$base_ref:\$reviewed_base_oid/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$head_ref:\$reviewed_head/);
@@ -8398,6 +8400,85 @@ async function main() {
       "each round must keep its planned reviewers before any exclusion");
     assert.match(prText, /표시 사유\([^)]*\)와 무관하게 `ship_gemini_provider_failure <run_id> <run_attempt>`를 호출한다/,
       "Gemini failures must be classified whatever reason the sticky displays");
+  });
+
+  section("answers to earlier Codex requests", async () => {
+    // #452: a request without a recorded result is often answered already, so its answer is read before it blocks or times out.
+    await writeFile(geminiConfigPath, enabledGeminiCodeAssistConfig);
+    const codex = "chatgpt-codex-connector[bot]";
+    const earlierRequest = (options = {}) =>
+      ({ ...appBudgetAttempt(95, { id: 9395, head: oldHead, ...options }), createdAt: requestCreatedAt });
+    const plusOne = { id: 7401, actor: codex, content: "+1", createdAt: "2026-08-29T00:03:00Z" };
+    const named = (commit, actor = codex) => ({ id: 9401, actor, createdAt: "2026-08-29T00:02:58Z",
+      body: `Codex Review: Didn't find any major issues.\n\n**Reviewed commit:** \`${commit.slice(0, 10)}\`` });
+    const refusal = { id: 9402, actor: codex, createdAt: "2026-08-29T00:02:58Z",
+      body: "You have reached your Codex usage limits for code reviews." };
+    const review = { id: 7501, actor: codex, commitId: oldHead, submittedAt: "2026-08-29T00:03:00Z", body: "Codex Review" };
+    // GitHub moves commit_id to the new head when the commented line is still there, and keeps original_commit_id.
+    const finding = (commitId, severity = "P1") => ({ id: 7601, reviewId: 7501, actor: codex, commitId, originalCommitId: oldHead,
+      createdAt: "2026-08-29T00:03:00Z", body: `**${severity}** this drops the lock` });
+    const clean = { issueComments: [earlierRequest(), named(oldHead)], issueReactions: [plusOne] };
+    const ask = [
+      "ship_codex_trigger || true",
+      "printf '%s reason=%s round=%s/%s target=%s/%s request=%s\\n' \"$SHIP_CODEX_TRIGGER_STATUS\" \"$SHIP_CODEX_TRIGGER_REASON\" \"$ROUND_HEAD\" \"$ROUND_BASE_OID\" \"$SHIP_CODEX_TARGET_HEAD\" \"$SHIP_CODEX_TARGET_BASE_OID\" \"$SHIP_CODEX_REQUEST_COMMENT_ID\"",
+    ].join("\n");
+    const isResult = (item) => item.body.includes("jhw-pr:app-review-result:v1");
+    const open = ["PENDING", "app_review_pending", []];
+    const timedOut = ["STARTED", "", ["TIMEOUT/review_timeout/0"]];
+    const same = (expected) => [expected, expected];
+    for (const [name, state, [early, late]] of [
+      ["a clean answer", clean, same(["STARTED", "", ["CLEAN/none/0"]])],
+      ["a clean answer on another base", { issueComments: [earlierRequest({ head: currentHead, baseOid: oldBaseOid }), named(currentHead)],
+        issueReactions: [plusOne] }, same(["STARTED", "", ["CLEAN/none/0"]])],
+      ["a blocker on a line that is still there", { issueComments: [earlierRequest()], reviews: [review], pullComments: [finding(currentHead)] },
+        same(["STARTED", "", ["FEEDBACK/none/1"]])],
+      ["a blocker on a line that is gone", { issueComments: [earlierRequest()], reviews: [review], pullComments: [finding(oldHead)] },
+        same(["STARTED", "", ["FEEDBACK/none/1"]])],
+      ["a small note only", { issueComments: [earlierRequest()], reviews: [review], pullComments: [finding(currentHead, "P2")] },
+        same(["STARTED", "", ["CLEAN/none/0"]])],
+      ["a refusal", { issueComments: [earlierRequest(), refusal] }, same(["STARTED", "", ["FAILED/reviewer_response_failed/0"]])],
+      ["no answer", { issueComments: [earlierRequest()] }, [open, timedOut]],
+      ["a +1 that names no commit", { ...clean, issueComments: [earlierRequest()] }, [open, timedOut]],
+      ["a +1 for another commit", { ...clean, issueComments: [earlierRequest(), named(currentHead)] }, [open, timedOut]],
+      ["a +1 and another account that names the commit", { ...clean, issueComments: [earlierRequest(), named(oldHead, "someone")] }, [open, timedOut]],
+      ["a clean answer to one of two requests for the same commit", { ...clean,
+        issueComments: [earlierRequest(), earlierRequest({ id: 9396 }), named(oldHead)] }, [open, ["STARTED", "", ["TIMEOUT/review_timeout/0", "TIMEOUT/review_timeout/0"]]]],
+      ["an answer to the older of two requests", { ...clean,
+        issueComments: [earlierRequest(), earlierRequest({ id: 9396, head: "e".repeat(40) }), named(oldHead)] },
+      [["PENDING", "app_review_pending", ["CLEAN/none/0"]], ["STARTED", "", ["CLEAN/none/0", "TIMEOUT/review_timeout/0"]]]],
+      ["a clean answer that uses up the free reviews", { ...clean, issueComments: [...appBudgetHistory(2), ...clean.issueComments] },
+        same(["STOP_RECOMMENDED", "app_review_not_worthwhile", ["CLEAN/none/0"]])],
+      ["reviews that cannot be read", { ...clean, failEndpoints: ["/pulls/42/reviews?"] }, same(["TRIGGER_FAILED", "earlier_answer_unread", []])],
+      ["a result that cannot be recorded", { ...clean, failPost: true }, same(["TRIGGER_FAILED", "earlier_answer_unrecorded", []])],
+    ]) {
+      for (const [when, seconds, [status, reason, results]] of [["before", 5 * 60, early], ["after", 20 * 60, late]]) {
+        const label = `${name}, ${when} the time limit`;
+        const asked = await run(baseState({ prHead: currentHead, nextId: 10800, ...state }), ask, { SHIP_NOW_EPOCH: String(requestEpoch + seconds) });
+        const posted = asked.state.issueComments.slice(state.issueComments.length);
+        assert.deepEqual(posted.filter(isResult).map(appBudgetResultState).map((r) => `${r.status}/${r.reason}/${r.blocking_count}`), results, `${label}: ${asked.stderr}`);
+        for (const result of posted.filter(isResult).map(appBudgetResultState)) {
+          const request = state.issueComments.find((item) => item.id === result.request_comment_id).budgetState;
+          assert.deepEqual([result.head, result.base_oid, result.snapshot], [request.head, request.base_oid, request.snapshot], label);
+          assert.equal(result.finding_digest === "none", result.blocking_count === 0, label);
+        }
+        const requests = posted.filter((item) => !isResult(item));
+        assert.equal(requests.length, status === "STARTED" ? 1 : 0, `${label}: a new request goes out only when nothing holds it back`);
+        const scope = `${currentHead}/${currentBaseOid}`;
+        assert.equal(asked.stdout, `${status} reason=${reason} round=${scope} target=${["STARTED", "TRIGGER_FAILED"].includes(status) ? scope : "/"} request=${requests[0]?.id ?? ""}\n`,
+          `${label}: the new round keeps its own coordinates`);
+      }
+    }
+
+    const settled = await run(baseState({ prHead: currentHead, nextId: 10800, ...clean }), ask);
+    const again = await run({ ...settled.state, prHead: "e".repeat(40) },
+      `ROUND_HEAD=${"e".repeat(40)}\n${ask}`, { SHIP_NOW_EPOCH: String(requestEpoch + 5 * 60) });
+    assert.match(again.stdout, /^PENDING reason=app_review_pending /, "the request of this round is now the open one");
+    assert.equal(countPosts(again), 0, "a recorded answer is not recorded twice");
+
+    const geminiOpen = await run(baseState({ issueComments: [earlierRequest({ reviewer: "gemini-code-assist" }), named(oldHead)], issueReactions: [plusOne] }),
+      `jhw_pr_request_app_review gemini-code-assist ${currentHead} || printf 'rc=%s reason=%s\\n' "$?" "$JHW_PR_APP_REQUEST_REASON"`);
+    assert.equal(geminiOpen.stdout, "rc=4 reason=app_review_pending\n", "only Codex answers can be read");
+    assert.equal(geminiOpen.log.some((args) => args.some((arg) => arg.includes("/pulls/42/reviews"))), false);
   });
 
   section("refused merges and late answers", async () => {
