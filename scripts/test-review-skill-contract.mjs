@@ -169,8 +169,8 @@ const requiredMatrixRows = [
   ["`unique/mismatch` 또는 `unique/unverifiable`", "exact status/handoff/recovery 확인 제안", "현재 owner 취급, 자동 takeover/force-end"],
   ["`match=ambiguous`", "후보 정합성 조사와 recovery status 제안", "후보 선택, 좌표 추측"],
   ["완료된 Task + GitHub Issue open", "Issue close를 별도 제안", "Task finish 승인으로 Issue까지 닫기"],
-  ["Project metadata stale", "Project update를 별도 제안", "Task/Issue 승인과 묶어 update"],
-  ["이미 완료된 작업 + active Task 없음", "Issue close·Project update 등 남은 tracker 작업만 제안", "소급 Task 생성"],
+  ["사용자가 Project 상태가 낡았다고 확인함", "Project update를 별도 제안", "Task/Issue 승인과 묶어 update, 확인 없이 stale 판정"],
+  ["이미 완료된 작업 + active Task 없음", "Issue close 등 남은 tracker 작업만 제안, Project update는 사용자가 상태가 낡았다고 확인했을 때만 포함", "소급 Task 생성"],
   ["control lookup unavailable", "stable diagnostic과 수동 확인 제안", "cached/session 기억으로 owner 판정"],
 ];
 const matrixRows = markdownRows(control)
@@ -200,10 +200,17 @@ for (const [label, expected] of [
   ["no automatic preflight", /preflight[^\n]*자동 실행하지 않는다/],
   ["stable missing configuration diagnostics", /credential\/config 오류[^\n]*stable code만 표시/],
   ["registry movement stop", /REGISTRY_MOVED_DURING_READ[^\n]*자동 retry하지 않는다/],
-  ["incomplete reads blocked", /pagination[^\n]*GitHub read[^\n]*불완전[^\n]*blocked/],
+  ["incomplete reads blocked", /GitHub read가 불완전하면 closed를 확정하지 않고[^\n]*blocked/],
+  ["Project state not read", /Project Control Project의 상태\([^\n]*\)와 stale 여부는 읽지 않는다\.[^\n]*launcher의 `portfolio status` 결과에 그 값이 없으므로 이 단계에서 실행하지 않는다/],
+  ["Project state reported as unchecked", /Project 카드에는 상태를 확인하지 않았다고 적고[^\n]*사용자가 비공개 GitHub Project에서 확인하게 한다/],
   ["no automatic mutations", /자동 start, finish, handoff, takeover, force-end, retry, 소급 Task 생성 금지/],
 ]) {
   if (!expected.test(control)) failures.push(`missing control safety rule: ${label}`);
+}
+
+// #448: the launcher returns no Project state, so the control step must not ask for that read again.
+if (/`portfolio status --project|Project metadata와 stale 표식/.test(control)) {
+  failures.push("control step must not read the Project state through portfolio status");
 }
 
 if (!/기존 `OK`, `전체 저장`, 번호 조정은 Notion 저장 후보에만 적용/.test(approvals)) {
