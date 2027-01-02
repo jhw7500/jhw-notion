@@ -76,7 +76,9 @@ Task는 repository 자체가 아니라 하나의 명시적 작업 단위다. rep
 
 dependency 형식은 정확히 `blocked_by|observes|integrates:tsk-...`이며 반복 가능하다. dependency를 grant처럼 해석하거나 parent의 grant를 child에 상속하지 않는다.
 
-새 Task branch는 `--repo-path` checkout의 HEAD에서 만들어지므로, start 승인 질문에는 fetch한 remote default branch와 현재 checkout HEAD의 실제 commit을 함께 적는다. start 성공 직후 첫 편집 전에 그 HEAD가 의도한 기준에서 분기했는지 확인한다. Formal·Temporary Task는 fetch한 `origin/<default>`와 비교해 ahead/behind를 보고한다. remote default branch에 없는 commit이 들어 있으면 편집하지 말고 멈추며, branch에 고유 commit이 없을 때만 사용자 승인 후 remote base로 옮긴다. child Task(`task child-start`, 등록된 child의 `task start --task`)는 `--repo-path`로 준 checkout(보통 parent Task worktree)의 HEAD와 비교한다. parent branch의 아직 게시되지 않은 commit만으로는 멈추지 않고, 그 checkout에도 없는 commit이 들어 있을 때만 멈춘다.
+새 Task branch는 `--repo-path` checkout의 HEAD에서 만들어지므로, start 승인 질문에는 fetch한 remote default branch와 현재 checkout HEAD의 실제 commit을 함께 적는다. start 성공 직후 첫 편집 전에 그 HEAD가 의도한 기준에서 분기했는지 확인한다. Formal·Temporary Task는 fetch한 `origin/<default>`와 비교해 ahead/behind를 보고한다. remote default branch에 없는 commit이 들어 있으면 열린 PR을 이어 고치는 Task(다음 문단)가 아닌 한 편집하지 말고 멈추며, branch에 고유 commit이 없을 때만 사용자 승인 후 remote base로 옮긴다. child Task(`task child-start`, 등록된 child의 `task start --task`)는 `--repo-path`로 준 checkout(보통 parent Task worktree)의 HEAD와 비교한다. parent branch의 아직 게시되지 않은 commit만으로는 멈추지 않고, 그 checkout에도 없는 commit이 들어 있을 때만 멈춘다.
+
+사용자가 열린 PR을 이어 고치라고 했고 그 PR 브랜치의 checkout에서 시작했으면, 새 Task branch에 PR의 commit이 있는 것이 정상이므로 `origin/<default>`가 아니라 PR의 head와 비교한다. `gh pr view <PR> --repo <owner>/<repo> --json state,isCrossRepository,headRefName,headRefOid`로 PR이 `OPEN`이고 fork가 아닌지 확인하고, `git fetch origin <headRefName>` 뒤 `git rev-list --count <headRefOid>..HEAD`를 실행한다. `0`이면 HEAD의 commit이 모두 PR에 이미 있으므로 멈추지 않고 PR 번호와 함께 보고한다. `0`이 아니거나 확인하지 못했으면 편집하지 말고 멈춘다. HEAD가 `headRefOid`보다 뒤처졌으면 사용자 승인 후 `git merge --ff-only <headRefOid>`로 옮긴다. 이 Task의 commit은 `pr.md` 「동작 순서」의 기존 PR 항목대로 PR의 브랜치에 올린다.
 
 첫 편집 전에 `git submodule status`의 `-` 항목과 저장소 검사가 참조하는 git-ignored 입력을 확인해 기준선 조건을 보고한다. 서브모듈은 시험이나 변경에 실제로 필요할 때만 초기화하며, 단순히 `-` 항목이 있다는 이유로 초기화하지 않는다.
 

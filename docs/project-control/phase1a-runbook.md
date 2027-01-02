@@ -179,10 +179,10 @@ v6 또는 v7 host launcher를 설치한 뒤 실행한다.
 
 이 명령은 exact checkout root, 단 하나의 matching GitHub origin, private repository, GitHub node ID를 검증한 뒤 Repository Record를 만든다. public repository는 기본 거부(`REPOSITORY_NOT_PRIVATE`)이며, `--allow-public true`(정확한 리터럴)로만 opt-in할 수 있다 — opt-in은 Record에 영속되어 이후 task start 재검증에도 적용되고, 이때 추가 노출은 push되는 task 브랜치명과 formal Issue 내용뿐이다(Registry·Project는 여전히 private 필수). 동일 node/slug이면서 `--allow-public` 상태도 같은 재호출은 idempotent다. opt-in 상태가 달라지면 Record를 갱신하는 Registry commit이 한 건 생기되, 저장소가 여전히 public이면 무플래그 재호출은 `REPOSITORY_NOT_PRIVATE`로 실패하고 Record의 opt-in은 유지된다(소거는 private 복귀 후 무플래그 재등록에서만 일어난다). 저장소 rename 후 origin과 `--slug`가 새 이름을 가리키더라도 GitHub node ID가 같으면 Repository Record와 종속 formal Task의 Issue URL·현재 정식 alias를 한 Registry transaction에서 갱신한다. 이미 생성된 Claim·Handoff·worktree 좌표가 참조하는 이전 정식 alias는 같은 `task_id`의 호환 alias로 보존하므로 active 작업과 기존 Handoff를 계속 종료·재개할 수 있다. 다른 node 또는 전역 alias 충돌에서는 Registry를 바꾸지 않고 멈춘다.
 
-그 다음 `/jhw:project --trial`에서 Project ID, title, objective, repository ID 목록, 다섯 운영 필드를 하나의 제안으로 보고 한 번 승인한다.
+그 다음 `/jhw:project --trial`에서 Project ID, title, objective, repository ID 목록, 다섯 운영 필드를 하나의 제안으로 보고 한 번 승인한다. host contract v7부터 launcher가 이 명령을 지원한다. v5와 v6에서는 위 Repository 등록과 같이 operator shell에서 direct `jhw-control`로 실행하거나 v7을 설치한다.
 
 ```bash
-jhw-control project register \
+"$HOME/.local/bin/jhw-control-host" project register \
   --project <prj-id> --title <title> --objective <objective> \
   --repo-id <repo-id> [--repo-id <repo-id> ...] \
   --status <proposed|active|paused|completed|cancelled> \
@@ -227,7 +227,7 @@ state directory의 모드는 **열 수 있는 한** 매 호출 `0700`으로 복�
 
 잔여 위험이 남는다. 창이 2회에서 1회로 줄었으므로, **좌표가 없는 경우에 한해** 지연이 2~6초인 구간은 이 변경 이전보다 중복 확률이 높다. 지연이 남은 1회 창보다 길고 기록도 없으면 중복이 생길 수 있다 — 기록이 없는 경우는 다른 호스트가 만든 레코드, 기록 쓰기가 실패한 실행, 기능 도입 이전에 등록된 레코드다. 마지막 것은 그 프로젝트를 한 번 등록·재사용하면 좌표가 채워져 해소된다. 그리고 기록도 호스트 전역 lock도 **한 호스트 안에서만** 성립하므로 다중 호스트 동시 등록은 이 보호 범위 밖이다. 기록 실패는 위 `registration_record_warning`으로 드러난다 — 다만 그 경고는 `project register`의 출력에만 실리므로, 등록을 돌리지 않는 동안에는 알 수 없다.
 
-등록 뒤 다섯 운영 필드만 바뀌는 경우 — 진행 중 Task가 생겨 Status와 Next Action을 올리거나, Priority·Health·Last Reviewed를 조정하는 경우 — 에는 Project Record를 다시 등록하지 않고 update를 쓴다.
+등록 뒤 다섯 운영 필드만 바뀌는 경우 — 진행 중 Task가 생겨 Status와 Next Action을 올리거나, Priority·Health·Last Reviewed를 조정하는 경우 — 에는 Project Record를 다시 등록하지 않고 update를 쓴다. launcher는 v7까지 이 명령을 지원하지 않으므로 operator shell에서 실행한다.
 
 ```bash
 jhw-control project update \

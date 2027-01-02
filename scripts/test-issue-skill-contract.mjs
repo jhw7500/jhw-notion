@@ -551,6 +551,8 @@ async function main() {
   assert.match(issueText, /\$HOME\/\.codex\/skills\/jhw-issue\/references\/issue-contract\.sh/);
   assert.match(issueText, /Markdown 코드로 fallback하지 않고 중단/);
   assert.match(issueText, /env -u GITHUB_TOKEN bash <adapter-path>/);
+  // #440: each failed login shows its own source, and a locked store must not lead to a new login.
+  assert.match(issueText, /gh auth status --hostname github\.com[\s\S]*?`\(GITHUB_TOKEN\)`[\s\S]*?env -u GITHUB_TOKEN[\s\S]*?`\(keyring\)`[\s\S]*?gh auth login[\s\S]*?`\(default\)`[\s\S]*?jhw-control-host" unlock/);
   assert.match(readmeText, /Issue를 수정·닫기.*구현/);
   assert.match(issueText, /Change Evidence Contract `v1`/);
   assert.match(issueText, /관찰하지 않은 명령, 결과, 영향, tracker 관계를 추측하거나 만들어내지 않는다/);

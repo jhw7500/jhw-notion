@@ -1626,6 +1626,10 @@ async function main() {
     "an App without a usable answer must lead to the rule that asks for the same request again");
   assert.match(body, /^\| [^|\n]*`JHW_PR_UNAVAILABLE_APPS`[^|\n]* \| `pr-review-request\.md` \|$/m, "an App left out of the plan must lead to what its reason means");
   assert.match(body, /^\| [^|\n]*`workflow_event_contract_unsupported`[^|\n]* \| `pr-mentions\.md` \|$/m, "a workflow left out for its events must lead to that rule");
+  // #440: each failed login shows its own source, and a locked store must not lead to a new login.
+  assert.match(body, /gh auth status --hostname github\.com[\s\S]*?`\(GITHUB_TOKEN\)`[\s\S]*?env -u GITHUB_TOKEN[\s\S]*?`\(keyring\)`[\s\S]*?gh auth login[\s\S]*?`\(default\)`[\s\S]*?jhw-control-host" unlock/);
+  // #440: the pinned validator takes only an Issue here, so a PR without one must be settled before it is made.
+  assert.match(body, /`Related issue`[^\n]*`#번호`나 Issue URL[^\n]*`없음`[^\n]*`Unknown:`[^\n]*`Not applicable:`[^\n]*거부[^\n]*`Refs #번호`[^\n]*Issue 등록을 제안/);
   const [modeContract, roundContract, executeContract] = await Promise.all(prContractNames.map(prContract));
   const prText = [skillText, modeContract, roundContract, executeContract].join("\n");
   for (const args of [["--review", "--merge"], ["--review", "--timeout", "20", "a", "b", "c", "d", "e", "f"]]) {
