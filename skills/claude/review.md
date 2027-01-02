@@ -298,7 +298,7 @@ test -n "$REPOSITORY_PATH" || exit 1
   --origin-adapter '<claude|codex|gemini|opencode>' --session '<session-id>'
 ```
 
-이 `task status`는 read-only다. `jhw-control-host preflight`는 fixture write/restore를 포함하므로 이 read stage에서 자동 실행하지 않는다. 세션 대화에 직접 나온 Issue/PR URL 또는 unique lookup이 반환한 formal Issue URL만 읽고, repository 전체 history를 자동 검색하지 않는다. resolved `project_id`가 있으면 기존 bounded `portfolio status --project`로 Project metadata와 stale 표식만 읽는다.
+이 `task status`는 read-only다. `jhw-control-host preflight`는 fixture write/restore를 포함하므로 이 read stage에서 자동 실행하지 않는다. 세션 대화에 직접 나온 Issue/PR URL 또는 unique lookup이 반환한 formal Issue URL만 읽고, repository 전체 history를 자동 검색하지 않는다. Project Control Project의 상태(Status·Priority·Health·Next Action·Last Reviewed)와 stale 여부는 읽지 않는다. launcher의 `portfolio status` 결과에 그 값이 없으므로 이 단계에서 실행하지 않는다. Project 카드에는 상태를 확인하지 않았다고 적고, 필요하면 사용자가 비공개 GitHub Project에서 확인하게 한다.
 
 ### 결과 해석과 표시
 
@@ -338,7 +338,7 @@ Project Control 후속 제안 — GitHub Project 기반
 | `unique/mismatch` 또는 `unique/unverifiable` | exact status/handoff/recovery 확인 제안 | 현재 owner 취급, 자동 takeover/force-end |
 | `match=ambiguous` | 후보 정합성 조사와 recovery status 제안 | 후보 선택, 좌표 추측 |
 | 완료된 Task + GitHub Issue open | Issue close를 별도 제안 | Task finish 승인으로 Issue까지 닫기 |
-| Project metadata stale | Project update를 별도 제안 | Task/Issue 승인과 묶어 update |
+| 사용자가 Project 상태가 낡았다고 확인함 | Project update를 별도 제안 | Task/Issue 승인과 묶어 update, 확인 없이 stale 판정 |
 | 이미 완료된 작업 + active Task 없음 | Issue close·Project update 등 남은 tracker 작업만 제안 | 소급 Task 생성 |
 | control lookup unavailable | stable diagnostic과 수동 확인 제안 | cached/session 기억으로 owner 판정 |
 
@@ -350,7 +350,7 @@ Project Control 후속 제안 — GitHub Project 기반
 - `REGISTRY_MOVED_DURING_READ`면 결과를 버리고 stable diagnostic만 표시한다. 자동 retry하지 않는다.
 - credential/config 오류는 stable code만 표시하며 raw config key value, credential provider path, token을 출력하지 않는다.
 - `unique/mismatch` 또는 `unique/unverifiable`이면 Claim 여섯 좌표와 relation만 표시하고 멈춘다. `match=ambiguous`이면 candidate count만 표시하고 좌표를 추측하지 않는다.
-- Project status pagination 또는 GitHub read가 불완전하면 stale/closed를 확정하지 않고 해당 제안을 blocked로 표시한다.
+- GitHub read가 불완전하면 closed를 확정하지 않고 해당 제안을 blocked로 표시한다.
 - 새 `reason` 식별자를 만들지 않는다. 같은 stable code 안에서 새 조치 분기가 필요하면 별도 설계 승인과 `ERROR_REASONS`·canonical task skill·테스트 갱신이 필요하다.
 
 ## 승인 분리
