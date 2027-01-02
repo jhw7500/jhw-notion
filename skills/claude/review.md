@@ -339,7 +339,7 @@ Project Control 후속 제안 — GitHub Project 기반
 | `match=ambiguous` | 후보 정합성 조사와 recovery status 제안 | 후보 선택, 좌표 추측 |
 | 완료된 Task + GitHub Issue open | Issue close를 별도 제안 | Task finish 승인으로 Issue까지 닫기 |
 | 사용자가 Project 상태가 낡았다고 확인함 | Project update를 별도 제안 | Task/Issue 승인과 묶어 update, 확인 없이 stale 판정 |
-| 이미 완료된 작업 + active Task 없음 | Issue close·Project update 등 남은 tracker 작업만 제안 | 소급 Task 생성 |
+| 이미 완료된 작업 + active Task 없음 | Issue close 등 남은 tracker 작업만 제안, Project update는 사용자가 상태가 낡았다고 확인했을 때만 포함 | 소급 Task 생성 |
 | control lookup unavailable | stable diagnostic과 수동 확인 제안 | cached/session 기억으로 owner 판정 |
 
 완료 증거는 현재 세션에서 실제 수행한 validation, merged PR, closed Issue처럼 직접 확인한 사실만 쓴다. 단순히 대화가 끝났거나 프로세스가 없다는 사실은 완료 증거가 아니다. 자동 start, finish, handoff, takeover, force-end, retry, 소급 Task 생성 금지.
