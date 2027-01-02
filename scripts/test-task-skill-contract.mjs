@@ -1387,9 +1387,13 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
   };
   const count = documented(taskBody, /`(git rev-list --count <headRefOid>\.\.HEAD)`/, "count commits that the PR does not have");
   const forward = documented(taskBody, /`(git merge --ff-only <headRefOid>)`/, "move a branch that is behind the PR");
-  const push = documented(prBody, /--auto-fix & FEEDBACK[^\n]*`(git push origin HEAD:refs\/heads\/<headRefName>)`/, "push to the PR's branch again");
+  const push = documented(prBody,
+    /--auto-fix & FEEDBACK[^\n]*`(push_refspec="\$\(jhw_pr_existing_push_refspec\)" && \[\[ "\$push_refspec" != HEAD \]\] && git push origin "\$push_refspec")`/, "push to the PR's branch again");
+  assert.doesNotMatch(prBody, /git push[^`\n]*<headRefName>/, "a branch name written by hand has no exception for a fork");
   // The first push belongs to the helper: one before it would start a review ahead of the labels and the run floor.
   assert.match(prBody, /`jhw_pr_apply_existing_pr_policy`는 local branch 이름과 관계없이 PR의 `headRefName` 브랜치에[^\n]*먼저 push하지 않는다/);
+  assert.match(prBody, /열린 PR을 이어 고치는 Task는[^\n]*`task\/<12-hex>-`로 시작하지 않으면[^\n]*`JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`/,
+    "the merge must not delete the branch that the Task's cleanup is compared with");
   const root = await mkdtemp(join(tmpdir(), "jhw-task-open-pr-"));
   try {
     const origin = join(root, "origin.git");
@@ -1404,7 +1408,10 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
     await sh(`git remote add origin "${origin}" && git commit -q --allow-empty -m base && git push -q origin main
       git switch -q -c feature && git commit -q --allow-empty -m one && git commit -q --allow-empty -m two && git push -q origin feature`);
     const prHead = await sh("git rev-parse HEAD");
-    const fill = (command) => command.replace("<headRefOid>", prHead).replace("<headRefName>", "feature");
+    const fill = (command) => command.replace("<headRefOid>", prHead);
+    const pushAs = (headRefName, fork) => sh(`source "${join(repoRoot, "skills", "claude", "scripts", "pr-review-mode.sh")}"
+      gh() { printf '%s\\t%s\\n' "${headRefName}" "${fork}"; }; PR=1; REPO_NWO=o/r
+      ${push}`);
 
     await sh("git switch -q -c task/follow-up");
     assert.equal(await sh("git rev-list --count origin/main..HEAD"), "2", "the default branch alone makes a follow-up look unsafe");
@@ -1417,13 +1424,20 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
 
     await sh("git commit -q --allow-empty -m fix");
     assert.equal(await sh(fill(count)), "1", "a commit that the PR does not have must still stop the Task");
-    await sh(fill(push));
+    await pushAs("feature", false);
     assert.equal(await sh("git rev-parse feature", origin), await sh("git rev-parse HEAD"), "the fix must reach the PR's branch");
     assert.equal(await heads(), "feature\nmain", "the documented push must not make another remote branch");
-    await sh("git push -q -u origin HEAD");
-    assert.equal(await heads(), "feature\nmain\ntask/behind", "a push by the local name makes one");
-    await sh("git switch -q --detach feature && git commit -q --allow-empty -m other");
-    await assert.rejects(sh(fill(push)), /rejected/, "the documented push must not replace commits on the PR");
+    // A fork's branch often has the name of a branch of origin, and its checkout may have that name as well.
+    const refs = () => sh("git for-each-ref", origin);
+    const before = await refs();
+    await sh("git commit -q --allow-empty -m 'fork fix'");
+    for (const [headRefName, local] of [["main", "contributor/main"], ["feature", "feature"]]) {
+      await sh(`git switch -q -C "${local}" task/behind`);
+      await assert.rejects(pushAs(headRefName, true));
+      assert.equal(await refs(), before, "a fork's commits must never reach a branch of origin");
+    }
+    await sh("git switch -q --detach origin/feature~1 && git commit -q --allow-empty -m other");
+    await assert.rejects(pushAs("feature", false), /rejected/, "the documented push must not replace commits on the PR");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1448,7 +1462,7 @@ async function assertProjectCommandContract(projectBody) {
 
 function assertLoginFailureGuidance(taskText) {
   assert.match(taskText, /^- `OS_CREDENTIAL_STORE_LOCKED`[^\n]*사용자가 자기 터미널에서 `"\$HOME\/\.local\/bin\/jhw-control-host" unlock`[^\n]*같은 명령을 다시 실행/m);
-  assert.match(taskText, /^- `REPOSITORY_CREDENTIAL_UNAVAILABLE`[^\n]*`env -u GITHUB_TOKEN -u GH_TOKEN gh api rate_limit`[^\n]*사용자가 자기 터미널에서[^\n]*gh auth login/m);
+  assert.match(taskText, /^- `REPOSITORY_CREDENTIAL_UNAVAILABLE`[^\n]*`env -u GITHUB_TOKEN -u GH_TOKEN gh api rate_limit`[^\n]*사용자가 자기 터미널에서[^\n]*gh auth login[^\n]*연결 오류이면[^\n]*정상이면[^\n]*활성 계정/m);
 }
 
 async function assertConsumerContract(label, taskPath) {
