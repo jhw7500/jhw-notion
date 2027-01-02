@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Consumer contract for canonical /jhw:review --control guidance and its Codex mirror.
 
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -211,6 +211,28 @@ for (const [label, expected] of [
 // #448: the launcher returns no Project state, so the control step must not ask for that read again.
 if (/`portfolio status --project|Project metadata와 stale 표식/.test(control)) {
   failures.push("control step must not read the Project state through portfolio status");
+}
+
+// #450: review --match writes through match.md, and the heading must say the result, not only the date.
+const match = readFileSync(join(repoRoot, "skills", "claude", "match.md"), "utf8");
+for (const [concept, expected] of [
+  ["flow step heading", /AUGMENT → 기존 페이지에 `### YYYY-MM-DD 보강 — <결과 한 줄>` append/],
+  ["procedure heading", /본문 끝에 `### YYYY-MM-DD 보강 — <결과 한 줄>` 헤딩 \+ 새 본문을 덧붙인다/],
+  ["heading argument", /- `heading`: `YYYY-MM-DD 보강 — <결과 한 줄>` \(YYYY-MM-DD는 오늘 날짜/],
+  ["append call heading", /jhw_append\(pageId=target_url, heading="YYYY-MM-DD 보강 — <결과 한 줄>", content=<신규 본문>\)/],
+  ["result is the conclusion of the added body", /결과 한 줄에는 이번에 더하는 본문의 결론을 쓴다/],
+  ["only the most important result", /여럿이면 가장 중요한 것 하나만 쓴다/],
+  ["nothing that the body does not say", /본문에 없는 내용은 넣지 않는다/],
+  ["heading length limit", /제목 전체는 `jhw_append`의 `heading` 한도인 200자를 넘지 않게/],
+]) {
+  if (!expected.test(match)) failures.push(`missing match heading rule: ${concept}`);
+}
+for (const entry of readdirSync(join(repoRoot, "skills"), { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+  const file = join(entry.parentPath, entry.name);
+  if (/(?:YYYY-MM-DD|\d{4}-\d{2}-\d{2}) 보강(?! — )/.test(readFileSync(file, "utf8"))) {
+    failures.push(`date-only append heading in ${file.slice(repoRoot.length + 1)}`);
+  }
 }
 
 if (!/기존 `OK`, `전체 저장`, 번호 조정은 Notion 저장 후보에만 적용/.test(approvals)) {
