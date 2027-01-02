@@ -1954,7 +1954,8 @@ jhw_pr_apply_new_pr_policy_with_snapshot() {
 }
 
 # #440: the local branch may have another name than the PR's (a Task that continues an open PR), so the push names the
-# PR's branch. A fork's branch name may belong to an unrelated branch of origin, so that push keeps the local name.
+# PR's branch. #443: a fork's branch is not on origin, and any branch that takes its name or the local one is unrelated,
+# so a fork PR has no push target here.
 jhw_pr_existing_push_refspec() {
   local raw head_ref is_cross extra
   raw="$(gh pr view "$PR" --repo "$REPO_NWO" --json headRefName,isCrossRepository \
@@ -1965,12 +1966,16 @@ jhw_pr_existing_push_refspec() {
     echo "invalid PR head branch" >&2
     return 1
   }
-  if [[ "$is_cross" == true ]]; then printf 'HEAD\n'; else printf 'HEAD:refs/heads/%s\n' "$head_ref"; fi
+  if [[ "$is_cross" == true ]]; then
+    echo "PR #$PR is from a fork, so its commits are not pushed to origin; push them to the fork's branch yourself, then run this again" >&2
+    return 1
+  fi
+  printf 'HEAD:refs/heads/%s\n' "$head_ref"
 }
 
 jhw_pr_apply_existing_pr_policy() {
   local mode="${1}" expected_local_head="${2}"
-  local push_refspec
+  local push_refspec=''
   local remote_head remote_base actual_local_head expected_base workflow_trigger_event draft label_refresh='' plan_transport auto_enabled
   local drift_gate=false
   case "$mode" in request|skip|auto) ;; *) echo "invalid review mode" >&2; return 2 ;; esac
@@ -1988,7 +1993,9 @@ jhw_pr_apply_existing_pr_policy() {
   [[ -n "$remote_base" ]] || { echo "invalid remote base" >&2; return 1; }
   draft="$(gh pr view "$PR" --repo "$REPO_NWO" --json isDraft --jq .isDraft)" || return 1
   case "$draft" in true|false) ;; *) echo "invalid PR draft state" >&2; return 1 ;; esac
-  push_refspec="$(jhw_pr_existing_push_refspec)" || return
+  if [[ "$remote_head" != "$expected_local_head" ]]; then
+    push_refspec="$(jhw_pr_existing_push_refspec)" || return
+  fi
   case "$mode" in
     request|auto)
       workflow_trigger_event=pull_request
@@ -2033,6 +2040,8 @@ jhw_pr_apply_existing_pr_policy() {
   jhw_pr_reconcile_review_labels "$mode" "$label_refresh" || return
   jhw_pr_verify_remote_policy "$mode" "$remote_head" "$expected_base" || return
   if [[ "$remote_head" != "$expected_local_head" ]]; then
+    # The head can also move during the base change above.
+    [[ -n "$push_refspec" ]] || push_refspec="$(jhw_pr_existing_push_refspec)" || return
     git push -u origin "$push_refspec" || return 1
     actual_local_head="$(git rev-parse HEAD)" || return 1
     [[ "$actual_local_head" == "$expected_local_head" ]] || { echo "local head changed during push" >&2; return 1; }

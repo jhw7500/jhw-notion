@@ -1388,10 +1388,12 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
   const count = documented(taskBody, /`(git rev-list --count <headRefOid>\.\.HEAD)`/, "count commits that the PR does not have");
   const forward = documented(taskBody, /`(git merge --ff-only <headRefOid>)`/, "move a branch that is behind the PR");
   const push = documented(prBody,
-    /--auto-fix & FEEDBACK[^\n]*`(push_refspec="\$\(jhw_pr_existing_push_refspec\)" && \[\[ "\$push_refspec" != HEAD \]\] && git push origin "\$push_refspec")`/, "push to the PR's branch again");
+    /--auto-fix & FEEDBACK[^\n]*`(push_refspec="\$\(jhw_pr_existing_push_refspec\)" && git push origin "\$push_refspec")`/, "push to the PR's branch again");
   assert.doesNotMatch(prBody, /git push[^`\n]*<headRefName>/, "a branch name written by hand has no exception for a fork");
   // The first push belongs to the helper: one before it would start a review ahead of the labels and the run floor.
   assert.match(prBody, /`jhw_pr_apply_existing_pr_policy`는 local branch 이름과 관계없이 PR의 `headRefName` 브랜치에[^\n]*먼저 push하지 않는다/);
+  assert.match(prBody, /^ +- `jhw_pr_apply_existing_pr_policy`는[^\n]*fork의 PR에 없는 local commit이 있으면[^\n]*push하지 않고 실패로 끝난다/m,
+    "the document must say that the helper refuses a fork");
   assert.match(prBody, /열린 PR을 이어 고치는 Task는[^\n]*`task\/<12-hex>-`로 시작하지 않으면[^\n]*`JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`/,
     "the merge must not delete the branch that the Task's cleanup is compared with");
   const root = await mkdtemp(join(tmpdir(), "jhw-task-open-pr-"));
@@ -1433,7 +1435,7 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
     await sh("git commit -q --allow-empty -m 'fork fix'");
     for (const [headRefName, local] of [["main", "contributor/main"], ["feature", "feature"]]) {
       await sh(`git switch -q -C "${local}" task/behind`);
-      await assert.rejects(pushAs(headRefName, true));
+      await assert.rejects(pushAs(headRefName, true), /from a fork/);
       assert.equal(await refs(), before, "a fork's commits must never reach a branch of origin");
     }
     await sh("git switch -q --detach origin/feature~1 && git commit -q --allow-empty -m other");
