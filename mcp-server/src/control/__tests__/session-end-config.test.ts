@@ -175,8 +175,13 @@ describe("SessionEnd private host configuration", () => {
       .resolves.toEqual({ status: "NO_MATCH" });
   });
 
-  it.each([{}, { JHW_GUARD_MODE: "invalid-mode" }, { JHW_GUARD_MODE: "observe" }])(
-    "records a real native SessionEnd through file configuration without lifecycle writes: %j", async (policy) => {
+  it.each([
+    ["inside", {}],
+    ["inside", { JHW_GUARD_MODE: "invalid-mode" }],
+    ["inside", { JHW_GUARD_MODE: "observe" }],
+    ["outside", {}],
+  ] as const)(
+    "records a real native SessionEnd %s the Task worktree without lifecycle writes: %j", async (place, policy) => {
     // Break caught: config is loaded but the production hook never reaches the journal,
     // or the evidence composition changes Task, Claim, mapping, or Guard authority state.
     const f = await fixture();
@@ -207,7 +212,8 @@ describe("SessionEnd private host configuration", () => {
     const beforeStateNames = await readdir(config.stateDir);
     const result = await runProductionHookAdapter(
       ["--adapter", "codex", "--event", "SessionEnd"],
-      JSON.stringify({ hook_event_name: "SessionEnd", session_id: "fixture-session", cwd: worktree.path,
+      JSON.stringify({ hook_event_name: "SessionEnd", session_id: "fixture-session",
+        cwd: place === "inside" ? worktree.path : f.registryDir,
         transcript_path: null, reason: "other" }),
       { ...f.environment, ...policy },
     );

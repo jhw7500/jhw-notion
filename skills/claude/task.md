@@ -160,7 +160,7 @@ owner(host/branch/worktree), dirty/ahead/behind와 current Claim을 보여준다
 
 사용자가 종료를 명시적으로 요청한 경우에만 실행한다. 모든 status에는 `--validation`이 1개 이상 필요하고 `completed`에는 `--outcome`도 필요하다. launcher가 secure store 주입과 hidden preflight를 담당하므로 별도 preflight를 실행하거나 raw config·credential을 읽지 않는다.
 
-native `SessionEnd`는 종료 authority가 아니라 evidence-only advisory hook이다. exact active Claim과 cwd/worktree가 검증될 때만 bounded Git 좌표를 derived journal에 남기며 session ID, absolute path, transcript 내용은 저장하지 않는다. `task finish`, Claim release, force-end, takeover, mapping repair를 호출하거나 대신하지 않는다. crash/kill/timeout이면 event가 없을 수 있으므로 새 세션에서는 아래 recovery status부터 다시 확인한다.
+native `SessionEnd`는 종료 authority가 아니라 evidence-only advisory hook이다. exact active Claim과 그 worktree의 Git 좌표가 검증될 때만(세션의 `cwd`는 조건이 아니다) bounded Git 좌표를 derived journal에 남기며 session ID, absolute path, transcript 내용은 저장하지 않는다. `task finish`, Claim release, force-end, takeover, mapping repair를 호출하거나 대신하지 않는다. crash/kill/timeout이면 event가 없을 수 있으므로 새 세션에서는 아래 recovery status부터 다시 확인한다.
 
 Formal standalone/parent를 completed로 끝내기 전에는 같은 active Claim에 completion evidence를 먼저 기록한다. 이 command는 Issue를 닫거나 Claim을 release하지 않는다.
 

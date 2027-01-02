@@ -98,9 +98,35 @@ describe("SessionEndRecorder", () => {
     expect(persisted).not.toContain("src/changed.ts");
   });
 
-  it("does nothing when no exact adapter/session/host Claim exists", async () => {
+  it("records the end of a session that runs outside the Task worktree without storing its folder", async () => {
+    // Claude sessions stay in the source checkout and reach the Task worktree by path.
+    const { recorder, journal, root } = await fixture();
+
+    await expect(recorder.record({
+      protocol_version: 1,
+      adapter: "codex",
+      event: "session_end",
+      session_id: claim.session_id,
+      cwd: root,
+    })).resolves.toEqual({ status: "RECORDED" });
+
+    expect(journal.append).toHaveBeenCalledTimes(1);
+    expect(journal.append).toHaveBeenCalledWith(expect.objectContaining({
+      event: "session-ended",
+      claim_id: claimId,
+      worktree_ref: claim.worktree_ref,
+      head_sha: "a".repeat(40),
+    }));
+    expect(JSON.stringify(journal.append.mock.calls[0])).not.toContain(root);
+  });
+
+  it.each([
+    { session_id: "other-session" },
+    { host: "other-host" },
+    { origin_adapter: "claude" as const },
+  ])("does nothing when no exact adapter/session/host Claim exists: %j", async (other) => {
     const { recorder, claims, tasks, journal, nested } = await fixture();
-    claims.listActiveClaims.mockResolvedValue([{ ...claim, session_id: "other-session" }]);
+    claims.listActiveClaims.mockResolvedValue([{ ...claim, ...other }]);
 
     await expect(recorder.record({
       protocol_version: 1,
@@ -114,8 +140,8 @@ describe("SessionEndRecorder", () => {
     expect(journal.append).not.toHaveBeenCalled();
   });
 
-  it("fails closed without journaling for ambiguous Claims, cwd escape, or inspection mismatch", async () => {
-    const { recorder, claims, tasks, journal, nested, root } = await fixture();
+  it("fails closed without journaling for ambiguous Claims or inspection mismatch", async () => {
+    const { recorder, claims, tasks, journal, nested } = await fixture();
     const event = {
       protocol_version: 1,
       adapter: "codex",
@@ -128,14 +154,15 @@ describe("SessionEndRecorder", () => {
     expect(journal.append).not.toHaveBeenCalled();
 
     claims.listActiveClaims.mockResolvedValue([claim]);
-    await expect(recorder.record({ ...event, cwd: root })).resolves.toEqual({ status: "UNVERIFIED" });
-    expect(journal.append).not.toHaveBeenCalled();
-
-    tasks.inspectForGuard.mockResolvedValueOnce({
-      ...(await tasks.inspectForGuard(taskId, claimId)),
-      active: { ...claim, claim_id: "clm-018f21e0-7b2c-7a00-8000-000000000003" },
-    });
-    await expect(recorder.record(event)).resolves.toEqual({ status: "UNVERIFIED" });
-    expect(journal.append).not.toHaveBeenCalled();
+    const inspection = await tasks.inspectForGuard(taskId, claimId);
+    for (const mismatch of [
+      { active: { ...claim, claim_id: "clm-018f21e0-7b2c-7a00-8000-000000000003" } },
+      { worktree: { ...inspection.worktree, branch: "task/other" } },
+      { worktree: { ...inspection.worktree, worktree_ref: "wt-other" } },
+    ]) {
+      tasks.inspectForGuard.mockResolvedValueOnce({ ...inspection, ...mismatch });
+      await expect(recorder.record(event)).resolves.toEqual({ status: "UNVERIFIED" });
+      expect(journal.append).not.toHaveBeenCalled();
+    }
   });
 });
