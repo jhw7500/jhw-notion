@@ -1464,6 +1464,27 @@ async function assertProjectCommandContract(projectBody) {
   assert.match(projectBody, /launcher는[^\n]*`project update`를 지원하지 않아 `INVALID_ARGUMENT`로 거부한다[^\n]*우회하지 않는다/);
 }
 
+// #446: direct `jhw-control` has no settings in an ordinary AI shell, so the guide may show it only for the
+// command that the launcher does not take, and must say what the launcher leaves out.
+async function assertPortfolioCommandContract(portfolioBody) {
+  const wiring = await readFile(join(repoRoot, "scripts", "install-wiring.sh"), "utf8");
+  const supported = ["portfolio status", "portfolio export", "preflight"].filter((name) => wiring.includes(`"${name}"`));
+  assert.deepEqual(supported, ["portfolio status", "preflight"], "a launcher contract that takes the export needs new wording");
+  const lines = [...portfolioBody.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].flatMap((match) => match[1].trim().split("\n"));
+  const launcher = '"$HOME/.local/bin/jhw-control-host"';
+  assert.deepEqual(lines, [
+    `${launcher} portfolio status`,
+    `${launcher} portfolio status --project <prj-id>`,
+    `${launcher} portfolio status [--project <prj-id>] --page <page-id>`,
+    "jhw-control portfolio export",
+    `${launcher} preflight`,
+  ]);
+  assert.match(portfolioBody, /direct `jhw-control`은[^\n]*`INVALID_CONFIG`[^\n]*launcher가 실패해도 direct 호출로 우회하지 않는다/);
+  assert.match(portfolioBody, /`OS_CREDENTIAL_STORE_LOCKED`이면 사용자가 자기 터미널에서 `"\$HOME\/\.local\/bin\/jhw-control-host" unlock`/);
+  assert.match(portfolioBody, /launcher는 Project마다 `project_id`·`title`·`repo_ids`[^\n]*Status·Priority·Health·Next Action·Last Reviewed·`objective`·markdown은 결과에 없다[^\n]*추정하거나[^\n]*launcher 결과에 없다고 알린다/);
+  assert.match(portfolioBody, /launcher는[^\n]*`portfolio export`를 지원하지 않아 `INVALID_ARGUMENT`로 거부한다[^\n]*`사용자 수행 단계`로 보고한다/);
+}
+
 function assertLoginFailureGuidance(taskText) {
   assert.match(taskText, /^- `OS_CREDENTIAL_STORE_LOCKED`[^\n]*사용자가 자기 터미널에서 `"\$HOME\/\.local\/bin\/jhw-control-host" unlock`[^\n]*같은 명령을 다시 실행/m);
   assert.match(taskText, /^- `REPOSITORY_CREDENTIAL_UNAVAILABLE`[^\n]*`env -u GITHUB_TOKEN -u GH_TOKEN gh api rate_limit`[^\n]*사용자가 자기 터미널에서[^\n]*gh auth login[^\n]*연결 오류이면[^\n]*정상이면[^\n]*활성 계정/m);
@@ -1568,6 +1589,7 @@ async function main() {
   const skill = (name) => readFile(join(repoRoot, "skills", "claude", name), "utf8");
   await assertOpenPrFollowUpContract(await skill("task.md"), await skill("pr.md"));
   await assertProjectCommandContract(await skill("project.md"));
+  await assertPortfolioCommandContract(await skill("portfolio.md"));
   assertLoginFailureGuidance(task);
   await assertStrictLauncherOracle();
   await assertRepeatableTemporaryInputs(canonicalTask);

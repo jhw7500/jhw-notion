@@ -7,13 +7,19 @@ argument-hint: "(status [--project prj-id] [--page page-id] | export | preflight
 
 허용 동작은 `status`, `export`, `preflight`뿐이다. 현재 요청과 bounded command 결과만 사용한다. 이전 session, Notion, memory, recall/load/cclog, 광범위 Git history를 자동으로 불러오지 않는다.
 
+## 실행 경로
+
+`status`와 `preflight`는 launcher(`"$HOME/.local/bin/jhw-control-host"`)로 실행한다. 일반 AI/TUI shell에는 설정이 없어 direct `jhw-control`은 `INVALID_CONFIG`(exit `78`)로 끝나므로, launcher가 실패해도 direct 호출로 우회하지 않는다. `OS_CREDENTIAL_STORE_LOCKED`이면 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한 뒤 같은 명령을 다시 실행한다.
+
 ## status
 
 ```bash
-jhw-control portfolio status
-jhw-control portfolio status --project <prj-id>
-jhw-control portfolio status [--project <prj-id>] --page <page-id>
+"$HOME/.local/bin/jhw-control-host" portfolio status
+"$HOME/.local/bin/jhw-control-host" portfolio status --project <prj-id>
+"$HOME/.local/bin/jhw-control-host" portfolio status [--project <prj-id>] --page <page-id>
 ```
+
+launcher는 Project마다 `project_id`·`title`·`repo_ids`를, 모든 page에 Registry 저장소 목록(`repositories`)을 준다. Status·Priority·Health·Next Action·Last Reviewed·`objective`·markdown은 결과에 없다. 사용자가 이 값을 물으면 추정하거나 다른 기록으로 채우지 않고 launcher 결과에 없다고 알린다. 그 값은 비공개 GitHub Project나 아래 export 결과에 있다.
 
 아래 metadata를 항상 표시한다.
 
@@ -26,7 +32,7 @@ jhw-control portfolio status [--project <prj-id>] --page <page-id>
 
 ## export
 
-사용자가 요청한 때만 실행한다.
+사용자가 요청한 때만 실행한다. launcher는 v7까지 `portfolio export`를 지원하지 않아 `INVALID_ARGUMENT`로 거부한다. 아래 명령은 별도로 provision된 operator shell에서만 실행하고, 그런 shell이 없으면 실행하지 않은 채 아래 명령을 `사용자 수행 단계`로 보고한다.
 
 ```bash
 jhw-control portfolio export
@@ -34,7 +40,7 @@ jhw-control portfolio export
 
 반환된 JSON/Markdown relative path와 checksum만 보여준다. export는 private host snapshot으로 향하는 on-demand 단방향 파생 출력이다. import, 역동기화, timer, schedule을 만들지 않는다.
 
-status·export 공통 산출물 구성: 항목은 Priority(P0→P3)→project_id로 정렬되고 markdown은 `## P1` 식 그룹 헤딩 아래 Objective·Repositories 컬럼을 포함한다(Priority는 컬럼이 아니라 헤딩). Registry 파생 `## Repositories` 요약(`allow_public` = Record에 영속된 opt-in이며 live 공개여부가 아님)은 **page-1 markdown에만** 렌더되고(export는 `portfolio.md`), JSON 쪽 `repositories` 배열은 status 전 페이지 payload와 `schema_version: 2` snapshot에 항상 실린다. status와 export는 페이지 예산 계산이 달라 page-N 항목 구성이 서로 일치하지 않을 수 있다. 두 명령 모두 Registry 요약을 읽으므로 Registry 손상 시 corruption 계열 오류로 fail-closed한다.
+direct `jhw-control` 출력 기준의 status·export 공통 산출물 구성: 항목은 Priority(P0→P3)→project_id로 정렬되고 markdown은 `## P1` 식 그룹 헤딩 아래 Objective·Repositories 컬럼을 포함한다(Priority는 컬럼이 아니라 헤딩). Registry 파생 `## Repositories` 요약(`allow_public` = Record에 영속된 opt-in이며 live 공개여부가 아님)은 **page-1 markdown에만** 렌더되고(export는 `portfolio.md`), JSON 쪽 `repositories` 배열은 status 전 페이지 payload와 `schema_version: 2` snapshot에 항상 실린다. status와 export는 페이지 예산 계산이 달라 page-N 항목 구성이 서로 일치하지 않을 수 있다. 두 명령 모두 Registry 요약을 읽으므로 Registry 손상 시 corruption 계열 오류로 fail-closed한다.
 
 혼자서도 한 page에 들어가지 않는 항목은 `objective`를 앞 200글자와 `… [shortened to fit one page]`로 줄여 표시하고, markdown의 Warning 열에 `SHORTENED`를 적는다. 줄인 글을 원문으로 옮겨 적지 않는다. 원문은 export JSON에 남는다. 보안 런처의 status 출력에는 `objective`와 markdown이 없어 이 표시도 보이지 않는다. `objective`를 줄여도 들어가지 않으면 `PORTFOLIO_ITEM_TOO_LARGE`로 실패한다.
 
@@ -43,7 +49,7 @@ status·export 공통 산출물 구성: 항목은 Priority(P0→P3)→project_id
 사용자가 live go/no-go를 명시적으로 요청한 경우에만 실행한다.
 
 ```bash
-jhw-control preflight
+"$HOME/.local/bin/jhw-control-host" preflight
 ```
 
 `ready`는 다음 일곱 check가 모두 `ok`여야 한다: `credentials`, `authority`, `notion_guard`, `project`, `registry_repository`, `registry_issue`, `registry_git`.
