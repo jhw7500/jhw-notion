@@ -565,6 +565,11 @@ async function main() {
   assert.match(issueText, /줄 중간[\s\S]{0,120}`<!--`[\s\S]{0,200}ambiguous-comment-opener/,
     "the body contract must state the comment-opener rule that the validator enforces");
   assert.match(issueText, /수치 완료 조건은 그 수를 만든 명령과 패턴을 함께 적는다/);
+  // #442: one condition that a reviewer cannot finish in a few minutes ends the whole pre-PR review as INCONCLUSIVE.
+  assert.match(issueText, /완료 조건에는 바뀐 동작을 확인하는 짧은 시험이나 명령을 쓴다/,
+    "the body contract must ask for short checks of the changed behavior");
+  assert.match(issueText, /전체\s+시험[^.]*CI 작업의 통과는 병합 전\s+CI가 확인하는 일이다\.\s+이슈에 적을 때는\s+`Constraints and impact`에 쓴다/,
+    "the body contract must leave whole test runs to the CI before the merge and say where to note them");
   assert.match(issueText, /게시된 body를 다시 읽어 v1을 검증하고 초안과 byte-for-byte 대조한다/);
   assert.match(issueText, /GitHub CLI와 프로세스 치환을 한 명령에 섞지 않는다/);
   const issueHeadingOrder = [
