@@ -570,6 +570,8 @@ async function main() {
     "the body contract must ask for short checks of the changed behavior");
   assert.match(issueText, /전체\s+시험[^.]*CI 작업의 통과는 병합 전\s+CI가 확인하는 일이다\.\s+이슈에 적을 때는\s+`Constraints and impact`에 쓴다/,
     "the body contract must leave whole test runs to the CI before the merge and say where to note them");
+  assert.match(issueText, /긴 시험을 CI가 돌리는지 CI 설정에서 확인하고, 돌리지\s+않으면 누가 언제 실행하는지 같은 칸에 반드시 적는다/,
+    "the body contract must name who runs a long test that the CI does not run");
   assert.match(issueText, /게시된 body를 다시 읽어 v1을 검증하고 초안과 byte-for-byte 대조한다/);
   assert.match(issueText, /GitHub CLI와 프로세스 치환을 한 명령에 섞지 않는다/);
   const issueHeadingOrder = [
