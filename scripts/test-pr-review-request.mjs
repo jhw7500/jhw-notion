@@ -409,6 +409,30 @@ describe('pr-review-request.sh', { concurrency: 6 }, () => {
     assert.deepEqual(r.asked, []);
   });
 
+  it('records the answer to an earlier request for another head and asks again', async () => {
+    const old = '7'.repeat(40);
+    const comments = [codexRequest(800, START - 120, old).comment];
+    const later = { 1: { reactions: { 9002: [reaction('+1', START + 10)] } } };
+    const review = { id: 31, user: { login: BOT, type: 'Bot' }, commit_id: old, submitted_at: iso(START - 60), state: 'COMMENTED', body: 'Codex Review' };
+    const finding = { id: 32, user: { login: BOT, type: 'Bot' }, pull_request_review_id: 31, commit_id: head, original_commit_id: old, created_at: iso(START - 60), body: '**P1** This drops the lock.' };
+    for (const [name, world, expected] of [
+      ['clean', { reactions: { 800: [reaction('+1', START - 60)] } }, ['CLEAN', 0]],
+      ['a finding that GitHub moved to the new head', { reviews: [review], inline: [finding] }, ['FEEDBACK', 1]],
+    ]) {
+      const r = await ask({ reviewers: 'codex', world: { comments, ...world }, later });
+      assert.equal(r.stdout, `codex CLEAN blocking=0 ${requestUrl(9002)}\n`, `${name}: ${r.stderr}`);
+      assert.deepEqual(r.recorded.map(({ request_comment_id, head: on, status, blocking_count }) => [request_comment_id, on, status, blocking_count]),
+        [[800, old, ...expected], [9002, head, 'CLEAN', 0]], name);
+    }
+  });
+
+  it('does not ask again when the answer to an earlier request cannot be read', async () => {
+    const r = await ask({ reviewers: 'codex,claude', world: { comments: [codexRequest(800, START - 7200, '7'.repeat(40)).comment], fail: ['pulls/42/reviews'] } });
+    assert.equal(r.code, 5, r.stderr);
+    assert.match(r.stderr, /^STOP earlier_answer_unread: /m);
+    assert.deepEqual([r.asked, r.recorded], [[], []], 'an unread answer is not a timeout');
+  });
+
   it('gives up when the PR stays unreadable', async () => {
     const r = await ask({ reviewers: 'claude', later: { 1: { fail: ['pr view'] } } });
     assert.equal(r.code, 5, r.stderr);

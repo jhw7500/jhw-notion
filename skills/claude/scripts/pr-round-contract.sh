@@ -268,13 +268,19 @@ jhw_pr_app_ledger() {
           status: process.env.JHW_APP_STATUS, reason: process.env.JHW_APP_REASON,
           blocking_count: Number(process.env.JHW_APP_BLOCKING_COUNT), finding_digest: process.env.JHW_APP_FINDING_DIGEST,
         };
-        const collected = process.env.JHW_APP_COLLECTED === "true";
+        const earlier = process.env.JHW_APP_COLLECTED === "earlier";
+        const collected = earlier || process.env.JHW_APP_COLLECTED === "true";
+        // An earlier request whose answer cannot be tied to it stays open, as if it had no answer yet.
+        const refuse = message => {
+          if (!earlier) throw new Error(message);
+          process.stdout.write("UNCONFIRMED");
+        };
         if (collected && (["CLEAN", "FEEDBACK"].includes(verdict.status) || isLookupFailure(verdict))) {
           const marker = `<!-- jhw-pr:review-request reviewer=codex head=${process.env.JHW_APP_HEAD} base=${process.env.JHW_APP_BASE} -->`;
           if (!request.body.includes(marker) || comments.filter(c => c.body.includes(marker)).length !== 1 ||
               request.createdAt !== process.env.JHW_APP_REQUESTED_AT ||
               (attempt && (attempt.state.head !== process.env.JHW_APP_HEAD || attempt.state.base_oid !== process.env.JHW_APP_BASE))) {
-            throw new Error("collector scope mismatch");
+            return refuse("collector scope mismatch");
           }
         }
         if (!attempt) {
@@ -291,7 +297,7 @@ jhw_pr_app_ledger() {
         }
         if (existing && !(collected && reviewer === "codex" && !rechecks.has(id) &&
             originals.get(id).id > id && isUnanswered(existing) && isRecheckVerdict(verdict))) throw new Error("result conflict");
-        if (existing && verdict.status === "CLEAN") {
+        if ((existing || earlier) && verdict.status === "CLEAN") {
           // A +1 on the PR names no commit. Record a late clean answer only when Codex said that it reviewed this head.
           const { head, base_oid } = attempt.state;
           const later = allComments.filter(item => item.id > id);
@@ -301,7 +307,7 @@ jhw_pr_app_ledger() {
           // Codex never names the base, so a later request for another base leaves the answer open, whoever asked.
           const otherBase = later.some(item =>
             [...item.body.matchAll(/<!-- jhw-pr:review-request reviewer=codex head=[0-9a-f]{40} base=([0-9a-f]{40}) -->/g)].some(match => match[1] !== base_oid));
-          if (!confirmed || otherBase) throw new Error("late clean answer is not confirmed for this head and base");
+          if (!confirmed || otherBase) return refuse("late clean answer is not confirmed for this head and base");
         }
         const state = attempt.state;
         process.stdout.write(["CREATE", state.head, state.base_oid, state.diff_hash, state.snapshot,
@@ -313,6 +319,7 @@ jhw_pr_app_ledger() {
       let timeouts = 0;
       let pending = 0;
       const expiredPending = [];
+      const openRequests = [];
       let elapsed = 0;
       let latestNormal = null;
       const previousDigests = new Set();
@@ -320,6 +327,7 @@ jhw_pr_app_ledger() {
         const result = results.get(attempt.id);
         if (!result) {
           pending += 1;
+          openRequests.push([attempt.id, attempt.state.head, attempt.state.base_oid, attempt.createdAt].join("|"));
           const createdEpoch = Date.parse(attempt.createdAt) / 1000;
           if (!Number.isInteger(createdEpoch)) throw new Error("invalid attempt timestamp");
           if (Number(process.env.JHW_APP_NOW_EPOCH) - createdEpoch >= Number(process.env.JHW_APP_TIMEOUT_SECONDS)) {
@@ -349,7 +357,7 @@ jhw_pr_app_ledger() {
         latestNormal?.result.status === "CLEAN" && remaining === 0;
       process.stdout.write([attempts.size, completed, providerFailures, timeouts, pending, remaining, novelty, elapsed,
         expiredPending.length > 0 ? expiredPending.join(",") : "-", latestNormal?.result.status ?? "none",
-        latestOriginalClean ? "true" : "false"].join("\t"));
+        latestOriginalClean ? "true" : "false", openRequests.length > 0 ? openRequests.join(",") : "-"].join("\t"));
     });
   ' "${1}"
 }
@@ -382,17 +390,18 @@ jhw_pr_verify_codex_merge_receipt() (
 
 jhw_pr_app_budget_load() {
   local reviewer="${1}" actor="${2}" raw parsed now_epoch
-  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status original_clean extra
+  local attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status original_clean open_requests extra
+  local open_request='[1-9][0-9]*\|[0-9a-f]{40}\|[0-9a-f]{40}\|[0-9TZ:-]+'
   now_epoch="$(ship_now_epoch)" || return 1
   raw="$(jhw_pr_app_comment_rows 2>/dev/null)" || return 1
   parsed="$(printf '%s\n' "$raw" | JHW_APP_REVIEWER="$reviewer" JHW_APP_ACTOR="$actor" JHW_APP_PR="$PR" \
     JHW_APP_NOW_EPOCH="$now_epoch" JHW_APP_TIMEOUT_SECONDS="$(( SHIP_TIMEOUT_MIN * 60 ))" jhw_pr_app_ledger budget)" || return 1
-  IFS=$'\t' read -r attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status original_clean extra <<<"$parsed"
+  IFS=$'\t' read -r attempts completed provider_failures timeouts pending remaining novelty elapsed expired_pending latest_status original_clean open_requests extra <<<"$parsed"
   [[ "$attempts" =~ ^[0-9]+$ && "$completed" =~ ^[0-9]+$ && "$provider_failures" =~ ^[0-9]+$ &&
     "$timeouts" =~ ^[0-9]+$ && "$pending" =~ ^[0-9]+$ && "$remaining" =~ ^[0-9]+$ &&
     "$novelty" =~ ^(none|repeated|new_or_changed)$ && "$elapsed" =~ ^[0-9]+$ &&
     "$expired_pending" =~ ^(-|[1-9][0-9]*(,[1-9][0-9]*)*)$ && "$latest_status" =~ ^(none|CLEAN|FEEDBACK)$ &&
-    "$original_clean" =~ ^(true|false)$ && -z "$extra" ]] || return 1
+    "$original_clean" =~ ^(true|false)$ && "$open_requests" =~ ^(-|$open_request(,$open_request)*)$ && -z "$extra" ]] || return 1
   JHW_PR_APP_ATTEMPTS="$attempts"
   JHW_PR_APP_COMPLETED="$completed"
   JHW_PR_APP_PROVIDER_FAILURES="$provider_failures"
@@ -404,10 +413,11 @@ jhw_pr_app_budget_load() {
   JHW_PR_APP_NOVELTY="$novelty"
   JHW_PR_APP_ELAPSED_SECONDS="$elapsed"
   JHW_PR_APP_EXPIRED_PENDING="$expired_pending"
+  JHW_PR_APP_OPEN_REQUESTS="$open_requests"
   JHW_PR_APP_BUDGET_SUMMARY="attempts=$attempts completed=$completed provider_failures=$provider_failures timeouts=$timeouts remaining_blockers=$remaining novelty=$novelty changed_lines=$JHW_PR_APP_CHANGED_LINES changed_files=$JHW_PR_APP_CHANGED_FILES elapsed_seconds=$elapsed"
   export JHW_PR_APP_ATTEMPTS JHW_PR_APP_COMPLETED JHW_PR_APP_PROVIDER_FAILURES JHW_PR_APP_TIMEOUTS
   export JHW_PR_APP_PENDING JHW_PR_APP_REMAINING_BLOCKERS JHW_PR_APP_NOVELTY JHW_PR_APP_ELAPSED_SECONDS
-  export JHW_PR_APP_EXPIRED_PENDING JHW_PR_APP_LATEST_NORMAL_STATUS
+  export JHW_PR_APP_EXPIRED_PENDING JHW_PR_APP_OPEN_REQUESTS JHW_PR_APP_LATEST_NORMAL_STATUS
   export JHW_PR_APP_BUDGET_SUMMARY
 }
 
@@ -424,8 +434,25 @@ jhw_pr_app_budget_blocked() {
   return 4
 }
 
+# Record the answer to an earlier Codex request that has no result yet. A request without an answer stays open.
+# The subshell keeps the coordinates of the new round. Returns 3 when the answer could not be read.
+_jhw_pr_settle_earlier_codex_request() (
+  SHIP_CODEX_REQUEST_COMMENT_ID="${1}"
+  ROUND_HEAD="${2}"
+  ROUND_BASE_OID="${3}"
+  SHIP_CODEX_REQUESTED_AT="${4}"
+  SHIP_CODEX_TARGET_HEAD="$ROUND_HEAD"
+  SHIP_CODEX_TARGET_BASE_OID="$ROUND_BASE_OID"
+  SHIP_CODEX_TRIGGER_STATUS=STARTED
+  _ship_codex_signal_status earlier
+  case "$SHIP_CODEX_REVIEW_STATUS/$SHIP_CODEX_REVIEW_REASON" in
+    CLEAN/|FEEDBACK/|FAILED/reviewer_response_failed) _ship_codex_record_signal earlier ;;
+    FAILED/signal_lookup_failed) return 3 ;;
+  esac
+)
+
 jhw_pr_app_budget_gate() {
-  local reviewer="${1}" actor="${2}" expected reason reason_bytes request_id
+  local reviewer="${1}" actor="${2}" expected reason reason_bytes request_id head base_oid requested_at settle_rc
   jhw_pr_app_snapshot "$reviewer" "${3}" || {
     echo "the App review snapshot could not be built; if git reports a missing object, run git fetch origin $ROUND_BASE_OID and request the review again" >&2
     jhw_pr_app_request_failed snapshot_failed
@@ -435,6 +462,21 @@ jhw_pr_app_budget_gate() {
     jhw_pr_app_request_failed budget_ledger_invalid
     return
   }
+  # A missing result does not mean a missing answer: the session may have ended or pushed before it collected the answer.
+  if [[ "$reviewer" == codex && "$JHW_PR_APP_OPEN_REQUESTS" != - ]]; then
+    while IFS='|' read -r request_id head base_oid requested_at; do
+      _jhw_pr_settle_earlier_codex_request "$request_id" "$head" "$base_oid" "$requested_at" && settle_rc=0 || settle_rc=$?
+      case "$settle_rc" in
+        0) ;;
+        3) jhw_pr_app_request_failed earlier_answer_unread; return ;;
+        *) jhw_pr_app_request_failed earlier_answer_unrecorded; return ;;
+      esac
+    done < <(tr ',' '\n' <<<"$JHW_PR_APP_OPEN_REQUESTS")
+    jhw_pr_app_budget_load "$reviewer" "$actor" || {
+      jhw_pr_app_request_failed budget_ledger_invalid
+      return
+    }
+  fi
   if [[ "$JHW_PR_APP_EXPIRED_PENDING" != - ]]; then
     while IFS= read -r request_id; do
       [[ -n "$request_id" ]] || continue
@@ -683,7 +725,7 @@ _jhw_pr_record_app_review_result() {
   local -x JHW_APP_REQUESTED_AT="${SHIP_CODEX_REQUESTED_AT:-}" JHW_APP_CODEX_LOGIN="${SHIP_CODEX_LOGIN:-}"
   local -x JHW_APP_HEAD_CONFIRMED="${SHIP_CODEX_HEAD_CONFIRMED:-false}"
   parsed="$(jhw_pr_app_ledger record <<<"$raw")" || return 1
-  [[ "$parsed" != EXISTING && "$parsed" != LEGACY ]] || return 0
+  [[ "$parsed" != EXISTING && "$parsed" != LEGACY && "$parsed" != UNCONFIRMED ]] || return 0
   if [[ "$parsed" == RECHECKED ]]; then
     jhw_pr_app_recheck_scope "$ROUND_HEAD" "$ROUND_BASE_OID"
     return
@@ -1401,7 +1443,9 @@ process.stdout.write((outcomes.size === 1 ? latest[0].outcome : "AMBIGUOUS") + "
 '
 }
 
+# With "earlier" it reads a request for a head or base that is no longer the one of the PR.
 _ship_codex_signal_status() {
+  local scope="${1:-current}"
   local reviews pull_comments issue_comments issue_reactions comment_reactions request_epoch occurred_epoch now_epoch deadline
   local actor review_id comment_id reaction_id review_state commit_id original_commit_id occurred_at body_b64 body_status content
   local outcome source safe_id group event_line latest_status current_base_oid
@@ -1423,11 +1467,13 @@ _ship_codex_signal_status() {
     "$SHIP_CODEX_TARGET_BASE_OID" != "$ROUND_BASE_OID" ]]; then
     SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return
   fi
-  current_base_oid="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid 2>/dev/null)" || {
-    SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_lookup_failed; return;
-  }
-  if [[ "$current_base_oid" != "$ROUND_BASE_OID" ]]; then
-    SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=review_scope_changed; return
+  if [[ "$scope" != earlier ]]; then
+    current_base_oid="$(gh pr view "$PR" --repo "$REPO_NWO" --json baseRefOid -q .baseRefOid 2>/dev/null)" || {
+      SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_lookup_failed; return;
+    }
+    if [[ "$current_base_oid" != "$ROUND_BASE_OID" ]]; then
+      SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=review_scope_changed; return
+    fi
   fi
   request_epoch="$(ship_timestamp_epoch "$SHIP_CODEX_REQUESTED_AT")" || {
     SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=invalid_request_timestamp; return;
@@ -1532,7 +1578,8 @@ _ship_codex_signal_status() {
 
   while IFS=$'\t' read -r actor comment_id review_id commit_id original_commit_id occurred_at body_b64; do
     ship_codex_author_matches "$actor" || continue
-    [[ "$commit_id" == "$ROUND_HEAD" && "$original_commit_id" == "$ROUND_HEAD" ]] || continue
+    # After a push GitHub moves commit_id of a comment whose line is still there; original_commit_id stays.
+    [[ "$original_commit_id" == "$ROUND_HEAD" && ( "$scope" == earlier || "$commit_id" == "$ROUND_HEAD" ) ]] || continue
     occurred_epoch="$(ship_timestamp_epoch "$occurred_at")" || {
       SHIP_CODEX_REVIEW_STATUS=FAILED; SHIP_CODEX_REVIEW_REASON=signal_contract_invalid; return;
     }
@@ -1685,7 +1732,7 @@ ship_codex_signal_status() {
   return "$signal_rc"
 }
 
-# Record the status that _ship_codex_signal_status just read, without reading it again.
+# Record the status that _ship_codex_signal_status just read, without reading it again. Give both the same "earlier".
 _ship_codex_record_signal() {
   local reason
   case "${SHIP_CODEX_REVIEW_STATUS:-}" in
@@ -1702,7 +1749,7 @@ _ship_codex_record_signal() {
       [[ -n "$reason" ]] || reason=none
       _jhw_pr_record_app_review_result codex "$SHIP_CODEX_REQUEST_COMMENT_ID" \
         "$SHIP_CODEX_REVIEW_STATUS" "$reason" "${SHIP_CODEX_BLOCKING_COUNT:-0}" \
-        "${SHIP_CODEX_FINDING_DIGEST:-none}" true || {
+        "${SHIP_CODEX_FINDING_DIGEST:-none}" "${1:-true}" || {
           SHIP_CODEX_REVIEW_STATUS=FAILED
           SHIP_CODEX_REVIEW_REASON=result_record_failed
           return 1
