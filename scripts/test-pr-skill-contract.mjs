@@ -586,6 +586,7 @@ if (argv[0] === "pr" && argv[1] === "edit") {
       state.prBase = optionValue("--base");
       state.prBaseOid = state.baseOids?.[state.prBase] || state.prBaseOid;
     }
+    if (state.prHeadAfterBaseEdit) state.prHead = state.prHeadAfterBaseEdit;
   }
   if (argv.includes("--body-file")) {
     state.prBody = fs.readFileSync(optionValue("--body-file"), "utf8");
@@ -3539,13 +3540,44 @@ async function main() {
         `${mode}: the old label must go before the push`);
       if (mode !== "skip") requireBefore(followUp.log, isWorkflowFloorLookup, isGitPush, `${mode}: the run floor must precede the push`);
     }
-    const forkPr = await runResult(
-      baseState({ isCrossRepository: true, prHeadRefName: "main", localBranch: "task/0123456789ab-follow-up" }),
+    // #443: no branch of origin may receive a fork's commits, whatever the local branch is called. The refusal comes
+    // before the base, the labels and the draft state change, and it says what the user can do.
+    const forkState = (overrides) => baseState({ isCrossRepository: true, prHeadRefName: "main", ...overrides });
+    for (const mode of ["request", "skip", "auto"]) {
+      for (const localBranch of ["main", "task/0123456789ab-follow-up"]) {
+        const forkPr = await runResult(
+          forkState({ localBranch, prBase: "release", prDraft: true, prLabels: ["review:request", "review:skip"] }),
+          `jhw_pr_apply_existing_pr_policy ${mode} ${currentHead}`,
+        );
+        const label = `fork PR, ${mode}, local branch ${localBranch}`;
+        assert.equal(forkPr.code, 1, label);
+        assert.deepEqual(mutationCalls(forkPr.log), [], `${label}: nothing may change`);
+        assert.match(forkPr.stderr, /from a fork[^\n]*origin[^\n]*run this again/, `${label}: the error must say what to do`);
+      }
+    }
+    const movedForkPr = await runResult(
+      forkState({ localBranch: "main", prHead: currentHead, prBase: "release", prHeadAfterBaseEdit: oldHead }),
       `jhw_pr_apply_existing_pr_policy skip ${currentHead}`,
     );
-    assert.notEqual(forkPr.code, 0);
-    assert.deepEqual(forkPr.state.pushedBranches, ["task/0123456789ab-follow-up"],
-      "a fork's branch name must never choose a branch of origin");
+    assert.equal(movedForkPr.code, 1);
+    assert.match(movedForkPr.stderr, /from a fork/);
+    assert.equal(movedForkPr.log.filter(isGitPush).length, 0, "a fork PR that moves during the run must not be pushed either");
+    const pushedForkPr = await run(
+      forkState({ localBranch: "main", prHead: currentHead, prLabels: ["review:skip"] }),
+      `jhw_pr_apply_existing_pr_policy request ${currentHead}`,
+    );
+    assert.deepEqual(pushedForkPr.state.prLabels, ["review:request"],
+      "a fork PR that already has the commit must still get its review");
+    assert.equal(pushedForkPr.log.filter(isGitPush).length, 0);
+    // After the user's own push the head is unchanged, so auto mode with review.auto on needs --review for a ready PR.
+    for (const prDraft of [false, true]) {
+      const rerun = await runResult(
+        forkState({ localBranch: "main", prHead: currentHead, prDraft }),
+        `jhw_pr_apply_existing_pr_policy auto ${currentHead}`,
+      );
+      assert.equal(rerun.code, prDraft ? 0 : 1, `fork PR after the user's push, auto, draft ${prDraft}`);
+      if (!prDraft) assert.match(rerun.stderr, /rerun with --review/);
+    }
     const unknownHeadRef = await runResult(
       baseState({ failHeadRefLookup: true }),
       `jhw_pr_apply_existing_pr_policy skip ${currentHead}`,
