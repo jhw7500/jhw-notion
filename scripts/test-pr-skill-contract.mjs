@@ -731,6 +731,12 @@ if (endpoint === "repos/example/repo/branches/main") {
 
 if (endpoint === "repos/example/repo/rules/branches/main?per_page=100") {
   if (!argv.includes("--paginate") || !argv.includes("--slurp") || optionValue("--jq")) process.exit(2);
+  if (state.effectiveRulesError) {
+    process.stdout.write(typeof state.effectiveRulesError === "string"
+      ? state.effectiveRulesError : JSON.stringify(state.effectiveRulesError));
+    process.stderr.write("gh: the rules lookup was refused\n");
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify([state.effectiveRules]) + "\n");
   process.exit(0);
 }
@@ -5226,6 +5232,20 @@ async function main() {
     );
   });
 
+  const rulesetPlanRefusal = {
+    message: "Upgrade to GitHub Pro or make this repository public to enable this feature.",
+    documentation_url: "https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+    status: "403",
+  };
+  const otherRulesetRefusals = [
+    ["another 403", [{ message: "Resource not accessible by personal access token", status: "403" }]],
+    ["a 404", [{ message: "Not Found", status: "404" }]],
+    ["the plan message with another status", [{ ...rulesetPlanRefusal, status: "500" }]],
+    ["the plan message after a page of rules", [[{ type: "pull_request", parameters: {} }], rulesetPlanRefusal]],
+    ["an unreadable answer", "<html>"],
+    ["an empty answer", " "],
+  ];
+
   section("required checks and merge", async () => {
     await writeFile(geminiConfigPath, enabledGeminiCodeAssistConfig);
     // #326: without required checks, the CI observed on the head decides the merge. The round only reports it, so a
@@ -5538,6 +5558,37 @@ async function main() {
     );
     assert.equal(effectiveRuleMetadataUnavailable.code, 1,
       "unavailable effective-rule metadata must fail closed");
+
+    // #436: GitHub refuses the lookup with this exact answer when the plan has no rulesets for a private repository.
+    const withoutRequiredChecks = (overrides) => runResult(
+      baseState({
+        prHead: currentHead,
+        requiredChecksExit: 1,
+        requiredChecksMessage: "no required checks reported on the 'task/example' branch\n",
+        ...overrides,
+      }),
+      `jhw_pr_wait_required_checks 42 ${currentHead} ${currentBaseOid}`,
+    );
+    const planWithoutRulesets = await withoutRequiredChecks({ effectiveRulesError: [rulesetPlanRefusal] });
+    assert.equal(planWithoutRulesets.code, 0, planWithoutRulesets.stderr);
+    assert.match(planWithoutRulesets.stderr, /rulesets: not available for example\/repo on its GitHub plan/);
+    assert.match(planWithoutRulesets.stderr, /required CI: none configured for main/);
+    for (const [name, effectiveRulesError] of otherRulesetRefusals) {
+      const refused = await withoutRequiredChecks({ effectiveRulesError });
+      assert.equal(refused.code, 1, `${name} must still fail closed`);
+      assert.doesNotMatch(refused.stderr, /rulesets: not available/, name);
+    }
+    const classicChecksOnThatPlan = await withoutRequiredChecks({
+      effectiveRulesError: [rulesetPlanRefusal],
+      branchMetadata: {
+        protected: true,
+        protection: {
+          enabled: true,
+          required_status_checks: { enforcement_level: "everyone", contexts: ["build"], checks: [] },
+        },
+      },
+    });
+    assert.equal(classicChecksOnThatPlan.code, 1, "a classic required check must still be honored");
 
     const noRequiredChecksStrictMode = await run(
       baseState({
@@ -5868,6 +5919,28 @@ async function main() {
         false,
         `${name} branch-policy metadata must fail before an atomic merge push`,
       );
+    }
+
+    // #436: without rulesets on the plan the other merge checks still decide.
+    const mergeOnThatPlan = (overrides) => runResult(
+      baseState(withDirectCodexReceipt({
+        prHead: currentHead, effectiveRulesError: [rulesetPlanRefusal], ...overrides,
+      })),
+      `${namedCodexReview}jhw_pr_merge_reviewed_head 42 ${currentHead} ${currentBaseOid} merge request codex=CLEAN`,
+    );
+    const mergedOnThatPlan = await mergeOnThatPlan({ observedCheckReads: [[observedCheck("lint", "pass")]] });
+    assert.equal(mergedOnThatPlan.code, 0, mergedOnThatPlan.stderr);
+    assert.equal(mergedOnThatPlan.state.prMerged, true);
+    for (const [name, code, overrides] of [
+      ["failed CI", 1, { observedCheckReads: [[observedCheck("lint", "fail")]] }],
+      ["classic protection", 3, { branchMetadata: { protected: true, protection: { enabled: true } } }],
+      ["disabled merge commits", 3, { mergeCommitAllowed: false }],
+      ...otherRulesetRefusals.map(([refusal, effectiveRulesError]) => [refusal, 1, { effectiveRulesError }]),
+    ]) {
+      const refused = await mergeOnThatPlan(overrides);
+      assert.equal(refused.code, code, `${name}: ${refused.stderr}`);
+      assert.equal(refused.state.prMerged, false, name);
+      assert.deepEqual(atomicPushes(refused), [], `${name} must stop before the merge push`);
     }
 
     const mergeRace = await runResult(
