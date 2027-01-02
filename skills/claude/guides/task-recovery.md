@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /jhw:task 안내 — recovery와 정리
 
-status의 `session_end`는 `recorded | absent | ambiguous | unverified`만 해석한다. `recorded`는 이전 native Claude/Codex 세션이 현재 live Git 좌표에서 정상 종료됐다는 bounded advisory evidence이므로 사용자에게 그 사실과 기존 `takeover`/`force-end` 선택지가 있음을 설명할 수 있다. 그러나 이 값이나 `process_exists: false`만으로 action을 고르거나 실행하지 않는다. `absent`, `ambiguous`, `unverified`이면 정상 종료를 주장하지 않는다. 어떤 경우든 아래 mutation command는 대상 좌표를 보여준 뒤 **각 실행 직전에 받은 별도 승인**이 있어야 한다.
+status의 `session_end`는 `recorded | absent | ambiguous | unverified`만 해석한다. `recorded`는 이전 native Claude/Codex 세션이 현재 live Git 좌표에서 정상 종료됐다는 bounded advisory evidence이므로 사용자에게 그 사실과 기존 `takeover`/`force-end` 선택지가 있음을 설명할 수 있다. 이때 `occurred_at`에 한 번 끝났다는 뜻일 뿐이며, 같은 세션이 그 뒤 다시 열려 Claim을 계속 잡고 있을 수 있다는 것도 함께 알린다. 한 Claim에서 정상 종료가 두 번 이상 기록되면 `ambiguous`가 된다. 그러나 이 값이나 `process_exists: false`만으로 action을 고르거나 실행하지 않는다. `absent`, `ambiguous`, `unverified`이면 정상 종료를 주장하지 않는다. 어떤 경우든 아래 mutation command는 대상 좌표를 보여준 뒤 **각 실행 직전에 받은 별도 승인**이 있어야 한다.
 
 ```bash
 "$HOME/.local/bin/jhw-control-host" task recover --task <tsk-id> --expect <active-claim-id> --action force-end
