@@ -69,6 +69,8 @@ host contract v5에는 `repository register`가 없다. 이 경우 일반 AI/TUI
 - Next Action: `task:<canonical-tsk-id>` 또는 `wait:<short-condition>`
 - Last Reviewed: valid `YYYY-MM-DD`
 
+Status가 `active`이면 `wait:`는 Health가 `blocked`일 때만, `task:`는 `blocked`가 아닐 때만 쓸 수 있다. 길이는 title 256자, `wait:` 뒤 160자까지다. launcher는 title·objective·Next Action·`repo_id`를 두 번 적은 크기도 4096바이트로 제한하므로, objective는 제목이 짧고 저장소가 하나여도 한글 650자쯤이 한도다.
+
 Task ID가 없으면 `wait:`를 사용하거나 질문한다. ID를 생성하지 않는다. 수정이 생기면 제안 전체를 갱신한 뒤 최종안에 대해 사용자 승인 한 번을 받는다.
 
 ### 3. 승인 payload 실행
@@ -83,7 +85,7 @@ host contract v7부터 launcher가 `project register`를 지원한다.
   --next-action <task:tsk-id-or-wait:condition> --last-reviewed <YYYY-MM-DD>
 ```
 
-v5·v6에서는 1단계와 같이 direct `jhw-control`로 우회하지 않는다. provision된 operator shell이 없으면 v7 launcher를 설치한 뒤 실행한다. launcher는 형식이 어긋난 값과 너무 긴 `title`·`objective`를 `INVALID_ARGUMENT`(exit `2`)로 먼저 거부하며 어느 값인지는 알려 주지 않으므로, 위 허용 값과 길이를 다시 확인한다. `OS_CREDENTIAL_STORE_LOCKED`이면 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한 뒤 같은 payload로 다시 실행한다.
+v5·v6에서는 1단계와 같이 direct `jhw-control`로 우회하지 않는다. provision된 operator shell이 없으면 v7 launcher를 설치한 뒤 실행한다. launcher는 2단계의 허용 값·Status와 Next Action의 조합·길이에 맞지 않으면 `INVALID_ARGUMENT`(exit `2`)로 먼저 거부하며 어느 값인지는 알려 주지 않으므로, 2단계의 조건을 하나씩 다시 확인한다. `OS_CREDENTIAL_STORE_LOCKED`이면 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한 뒤 같은 payload로 다시 실행한다.
 
 Project Record는 비공개 Project의 canonical DraftIssue다. Registry Issue를 만들거나 source node ID로 결합하지 않는다.
 

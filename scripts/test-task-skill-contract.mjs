@@ -1387,7 +1387,9 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
   };
   const count = documented(taskBody, /`(git rev-list --count <headRefOid>\.\.HEAD)`/, "count commits that the PR does not have");
   const forward = documented(taskBody, /`(git merge --ff-only <headRefOid>)`/, "move a branch that is behind the PR");
-  const push = documented(prBody, /`(git push origin HEAD:refs\/heads\/<headRefName>)`/, "push to the PR's branch");
+  const push = documented(prBody, /--auto-fix & FEEDBACK[^\n]*`(git push origin HEAD:refs\/heads\/<headRefName>)`/, "push to the PR's branch again");
+  // The first push belongs to the helper: one before it would start a review ahead of the labels and the run floor.
+  assert.match(prBody, /`jhw_pr_apply_existing_pr_policy`는 local branch 이름과 관계없이 PR의 `headRefName` 브랜치에[^\n]*먼저 push하지 않는다/);
   const root = await mkdtemp(join(tmpdir(), "jhw-task-open-pr-"));
   try {
     const origin = join(root, "origin.git");
@@ -1419,7 +1421,7 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
     assert.equal(await sh("git rev-parse feature", origin), await sh("git rev-parse HEAD"), "the fix must reach the PR's branch");
     assert.equal(await heads(), "feature\nmain", "the documented push must not make another remote branch");
     await sh("git push -q -u origin HEAD");
-    assert.equal(await heads(), "feature\nmain\ntask/behind", "the push that the document warns about makes one");
+    assert.equal(await heads(), "feature\nmain\ntask/behind", "a push by the local name makes one");
     await sh("git switch -q --detach feature && git commit -q --allow-empty -m other");
     await assert.rejects(sh(fill(push)), /rejected/, "the documented push must not replace commits on the PR");
   } finally {
@@ -1438,12 +1440,15 @@ async function assertProjectCommandContract(projectBody) {
   assert.equal(command("register").length, 1);
   assert.match(command("register")[0], /^"\$HOME\/\.local\/bin\/jhw-control-host" project register \\$/m);
   assert.equal(command("update").length, 1);
+  // The launcher refuses these without naming the field, so the skill must state them before the approval.
+  assert.match(projectBody, /Status가 `active`이면 `wait:`는 Health가 `blocked`일 때만, `task:`는 `blocked`가 아닐 때만/);
+  assert.match(projectBody, /title 256자, `wait:` 뒤 160자[^\n]*두 번 적은 크기도 4096바이트로 제한[^\n]*objective는/);
   assert.match(projectBody, /launcher는[^\n]*`project update`를 지원하지 않아 `INVALID_ARGUMENT`로 거부한다[^\n]*우회하지 않는다/);
 }
 
 function assertLoginFailureGuidance(taskText) {
   assert.match(taskText, /^- `OS_CREDENTIAL_STORE_LOCKED`[^\n]*사용자가 자기 터미널에서 `"\$HOME\/\.local\/bin\/jhw-control-host" unlock`[^\n]*같은 명령을 다시 실행/m);
-  assert.match(taskText, /^- `REPOSITORY_CREDENTIAL_UNAVAILABLE`[^\n]*사용자가 자기 터미널에서[^\n]*gh auth login/m);
+  assert.match(taskText, /^- `REPOSITORY_CREDENTIAL_UNAVAILABLE`[^\n]*`env -u GITHUB_TOKEN -u GH_TOKEN gh api rate_limit`[^\n]*사용자가 자기 터미널에서[^\n]*gh auth login/m);
 }
 
 async function assertConsumerContract(label, taskPath) {

@@ -19,7 +19,7 @@ disable-model-invocation: true
 | `GUARD_PROTOCOL_MISMATCH` | `task-guard.md` |
 
 - `OS_CREDENTIAL_STORE_LOCKED`: 자격증명 저장소가 잠겨 launcher가 명령을 실행하기 전에 멈췄다. 사용자가 자기 터미널에서 `"$HOME/.local/bin/jhw-control-host" unlock`을 한 번 실행한 뒤 같은 명령을 다시 실행한다. 비밀번호를 터미널에서 직접 입력해야 하므로 agent 셸에서 대신 실행하지 않는다. `error.action`이 `jhw-control-host unlock`이 아닌 다른 오류에는 이 절차를 쓰지 않는다.
-- `REPOSITORY_CREDENTIAL_UNAVAILABLE`: launcher가 `gh`에 저장된 GitHub 로그인을 쓸 수 없어 명령을 실행하기 전에 멈췄다. 토큰이 거부된 경우(`gh`의 `HTTP 401`)뿐 아니라 GitHub에 연결하지 못한 경우도 여기에 든다. `gh api rate_limit`이 `HTTP 401`로 끝나 거부된 것이 확인되면 사용자가 자기 터미널에서 `error.action`의 `gh auth login` 명령을 실행한 뒤 같은 명령을 다시 실행한다.
+- `REPOSITORY_CREDENTIAL_UNAVAILABLE`: launcher가 `gh`에 저장된 GitHub 로그인을 쓸 수 없어 명령을 실행하기 전에 멈췄다. 토큰이 거부된 경우(`gh`의 `HTTP 401`)뿐 아니라 GitHub에 연결하지 못한 경우도 여기에 든다. launcher는 `GITHUB_TOKEN`·`GH_TOKEN`을 빼고 `gh`를 부르므로 확인할 때도 뺀다. `env -u GITHUB_TOKEN -u GH_TOKEN gh api rate_limit`이 `HTTP 401`로 끝나 거부된 것이 확인되면 사용자가 자기 터미널에서 `error.action`의 `gh auth login` 명령을 실행한 뒤 같은 명령을 다시 실행한다.
 - `CHECKOUT_REMOTE_MISMATCH`: checkout의 `origin`이 Repository Record나 `repository register`에 준 `--slug`와 다르거나, `origin`의 fetch 주소와 push 주소가 서로 다른 저장소를 가리킨다. `git remote get-url --all origin`과 `git remote get-url --push --all origin`이 의도한 저장소 하나를 가리키는지, `--repo-path`와 `--slug`가 의도한 값인지 확인한다. 주소를 바꾸기 전에 사용자에게 확인한다. Issue URL의 저장소가 다르면 `ISSUE_REPOSITORY_MISMATCH`가 난다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `removed_checkout_present`: `worktree_ref`의 removed tombstone 경로에 checkout이 다시 생긴 상태다. 해당 ref의 실제 사용 여부를 확인하고 격리·정리한다.
 - `WORKTREE_MAPPING_AMBIGUOUS` + `mapping_target_invalid`: `worktree_ref`가 가리키는 path 또는 repository identity가 없거나 안전한 디렉터리가 아니다. 해당 mapping target을 복구한다.
