@@ -1710,6 +1710,10 @@ async function main() {
     "copied round glue must be checked for stale coordinates and for the round that it was written for");
   assert.match(prText, /답이 없으면 `PENDING\/app_review_pending`으로 멈추고[\s\S]*`earlier_answer_unread`[\s\S]*`earlier_answer_unrecorded`/,
     "the guide must say what happens to an earlier Codex request without a recorded result");
+  assert.match(prText, /답이 없는 것으로 친다: [^\n]*밝히지 않은 `\+1`, [^\n]*다른 base로 요청한 `\+1`, [^\n]*요청 댓글이 둘 이상[^\n]*, [^\n]*같은 초에 온/,
+    "the guide must name every answer that stays unrecorded");
+  assert.match(prText, /`duplicate result state`[^\n]*`budget_ledger_invalid`[^\n]*승인을 받아 나중 댓글을 지우고/,
+    "the guide must say how to recover from one result that was recorded twice");
   assert.match(prText, /git push --atomic/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$base_ref:\$reviewed_base_oid/);
   assert.match(prText, /--force-with-lease=refs\/heads\/\$head_ref:\$reviewed_head/);
@@ -8443,6 +8447,9 @@ async function main() {
       ["a +1 and another account that names the commit", { ...clean, issueComments: [earlierRequest(), named(oldHead, "someone")] }, [open, timedOut]],
       ["a clean answer to one of two requests for the same commit", { ...clean,
         issueComments: [earlierRequest(), earlierRequest({ id: 9396 }), named(oldHead)] }, [open, ["STARTED", "", ["TIMEOUT/review_timeout/0", "TIMEOUT/review_timeout/0"]]]],
+      ["a blocker for one of two requests for the same commit", { issueComments: [earlierRequest(), earlierRequest({ id: 9396 })], reviews: [review],
+        pullComments: [finding(currentHead)] }, [open, ["STARTED", "", ["TIMEOUT/review_timeout/0", "TIMEOUT/review_timeout/0"]]]],
+      ["a refusal and a +1 in the same second", { ...clean, issueComments: [earlierRequest(), { ...refusal, createdAt: plusOne.createdAt }] }, [open, timedOut]],
       ["an answer to the older of two requests", { ...clean,
         issueComments: [earlierRequest(), earlierRequest({ id: 9396, head: "e".repeat(40) }), named(oldHead)] },
       [["PENDING", "app_review_pending", ["CLEAN/none/0"]], ["STARTED", "", ["CLEAN/none/0", "TIMEOUT/review_timeout/0"]]]],
@@ -8474,6 +8481,20 @@ async function main() {
       `ROUND_HEAD=${"e".repeat(40)}\n${ask}`, { SHIP_NOW_EPOCH: String(requestEpoch + 5 * 60) });
     assert.match(again.stdout, /^PENDING reason=app_review_pending /, "the request of this round is now the open one");
     assert.equal(countPosts(again), 0, "a recorded answer is not recorded twice");
+
+    // Two sessions recorded the answer to one request at the same moment. Without the later comment the ledger is readable again.
+    const recorded = [10395, 10396].map(id => appBudgetResult(earlierRequest(), 95, { id }));
+    for (const [name, results, expected, posts] of [
+      ["the same result twice", recorded, "TRIGGER_FAILED reason=budget_ledger_invalid", 0],
+      ["only the first result", recorded.slice(0, 1), "STARTED reason=", 1],
+    ]) {
+      const twice = await run(baseState({ prHead: currentHead, nextId: 10800, issueComments: [earlierRequest(), ...results] }), [
+        "ship_codex_trigger || true", "printf '%s reason=%s\\n' \"$SHIP_CODEX_TRIGGER_STATUS\" \"$SHIP_CODEX_TRIGGER_REASON\"",
+      ].join("\n"));
+      assert.equal(twice.stdout, `${expected}\n`, `${name}: ${twice.stderr}`);
+      assert.equal(twice.stderr.includes("duplicate result state"), posts === 0, `${name}: ${twice.stderr}`);
+      assert.equal(countPosts(twice), posts, name);
+    }
 
     const geminiOpen = await run(baseState({ issueComments: [earlierRequest({ reviewer: "gemini-code-assist" }), named(oldHead)], issueReactions: [plusOne] }),
       `jhw_pr_request_app_review gemini-code-assist ${currentHead} || printf 'rc=%s reason=%s\\n' "$?" "$JHW_PR_APP_REQUEST_REASON"`);
