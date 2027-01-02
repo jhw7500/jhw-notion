@@ -1394,6 +1394,8 @@ async function assertOpenPrFollowUpContract(taskBody, prBody) {
   assert.match(prBody, /`jhw_pr_apply_existing_pr_policy`는 local branch 이름과 관계없이 PR의 `headRefName` 브랜치에[^\n]*먼저 push하지 않는다/);
   assert.match(prBody, /^ +- `jhw_pr_apply_existing_pr_policy`는[^\n]*fork의 PR에 없는 local commit이 있으면[^\n]*push하지 않고 실패로 끝난다/m,
     "the document must say that the helper refuses a fork");
+  assert.match(prBody, /fork의 브랜치에 직접 올린 뒤[^\n]*`review\.auto`가 `true`이고 옵션 없이 실행했다면, draft가 아닌 PR은 `--review`로 다시 실행한다/,
+    "the document must name the case in which the same mode cannot go on after the user's push");
   assert.match(prBody, /열린 PR을 이어 고치는 Task는[^\n]*`task\/<12-hex>-`로 시작하지 않으면[^\n]*`JHW_PR_RETAIN_HEAD_BRANCH_FOR_TASK=true`/,
     "the merge must not delete the branch that the Task's cleanup is compared with");
   const root = await mkdtemp(join(tmpdir(), "jhw-task-open-pr-"));

@@ -3569,6 +3569,15 @@ async function main() {
     assert.deepEqual(pushedForkPr.state.prLabels, ["review:request"],
       "a fork PR that already has the commit must still get its review");
     assert.equal(pushedForkPr.log.filter(isGitPush).length, 0);
+    // After the user's own push the head is unchanged, so auto mode with review.auto on needs --review for a ready PR.
+    for (const prDraft of [false, true]) {
+      const rerun = await runResult(
+        forkState({ localBranch: "main", prHead: currentHead, prDraft }),
+        `jhw_pr_apply_existing_pr_policy auto ${currentHead}`,
+      );
+      assert.equal(rerun.code, prDraft ? 0 : 1, `fork PR after the user's push, auto, draft ${prDraft}`);
+      if (!prDraft) assert.match(rerun.stderr, /rerun with --review/);
+    }
     const unknownHeadRef = await runResult(
       baseState({ failHeadRefLookup: true }),
       `jhw_pr_apply_existing_pr_policy skip ${currentHead}`,
