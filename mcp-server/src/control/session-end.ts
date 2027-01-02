@@ -1,6 +1,3 @@
-import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
-
 import { RegistryRecordStore } from "./codec.js";
 import { ControlError } from "./errors.js";
 import { SessionEndEventSchema } from "./guard-protocol.js";
@@ -31,11 +28,6 @@ export interface SessionEndRecorderOptions {
   };
   journal: GuardJournalPort;
   now?: () => Date;
-}
-
-function isWithin(root: string, candidate: string): boolean {
-  const path = relative(root, candidate);
-  return path === "" || (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`));
 }
 
 function exactInspection(inspection: GuardTaskInspection, claim: ActiveClaim): boolean {
@@ -157,15 +149,11 @@ export class SessionEndRecorder {
     if (exact.length !== 1) return { status: "AMBIGUOUS" };
     const claim = exact[0] as ActiveClaim;
 
+    // event.cwd is no condition: a Claude session stays in the folder where it started, outside the Task worktree.
     let inspection: GuardTaskInspection;
     try {
       inspection = await this.options.tasks.inspectForGuard(claim.task_id, claim.claim_id);
       if (!exactInspection(inspection, claim)) return { status: "UNVERIFIED" };
-      const [worktreeRoot, currentDirectory] = await Promise.all([
-        realpath(inspection.worktree.path),
-        realpath(event.cwd),
-      ]);
-      if (!isWithin(worktreeRoot, currentDirectory)) return { status: "UNVERIFIED" };
     } catch {
       return { status: "UNVERIFIED" };
     }
